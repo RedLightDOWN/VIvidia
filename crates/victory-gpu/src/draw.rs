@@ -2509,8 +2509,8 @@ impl State {
         SCRATCH
             .get_or_init(|| {
                 let host = crate::host::host()?;
-                // 16,384 threadgroup slots x 256 dwords = 16 MiB.
-                let buf = host.uav_buffer(16 << 20)?;
+                // 32,768 threadgroup slots x 256 dwords = 32 MiB.
+                let buf = host.uav_buffer(32 << 20)?;
                 crate::host::name(&buf, || "wave64->wave32 group scratch".to_owned());
                 // SAFETY: live default UAV buffer.
                 let gpu = unsafe { buf.GetGPUVirtualAddress() };

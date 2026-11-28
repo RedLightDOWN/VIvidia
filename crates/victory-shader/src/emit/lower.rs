@@ -4718,11 +4718,7 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(c, Term::Br(wait));
         let n = self.s.m.phi(wait, i32t);
         self.s.op(wait, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
-        let now = if self.scratch_uav {
-            self.scratch_atomic_add(wait, index, zero)
-        } else {
-            self.scratch_load(wait, index)
-        };
+        let now = self.scratch_load(wait, index);
         let now = self.s.op(wait, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[now]);
         let short = self.s.m.bin(wait, Bin::Sub, now, target);
         let early = self.s.m.cmp(wait, pred::SLT, short, zero);
@@ -4833,16 +4829,16 @@ impl<'a> Lower<'a> {
         let Val::I32(gx) = self.compute_id("groupId.i32", 94, 0) else { unreachable!() };
         let Val::I32(gy) = self.compute_id("groupId.i32", 94, 1) else { unreachable!() };
         let Val::I32(gz) = self.compute_id("groupId.i32", 94, 2) else { unreachable!() };
-        let (k7, k11, mask, k8) = (
-            self.s.m.i32(7),
-            self.s.m.i32(11),
-            self.s.m.i32(0x3FFF),
+        let (k10, k16, mask, k8) = (
+            self.s.m.i32(10),
+            self.s.m.i32(16),
+            self.s.m.i32(0x7FFF),
             self.s.m.i32(8),
         );
-        let sy = self.s.m.bin(e, Bin::Shl, gy, k7);
-        let sz = self.s.m.bin(e, Bin::Shl, gz, k11);
-        let xy = self.s.m.bin(e, Bin::Xor, gx, sy);
-        let xyz = self.s.m.bin(e, Bin::Xor, xy, sz);
+        let sy = self.s.m.bin(e, Bin::Shl, gy, k10);
+        let sz = self.s.m.bin(e, Bin::Shl, gz, k16);
+        let xy = self.s.m.bin(e, Bin::Add, gx, sy);
+        let xyz = self.s.m.bin(e, Bin::Add, xy, sz);
         let slot = self.s.m.bin(e, Bin::And, xyz, mask);
         let base = self.s.m.bin(e, Bin::Shl, slot, k8);
         self.scratch_base = Some(base);

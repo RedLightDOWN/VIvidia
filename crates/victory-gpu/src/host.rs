@@ -6143,6 +6143,7 @@ impl Host {
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
             batch.copy_spans(runs);
+            let _ = filter_active_spans(&mut batch.spans);
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
@@ -8591,6 +8592,39 @@ fn refresh_front() -> bool {
 /// Per copy what is refreshed in front of a submission's steps, as
 /// [`written_spans`]'s but of all copies, up to the copy's first write by
 /// shaders in each part of the submission (`Touch::Part`: another begins).
+/// Drops spans that [`crate::shadow::Shadow::nothing_new`] already knows will
+/// copy nothing, returning how many were skipped.
+fn filter_active_spans(spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> usize {
+    const FEW: usize = 256;
+    let all = spans.len();
+    if all <= FEW {
+        spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+    } else {
+        let keep = std::sync::Arc::new(
+            (0..all)
+                .map(|_| std::sync::atomic::AtomicBool::new(false))
+                .collect::<Vec<_>>(),
+        );
+        let taken = std::mem::take(spans);
+        let spans_arc = std::sync::Arc::new(taken);
+        let spans_w = spans_arc.clone();
+        let keep_w = keep.clone();
+        crate::shadow::wide_each(all, move |i| {
+            let (shadow, from, to) = &spans_w[i];
+            if !shadow.nothing_new(*from, *to - *from) {
+                keep_w[i].store(true, Ordering::Relaxed);
+            }
+        });
+        *spans = std::sync::Arc::try_unwrap(spans_arc)
+            .unwrap_or_else(|arc| (*arc).clone())
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, item)| keep[i].load(Ordering::Relaxed).then_some(item))
+            .collect();
+    }
+    all - spans.len()
+}
+
 /// What a part refreshes of a copy it has given to its shaders stays where it
 /// stands: around what they write. What a later part refreshes is the
 /// title's bytes of before either.
@@ -8960,34 +8994,9 @@ impl Batch {
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
         // Filter out spans that are already known to copy nothing before
         // `ask_ahead`, so `GetWriteWatch` is not asked for unchanged ranges.
-        const FEW: usize = 256;
         let mut spans = spans;
-        let all = spans.len();
-        if all <= FEW {
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
-        } else {
-            let keep = std::sync::Arc::new(
-                (0..all)
-                    .map(|_| std::sync::atomic::AtomicBool::new(false))
-                    .collect::<Vec<_>>(),
-            );
-            let spans_arc = std::sync::Arc::new(spans);
-            let spans_w = spans_arc.clone();
-            let keep_w = keep.clone();
-            crate::shadow::wide_each(all, move |i| {
-                let (shadow, from, to) = &spans_w[i];
-                if !shadow.nothing_new(*from, *to - *from) {
-                    keep_w[i].store(true, Ordering::Relaxed);
-                }
-            });
-            spans = std::sync::Arc::try_unwrap(spans_arc)
-                .unwrap_or_else(|arc| (*arc).clone())
-                .into_iter()
-                .enumerate()
-                .filter_map(|(i, item)| keep[i].load(Ordering::Relaxed).then_some(item))
-                .collect();
-        }
-        FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+        let skipped = filter_active_spans(&mut spans);
+        FLUSHES[2].fetch_add(skipped as u64, Ordering::Relaxed);
         let ahead = spans.len() > 1;
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
