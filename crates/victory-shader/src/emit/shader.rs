@@ -29,6 +29,10 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
+/// Table of 64-bit title addresses (`[lo, hi]` `u32` pairs, [`SLOT_STRIDES_COUNT`]
+/// entries) by view-heap slot: used when a shader reads a buffer descriptor's
+/// address from a table or heap at a dynamic offset ([`lower::Lower::dynamic_view_address`]).
+pub const SLOT_VIEW_ADDRESSES: u8 = 251;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
