@@ -2141,6 +2141,22 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_GROUP_SCRATCH {
+                    if let Some((buf, gpu)) = Self::group_scratch_buffer() {
+                        if list.first_use(gpu as usize | 8) {
+                            list.keep(buf);
+                        }
+                        // SAFETY: an open list; the buffer lives as long as the process and the list holds it.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootUnorderedAccessView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
@@ -2488,7 +2504,22 @@ impl State {
         Some(gpu)
     }
 
-    /// Ensures textures claimed by background copy-queue uploads
+    fn group_scratch_buffer() -> Option<(&'static ID3D12Resource, u64)> {
+        static SCRATCH: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
+        SCRATCH
+            .get_or_init(|| {
+                let host = crate::host::host()?;
+                // 16,384 threadgroup slots x 256 dwords = 16 MiB.
+                let buf = host.uav_buffer(16 << 20)?;
+                crate::host::name(&buf, || "wave64->wave32 group scratch".to_owned());
+                // SAFETY: live default UAV buffer.
+                let gpu = unsafe { buf.GetGPUVirtualAddress() };
+                Some((buf, gpu))
+            })
+            .as_ref()
+            .map(|(b, g)| (b, *g))
+    }
+
     /// (`VICTORY_UPLOAD_AHEAD=1`) or deferred behind the `neutral()` gray
     /// stand-in (`VICTORY_SHOW_AFTER=1` / `shows_other`) have finished
     /// uploading and flipped to their real descriptors before a one-shot

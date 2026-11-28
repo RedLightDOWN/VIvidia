@@ -33,6 +33,10 @@ pub const SLOT_TABLE_STRIDES: u8 = 252;
 /// entries) by view-heap slot: used when a shader reads a buffer descriptor's
 /// address from a table or heap at a dynamic offset ([`lower::Lower::dynamic_view_address`]).
 pub const SLOT_VIEW_ADDRESSES: u8 = 251;
+/// Root UAV `u<SLOT_GROUP_SCRATCH>` in [`ROOT_CBV_SPACE`] for wave64->wave32
+/// threadgroup exchange/meeting scratch when the program's own LDS fills the
+/// host's 32 KiB `groupshared` limit (16,384 slots x 256 dwords = 16 MiB).
+pub const SLOT_GROUP_SCRATCH: u8 = 250;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
