@@ -8958,16 +8958,36 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
+        // Filter out spans that are already known to copy nothing before
+        // `ask_ahead`, so `GetWriteWatch` is not asked for unchanged ranges.
         const FEW: usize = 256;
         let mut spans = spans;
-        let many = spans.len() > FEW;
-        if !many {
-            let all = spans.len();
+        let all = spans.len();
+        if all <= FEW {
             spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
-            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+        } else {
+            let keep = std::sync::Arc::new(
+                (0..all)
+                    .map(|_| std::sync::atomic::AtomicBool::new(false))
+                    .collect::<Vec<_>>(),
+            );
+            let spans_arc = std::sync::Arc::new(spans);
+            let spans_w = spans_arc.clone();
+            let keep_w = keep.clone();
+            crate::shadow::wide_each(all, move |i| {
+                let (shadow, from, to) = &spans_w[i];
+                if !shadow.nothing_new(*from, *to - *from) {
+                    keep_w[i].store(true, Ordering::Relaxed);
+                }
+            });
+            spans = std::sync::Arc::try_unwrap(spans_arc)
+                .unwrap_or_else(|arc| (*arc).clone())
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, item)| keep[i].load(Ordering::Relaxed).then_some(item))
+                .collect();
         }
+        FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         let ahead = spans.len() > 1;
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
@@ -8981,10 +9001,6 @@ impl Batch {
                 return;
             };
             let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
-            }
             Self::update(shadow, *from, *to);
         });
         if ahead {
