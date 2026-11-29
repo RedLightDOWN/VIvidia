@@ -65,7 +65,7 @@ All converted caches, pipeline libraries, and runtime save data are written stri
 | **Shader & Wave32 translation** | 🔧 Nearly Complete | `25,787 / 25,787` runnable containers translate in default cache census; **1** compute shader (`6b82bc7d22016cb5`) currently panics when explicitly lowered under `VICTORY_HOST_WAVE=32` (tracked below). |
 | **Menu & input** | ✅ Verified | Title menu renders and responds to DualSense/DS4, XInput, and keyboard input. |
 | **In-world rendering & RT** | ✅ Functional | Opening cutscenes, street traversal, shoreline/ocean physics, and optional ray tracing (`VICTORY_BVH_BUILDER=1`) execute in-world. |
-| **Target 30 FPS (≤ 33.3 ms)** | 🔧 In Progress | Light/medium scenes reach 28–34+ FPS; dense scenes (2,500–7,900 draws) and RT mode remain CPU-bound and under active optimization. |
+| **Target 30 FPS (≤ 33.3 ms)** | 🔧 In Progress | Light scenes (1,500 draws) reach 30.7 FPS / 32.6 ms; dense scenes (3,100–4,200 draws) reach 23.7–26.2 FPS / 38.1–42.1 ms, still CPU-bound in submission preparation and refresh/landing work. |
 
 ---
 
@@ -89,7 +89,29 @@ All converted caches, pipeline libraries, and runtime save data are written stri
 | World — heavy | 3,500–7,900 | 42.8–44.9+ ms | 14–23 FPS |
 
 - **Primary Bottleneck (CPU vs GPU):** On the RTX 4090, GPU utilization sits around ~55–71% with `0.0 ms` GPU wait time. Frame pacing is strictly limited by single-threaded CPU preparation (`preparing` 35–45 ms/frame in heavy scenes: `copy_mapped` at ~70–100 MB/frame, readback/landing at ~21–22 MB/frame, `GetWriteWatch` span queries, and texture refreshes).
-- **Pending Verification (`opt2`, commit `49edc0e`):** Active dirty-span pre-filtering before `ask_once`/`ask_ahead`, `HEAP_ROUND=64`, `take_all` 4 MiB threshold, and `HASH_EVERY=16` have landed on `main` and are awaiting fresh in-world `measure.ps1` benchmarks.
+### 2026-11-29 CPU Submission Pass (Native, Series S)
+
+Measured on the same RTX 4090 / i9-13900K profile with a `release` build, native 1280x720 rendering, no DLSS and no Frame Generation. The game was entered from the same autosave and allowed to stream before sampling; figures are the in-game ten-second frame lines.
+
+| Scene (draws/frame) | Median frame time | FPS | Preparing | Copy-back |
+| --- | ---: | ---: | ---: | ---: |
+| Light (1,507) | 32.6 ms | 30.7 | 27.6 ms | 8.9 ms |
+| Heavy street (3,133) | 38.1 ms | 26.2 | 30.4 ms | 13.5 ms |
+| Heavy street (3,230) | 39.8 ms | 25.2 | 30.3 ms | 13.4 ms |
+| Densest sampled (4,187) | 42.1 ms | 23.7 | 30.1 ms | 12.5 ms |
+
+The remaining CPU wall in a 3,100-draw frame is dominated by: refreshes of host copies 9.5 ms, copies in the card's memory (`card_before`) 6.4 ms, the one write-watch asking 4.3 ms, planning the steps done on the card 3.2 ms, and title bytes put under flights' writes 2.7 ms. Copy-back runs on the relay thread and overlaps preparing, but its tail still contributes roughly 13 ms when the card is behind.
+
+Verified lossless CPU/scheduling changes kept in this pass:
+
+- **Neptune worker affinity:** `turbo::parallel_for` helpers now request the fast-core set and helper priority, like the existing wide/landing pools. In a comparable 3,080-draw window this moved refreshes from 10.8 ms to 9.4 ms.
+- **Declared passes:** `VICTORY_JOIN_PARTS=16` reduced fixed per-submission overhead in the sampled heavy windows; `8` remains the conservative default in the launcher, `16` is the tested tuning value.
+- **Pointer lookups:** `card_before` and relay range merging now use address-keyed fast sets/maps instead of nested `Arc::ptr_eq` scans.
+- **Instrumentation:** per-frame lines now split `card_before`, refresh-front, and write-watch costs so the next pass can be measured without a profiler.
+
+Rejected after measurement (not enabled): deferred pre-write snapshot batching (cross-copy aliasing can corrupt host copies and regressed to 8–12 FPS), 10 turbo workers, 8 landing threads, `VICTORY_ASK_EARLY`, a 32 MiB write-watch merge gap, and `VICTORY_CARD_STEPS=1` (saved 2.4 ms of planning but added 8.8 ms of flight waits).
+
+> **Status:** the native 30 FPS target is **not yet met in the densest scenes**. The next viable work is narrower than thread-count tuning: reduce the 9.5 ms refresh and 6.4 ms card-copy preparation without changing the `writing`/snapshot order, and shorten the relay landing tail.
 
 ---
 
@@ -179,6 +201,8 @@ target\release\victory.exe run --execute C:\Path\To\TitleDump\game_scarlett_mast
 | `VICTORY_SHOW_NEW_LATER` / `VICTORY_TEXTURE_NO_WAIT` | Delays showing newly pooled textures / avoids blocking texture refreshes during title remaps |
 | `VICTORY_EARLY_DEPTH` / `VICTORY_LEAVE_OUT` | Keeps console early-depth behavior / skips specific shader hashes by 16-hex ID |
 | `VICTORY_PIPELINE_BOOK` | Records created pipelines for `victory warm` driver-cache prewarming |
+| `VICTORY_JOIN_PARTS` | Joins independently-preparable submission parts; `16` measured as a small fixed-overhead win on the 13900K. |
+| `VICTORY_AHEAD_GAP_MB` | Write-watch merge gap in MiB (default `8`); larger values reduced ask calls but increased ask time in testing. |
 
 ---
 

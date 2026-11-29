@@ -9,6 +9,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::UserData;
+#[path = "round_even.rs"]
+mod round_even;
+
 use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
 use super::container::SigElement;
 use super::shader::{Shader, flags};
@@ -2766,9 +2769,18 @@ impl<'a> Lower<'a> {
             let width = self.s.m.i32(width);
             let first = self.s.m.bin(original, Bin::Mul, group, width);
             let x = self.s.m.bin(original, Bin::Add, first, thread);
+            // With paired host waves (`meet()`), both halves of a 64-lane
+            // console wave must enter or exit together; otherwise one host wave
+            // spins forever at the first meeting waiting for its exited partner.
+            let check_x = if self.pairs.is_some() {
+                let mask64 = self.s.m.i32(!63u32);
+                self.s.m.bin(original, Bin::And, x, mask64)
+            } else {
+                x
+            };
             let zero = self.s.m.i32(0);
             let all = self.s.m.cmp(original, pred::EQ, limit, zero);
-            let inside = self.s.m.cmp(original, pred::IULT, x, limit);
+            let inside = self.s.m.cmp(original, pred::IULT, check_x, limit);
             let runs = self.s.m.bin(original, Bin::Or, all, inside);
             let (body, done) = (self.s.m.new_block(), self.s.m.new_block());
             self.s.m.terminate(original, Term::CondBr(runs, body, done));
@@ -4069,6 +4081,39 @@ impl<'a> Lower<'a> {
         self.s.m.cast(self.cur, Cast::Bitcast, f, self.s.t.i32)
     }
 
+    /// `VICTORY_NAN_GUARD` (on unless `0`): a float a pixel program exports to a colour
+    /// target, or a store writes to a typed image or buffer, with NaN made 0 and an infinity
+    /// ±65504, so one bad pixel does not stay in a history the title blends into each frame.
+    fn nan_guard(&mut self, f: V, strict: bool) -> V {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_NAN_GUARD").is_none_or(|v| v != "0")) {
+            return f;
+        }
+        let c = self.cur;
+        let bits = self.as_int(f);
+        let mag = self.s.m.i32(0x7FFF_FFFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mag);
+        let inf_bits = self.s.m.i32(0x7F80_0000);
+        let nan = if strict {
+            self.s.m.cmp(c, pred::IUGT, abs, inf_bits)
+        } else {
+            // Catch all NaN payloads except all-ones (`0x7FFF_FFFF` / `-1`), which
+            // untyped/reinterpreted integer stores can legitimately write.
+            let gt_inf = self.s.m.cmp(c, pred::IUGT, abs, inf_bits);
+            let not_all_ones = self.s.m.cmp(c, pred::NE, abs, mag);
+            self.s.m.bin(c, Bin::And, gt_inf, not_all_ones)
+        };
+        let pos_inf = self.s.m.cmp(c, pred::EQ, bits, inf_bits);
+        let neg_inf_bits = self.s.m.i32(0xFF80_0000);
+        let neg_inf = self.s.m.cmp(c, pred::EQ, bits, neg_inf_bits);
+        let big = self.s.m.i32(65504f32.to_bits());
+        let zero = self.s.m.i32(0);
+        let r = self.s.m.select(c, pos_inf, big, bits);
+        let bad = self.s.m.bin(c, Bin::Or, nan, neg_inf);
+        let r = self.s.m.select(c, bad, zero, r);
+        self.as_float(r)
+    }
+
     /// The SDWA operand selection of source `k`: a byte or word of the
     /// dword, zero- or sign-extended (none: the whole dword).
     fn sdwa_src(inst: &Inst, k: usize) -> Option<(u8, bool)> {
@@ -4392,7 +4437,7 @@ impl<'a> Lower<'a> {
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
         let zero = self.s.m.f32(0);
-        let whole = self.unary(26, x);
+        let whole = self.rndne_f32(x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
         let is_zero = self.s.m.cmp(c, pred::OEQ, x, zero);
         let part = self.s.m.select(c, is_zero, x, part);
@@ -4872,7 +4917,7 @@ impl<'a> Lower<'a> {
             &[h, byte, iu, mask, align],
         );
         let f = self.s.m.extract(block, r, 0);
-        self.as_int(f)
+        self.s.m.cast(block, Cast::Bitcast, f, self.s.t.i32)
     }
 
     fn scratch_store(&mut self, block: usize, dword: V, val: V) {
@@ -9384,6 +9429,7 @@ impl<'a> Lower<'a> {
                 let r = match op {
                     12 | 13 => self.trig_turns(a, op == 12),
                     22 => self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF)),
+                    26 => self.rndne_f32(a),
                     _ => self.unary(op, a),
                 };
                 float(self, r)
@@ -10428,6 +10474,7 @@ impl<'a> Lower<'a> {
                         12 | 13 => self.trig_turns(a, op == 12),
                         // Any f16 in (-2^-11, 0) has fract >= 1 - 2^-12; clamp to 0x3bff (1 - 2^-11).
                         22 => self.fract(a, 1.0 - 1.0 / 4096.0, 1.0 - 1.0 / 2048.0),
+                        26 => self.rndne_f32(a),
                         _ => self.unary(op, a),
                     }
                 }
@@ -11103,7 +11150,7 @@ impl<'a> Lower<'a> {
                 // byte src1[1:0] of src2.
                 let f = self.fsrc(inst, 0)?;
                 let (b, d) = (s(self, 1)?, s(self, 2)?);
-                let f = self.unary(26, f);
+                let f = self.rndne_f32(f);
                 let (zero, max) = (self.s.m.f32(0), self.s.m.f32(255.0f32.to_bits()));
                 let f = self.binary(35, f, zero);
                 let f = self.binary(36, f, max);
@@ -11952,6 +11999,7 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
+            let vals: Vec<V> = vals.into_iter().map(|v| self.nan_guard(v, false)).collect();
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
@@ -12461,7 +12509,7 @@ impl<'a> Lower<'a> {
                         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
                         let zero = self.s.m.f32(0);
                         let lod = self.binary(35, lod, zero); // maximum
-                        let lod = self.unary(26, lod); // round to nearest
+                        let lod = self.rndne_f32(lod); // round to nearest
                         let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
                         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
                         let d = self
@@ -12997,7 +13045,8 @@ impl<'a> Lower<'a> {
                 args.push(self.handle(site, src, false, (10 | u, 0x409))?);
                 args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                 for x in vals {
-                    args.push(self.as_float(x));
+                    let f = self.as_float(x);
+                    args.push(self.nan_guard(f, false));
                 }
                 (69, "bufferStore.f32")
             } else {
@@ -13356,9 +13405,12 @@ impl<'a> Lower<'a> {
                     .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
                 x = self.as_int(f);
             }
+            let pixel = self.s.pixel;
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
-            let (suffix, x) = match el.comp {
+            let (kind, comp) = (el.kind, el.comp);
+            let target = !mesh && pixel && kind == 16 && comp == 9;
+            let (suffix, x) = match comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
                     let f = match self.floats.get(&value) {
@@ -13369,6 +13421,7 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
+            let x = if target { self.nan_guard(x, true) } else { x };
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),

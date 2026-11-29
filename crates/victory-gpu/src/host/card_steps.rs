@@ -300,13 +300,37 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
     if copies.is_empty() {
         return false;
     }
+    let mut sorted: Vec<&Writer> = copies.iter().collect();
+    sorted.sort_unstable_by_key(|w| w.from);
+    // Prefix max `to` lets us binary-search by `from < end` and still catch
+    // any earlier writer whose `to > start`.
+    let mut max_to = Vec::with_capacity(sorted.len());
+    let mut cur_max = 0usize;
+    for w in &sorted {
+        cur_max = cur_max.max(w.to);
+        max_to.push(cur_max);
+    }
+    let any_overlap = |start: usize, end: usize, skip: Option<&Arc<Shadow>>| -> bool {
+        if start >= end {
+            return false;
+        }
+        let limit = sorted.partition_point(|w| w.from < end);
+        for i in (0..limit).rev() {
+            if max_to[i] <= start {
+                break;
+            }
+            let w = sorted[i];
+            if w.to > start && skip.is_none_or(|sh| w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, sh))) {
+                return true;
+            }
+        }
+        false
+    };
     runs.iter().any(|list| {
         list.deferred().copies.iter().any(|step| match step {
-            Step::Refresh(shadow, at, len) => copies
-                .iter()
-                .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
-            Step::Host(_, (from, to)) => copies.iter().any(|w| w.from < *to && *from < w.to),
-            Step::Plane((at, len), _) => copies.iter().any(|w| w.from < at.saturating_add(*len) && *at < w.to),
+            Step::Refresh(shadow, at, len) => any_overlap(*at, *at + *len, Some(shadow)),
+            Step::Host(_, (from, to)) => any_overlap(*from, *to, None),
+            Step::Plane((at, len), _) => any_overlap(*at, at.saturating_add(*len), None),
             _ => false,
         })
     })

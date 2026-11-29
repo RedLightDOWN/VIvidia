@@ -435,3 +435,57 @@ lines naming `0x887A0006`, the run completed through the heaviest scenes. It cos
 frames at 30 fps or better 68 % -> 66 %, and 2,500-3,500 draws 33.8 -> 37.3 ms. So they buy
 particles, decal trails, hair shadows and water volumetrics for about 3 ms in the middle of the
 range — worth it once the copy work below lands, not instead of it.
+
+# What was learned on the RTX 4090 / i9-13900K (2026-11-29)
+
+Native Series S (1280x720), release build, no DLSS or Frame Generation. Same autosave,
+entered through the normal launcher and allowed to stream before sampling. The figures
+are the in-game ten-second frame lines; draws vary by a few hundred between runs.
+
+## Where the heavy frame goes
+
+| draws/frame | frame | preparing | copy-back |
+| ---: | ---: | ---: | ---: |
+| 1,507 | 32.6 ms (30.7 fps) | 27.6 ms | 8.9 ms |
+| 3,133 | 38.1 ms (26.2 fps) | 30.4 ms | 13.5 ms |
+| 3,230 | 39.8 ms (25.2 fps) | 30.3 ms | 13.4 ms |
+| 4,187 | 42.1 ms (23.7 fps) | 30.1 ms | 12.5 ms |
+
+Of a 3,133-draw preparing: refreshes 9.5 ms, `card_before` 6.4 ms, the one
+write-watch asking 4.3 ms, card-step planning 3.2 ms, title bytes under flights'
+writes 2.7 ms, sending 1.9 ms. Copy-back runs on the relay thread and overlaps
+preparing, but its tail still costs about 13 ms.
+
+`card_before` splits as 0.6 ms gathering what changed, 2.7 ms declaring and
+taking the sends, 1.9 ms recording the sync list (204 hash passes), 0.2 ms
+planning the compare, 0.7 ms recording it. The refresh-front split is 0.6 ms
+walking the steps, 0.3 ms filtering what is known unchanged, and 4.6 ms actually
+copying; the remaining refresh time is `flush_one` (2.4 ms) and other flushes.
+
+## What helped
+
+- **Pin the Neptune workers like the other helper pools.** `turbo::parallel_for`
+  workers had no fast-core selection and no helper priority. Asking for both
+  moved refreshes from 10.8 to 9.4 ms in a comparable window.
+- **`VICTORY_JOIN_PARTS=16`.** A small fixed-overhead win; 32 was not better.
+- **Address-keyed tables** for `card_before`'s declared/whole/dirty checks and for
+  relay range merging. No visual change; removes nested `Arc::ptr_eq` scans.
+
+## What did not
+
+- **Deferring `shadow.writing` to batch pre-write refreshes.** The first version
+  regressed heavy scenes to 8-12 fps and can overwrite one host copy's bytes from
+  another alias of the same title range. A version restricted to disjoint spans
+  had no measurable gain and was removed. The snapshot must stay immediately
+  behind its copy's refresh.
+- `VICTORY_TURBO_THREADS=10` (105 ms preparing), `VICTORY_LAND_THREADS=8`
+  (landing merge 3.9 -> 5.8 ms), `VICTORY_ASK_EARLY=2` (no ask win),
+  `VICTORY_AHEAD_GAP_MB=32` (ask 4.1 -> 5.7 ms), and `VICTORY_CARD_STEPS=1`
+  (-2.4 ms planning, +8.8 ms flight waits).
+
+## Next
+
+The target is 33.3 ms; 3,133 draws are at 38.1. The next gains must come from
+the 9.5 ms refresh and 6.4 ms card-copy preparation, not from more worker threads.
+Splitting a large single-copy refresh into page-level work would need to preserve
+the write-watch journal, the partial-page history, and the pending-write gaps.

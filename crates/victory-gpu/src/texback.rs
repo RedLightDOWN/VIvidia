@@ -127,11 +127,54 @@ impl Target {
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
     buffer: ID3D12Resource,
+    total: u64,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+}
+
+/// Read-back buffer reuse (`VICTORY_TEXBACK_POOL=0` disables; on by default).
+/// Adapted from RECORD_LEAN (`04b90185`): reusing read-back buffers by exact
+/// byte size once their list has run and reset avoids per-copy
+/// `CreateCommittedResource` stalls (~3-4 ms/frame measured).
+fn pool_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXBACK_POOL").is_none_or(|v| v != "0"))
+}
+
+static POOL: Mutex<Option<std::collections::HashMap<u64, Vec<ID3D12Resource>>>> = Mutex::new(None);
+const POOL_PER_SIZE: usize = 16;
+const POOL_BYTES: u64 = 128 << 20;
+static POOL_HELD: AtomicU64 = AtomicU64::new(0);
+
+fn pooled(total: u64) -> Option<ID3D12Resource> {
+    if !pool_on() {
+        return None;
+    }
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let buffer = pool.as_mut()?.get_mut(&total)?.pop()?;
+    POOL_HELD.fetch_sub(total, Ordering::Relaxed);
+    Some(buffer)
+}
+
+/// Returns read-back buffers of a finished, reset list to the pool (bounded
+/// by `POOL_PER_SIZE` per size and `POOL_BYTES` total).
+pub(crate) fn recycle(backs: Vec<Back>) {
+    if backs.is_empty() || !pool_on() {
+        return;
+    }
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = pool.get_or_insert_with(std::collections::HashMap::new);
+    for back in backs {
+        let held = POOL_HELD.load(Ordering::Relaxed);
+        let kept = pool.entry(back.total).or_default();
+        if kept.len() < POOL_PER_SIZE && held.saturating_add(back.total) <= POOL_BYTES {
+            POOL_HELD.fetch_add(back.total, Ordering::Relaxed);
+            kept.push(back.buffer);
+        }
+    }
 }
 
 impl Back {
@@ -177,7 +220,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
+    let buffer = pooled(total).or_else(|| host.read_back_buffer(total))?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -194,7 +237,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back { buffer, total, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.

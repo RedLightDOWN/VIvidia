@@ -119,3 +119,51 @@
 4. **压低 GPU 墙（目标：RTX 4090 光追态 <= 28 ms）**：
    - 先验证 **Series S（720p 内部分辨率）或 1080p + DLSS 超分 + DLSS 帧生成** + `VICTORY_BVH_FENCES=0` 下 RTX 4090 的实际光线追踪开销。
    - 若部分复杂场景中 DXIL 软件模拟 BVH 遍历仍超 30 ms，可评估两级优化：优化 `bvh.rs` 发射的 DXIL slab/求交代码指令密度与波内寄存器占用；长期则评估将高频静态/TLAS 求交路径桥接至 D3D12 DXR 硬件 RT Core。
+
+---
+
+## 五、2026-11-29 CPU 提交线程优化实测（原生渲染、Series S）
+
+### 1. 当前成绩（release，无 DLSS / FrameGen）
+
+| 场景 draws/frame | 中位帧 | FPS | preparing | copying back |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,507（轻） | 32.6 ms | 30.7 | 27.6 ms | 8.9 ms |
+| 3,133（重街道） | 38.1 ms | 26.2 | 30.4 ms | 13.5 ms |
+| 3,230（重街道） | 39.8 ms | 25.2 | 30.3 ms | 13.4 ms |
+| 4,187（采样最重） | 42.1 ms | 23.7 | 30.1 ms | 12.5 ms |
+
+**结论：轻场景已过 30 FPS，重场景仍差约 5–9 ms，尚未达到“全程稳 30”。** 不以降低分辨率、DLSS、FrameGen 或已知会闪烁的开关换数字。
+
+### 2. 重场景 preparing 的实测拆分（3,133 draws）
+
+- 刷新 host copies：**9.5 ms**（8,915 次 refresh 合并成 48 次 flush，8,325 次已知无需拷贝；583 个并行，215 个单副本 2.4 ms）。
+- 卡内副本 `card_before`：**6.4 ms**，其中收集脏区间 0.6、声明/取数 2.7、录同步命令 1.9、比较规划 0.2、比较命令 0.7。
+- 写监视 `ask_once`：**4.3 ms**。
+- 卡上步骤规划（`VICTORY_CARD_STEPS=2`，约 4,000 fills）：**3.2 ms**。
+- 把 title 字节放到 flight 写之下：**2.7 ms**。
+- 发送列表：1.9 ms。
+- 回拷线程（relay）：约 13 ms，其中 landing 合并 3.9 ms、等卡约 9–16 ms；与 preparing 重叠，但仍有尾巴。
+
+### 3. 本轮保留的改动
+
+1. **Neptune 工作线程绑 P-core + 助手优先级**：`crates/victory-gpu/src/turbo.rs` 的 worker 现在调用 `keep_helper_on_fast_cores` 和 `Priority::keep`。可比窗口内刷新 10.8 → 9.4 ms。
+2. **`VICTORY_JOIN_PARTS=16`**：小幅降低每帧固定开销；`Start-GTA6-DebugLog.ps1` 仍保留 8 作为保守值，实测可用 16。
+3. **地址键快速查找**：`card_before` 的 declared/whole/dirty 判定和 relay 回拷按 copy 合并改用 `FastSet`/`FastMap`，去掉嵌套 `Arc::ptr_eq`。
+4. **分层计时**：帧线新增 `copies in the card's memory`、`refreshes in front of the steps` 等拆分，下一轮无需 profiler 即可定位。
+
+### 4. 已实测否决（不要重开）
+
+- **延迟 `shadow.writing` 快照做合批**：即使只合并不重叠副本，仍会改变跨副本别名的刷新/快照顺序；第一次实现直接把重场景打到 8–12 FPS，已完整回退。快照必须紧跟该副本的 refresh。
+- `VICTORY_TURBO_THREADS=10`：与标题线程抢核，preparing 105 ms。
+- `VICTORY_LAND_THREADS=8`：landing 合并 3.9 → 5.8 ms。
+- `VICTORY_ASK_EARLY=2`：ask 仍 4.2 ms，无收益。
+- `VICTORY_AHEAD_GAP_MB=32`：ask 4.1 → 5.7 ms。
+- `VICTORY_CARD_STEPS=1`：规划省 2.4 ms，但多出 8.8 ms 等 flight，净亏。
+
+### 5. 下一步（按收益排序）
+
+1. **刷新 9.5 ms**：只对真正需要读取的页做 `ReadProcessMemory`；当前 583 个 span 并行后仍受内核调用与页表遍历限制。若要再降，需要在不破坏 write-watch/journal 语义的前提下把单副本大 span 的页级拷贝并行化。
+2. **`card_before` 6.4 ms**：2.7 ms 的 `send::take` 与 1.9 ms 的 204 个 hash pass 是主要部分；可研究把 `send::take` 的内存搬运与同步命令录制重叠，或减少 hash pass 数。
+3. **relay 尾巴**：合并 3.9 ms，且 relay 线程等卡可达 9–16 ms；需要减少每帧 26 个 submission 的固定等待，而不是继续加线程。
+4. 任何改动都必须用实机肉眼确认；`VICTORY_CAPTURE_WORLD` 只抓偶数帧，不能发现隔帧黑屏。

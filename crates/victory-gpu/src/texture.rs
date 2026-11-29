@@ -1559,7 +1559,7 @@ impl Staging {
                     return false;
                 }
                 last.hash = Some(hash);
-                if read.iter().all(|&b| b == 0) {
+                if crate::turbo::is_all_zero(&read) {
                     return false;
                 }
                 self.detile(read);
@@ -1727,7 +1727,7 @@ impl Staging {
             u32::MAX
         };
         #[cfg(feature = "diagnostics")]
-        if tiled.iter().all(|&b| b == 0) {
+        if crate::turbo::is_all_zero(&tiled) {
             tracing::debug!(
                 memory = ?self.memory,
                 desc = ?self.layout.desc,

@@ -105,7 +105,13 @@ mod upload;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
+mod smart_back;
+#[cfg(windows)]
+mod stamp;
+#[cfg(windows)]
 mod texback;
+#[cfg(windows)]
+mod turbo;
 
 #[cfg(windows)]
 pub use host::on_failure;

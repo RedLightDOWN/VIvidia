@@ -32,6 +32,13 @@ impl Console {
             Console::SeriesS => "Xbox Series S",
         }
     }
+
+    pub const fn pipes(self) -> victory_formats::texture::Pipes {
+        match self {
+            Console::SeriesX => victory_formats::texture::Pipes::SERIES_X,
+            Console::SeriesS => victory_formats::texture::Pipes::SERIES_S,
+        }
+    }
 }
 
 static SERIES_S: AtomicBool = AtomicBool::new(false);

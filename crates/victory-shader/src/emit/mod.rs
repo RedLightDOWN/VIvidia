@@ -112,6 +112,7 @@ mod valu_tests;
 mod waterfall_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
+mod water_tile_slots;
 mod wave;
 
 use crate::dxbc::{Container, FourCC};
@@ -505,6 +506,14 @@ fn unemitted(stages: impl IntoIterator<Item = HwStage>) -> &'static str {
     }
 }
 
+/// Host-specific rewrite applied to a known program before lowering.
+pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
+    lower::host_max_wave() == 32
+        && c.digest == water_tile_slots::CONTAINER
+        && water_tile_slots::on()
+        && water_tile_slots::rewrite(native)
+}
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
@@ -512,19 +521,26 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
     let programs = crate::native_programs(dxil.data)?;
-    let native = programs
-        .iter()
+    let mut native = programs
+        .into_iter()
         .find(|p| {
             matches!(
                 p.stage,
                 HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
             )
         })
-        .ok_or(ShaderError::Unsupported {
-            offset: 0,
-            what: unemitted(programs.iter().map(|p| p.stage)),
+        .ok_or_else(|| {
+            // Re-parse stage list only on the error path.
+            let stages = crate::native_programs(dxil.data)
+                .map(|ps| ps.into_iter().map(|p| p.stage).collect::<Vec<_>>())
+                .unwrap_or_default();
+            ShaderError::Unsupported {
+                offset: 0,
+                what: unemitted(stages),
+            }
         })?;
-    let p = crate::spill::build(native)?;
+    host_form(&c, &mut native);
+    let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(&p);
