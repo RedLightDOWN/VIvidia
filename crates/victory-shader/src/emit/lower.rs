@@ -4081,12 +4081,14 @@ impl<'a> Lower<'a> {
         self.s.m.cast(self.cur, Cast::Bitcast, f, self.s.t.i32)
     }
 
-    /// `VICTORY_NAN_GUARD` (on unless `0`): a float a pixel program exports to a colour
+    /// `VICTORY_NAN_GUARD=1` (off by default): a float a pixel program exports to a colour
     /// target, or a store writes to a typed image or buffer, with NaN made 0 and an infinity
     /// ±65504, so one bad pixel does not stay in a history the title blends into each frame.
+    /// Off: the clamp also hit the shadow masks' colour exports, whose infinity is meaningful,
+    /// and drew staircase edges on characters and their cast shadows.
     fn nan_guard(&mut self, f: V, strict: bool) -> V {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_NAN_GUARD").is_none_or(|v| v != "0")) {
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_NAN_GUARD").is_some_and(|v| v == "1")) {
             return f;
         }
         let c = self.cur;

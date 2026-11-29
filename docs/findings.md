@@ -508,3 +508,18 @@ kernel copy's bandwidth, not the call count.
 
 This change does not alter which bytes are read or the order of the per-page
 dirty notes. The full `victory-gpu` library suite is 457 passed / 36 ignored.
+
+# Staircase shadow edges: the NaN guard (2026-11-29)
+
+The staircase edges on characters and their cast shadows were the
+`VICTORY_NAN_GUARD` pass: it clamped every float a pixel program exported,
+including the shadow masks, whose infinity is meaningful. A shadow mask
+written as infinity became 0 or 65504, so the mask's edge moved in whole
+mask texels.
+
+The guard is now off by default (`VICTORY_NAN_GUARD=1` asks for it), and the
+switch is part of the shader cache key: without that, a run with the switch
+could be served translations cached without it. Verified in the cell: a
+fresh translation with the guard off has no staircase; with it on the
+staircase returns. The reference folded-wave backend has the same staircase
+with the guard on, so this is not a wave64 form issue.
