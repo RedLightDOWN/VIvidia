@@ -1193,7 +1193,6 @@ fn lds_meetings(
     st: &Structured,
     all: &[bool],
     unordered: &HashSet<(usize, usize)>,
-    threads: [u32; 3],
 ) -> Option<Vec<(bool, bool)>> {
     let n = st.exits.len();
     let succ = |b: usize| -> Vec<usize> {
@@ -1243,20 +1242,7 @@ fn lds_meetings(
             }
         }
     }
-    let roots: Vec<usize> = (0..n).map(|b| find(&mut region, b)).collect();
-    let single = if super::lds_exact::on() {
-        super::lds_exact::single_thread_blocks(p, st, threads)
-    } else {
-        Vec::new()
-    };
-    for r in (0..n).filter(|&r| reads[r] && writes[r]) {
-        let blocks: Vec<usize> = (0..n).filter(|&b| !all[b] && roots[b] == r).collect();
-        if super::lds_exact::exact_region(p, &blocks, &single, LOCAL_WAVES.get()).is_ok() {
-            continue;
-        }
-        if super::lds_flags::on() && super::lds_flags::flag_region(p, st, &blocks).is_ok() {
-            continue;
-        }
+    if (0..n).any(|r| reads[r] && writes[r]) {
         return None;
     }
     let mut meet = vec![(false, false); n];
@@ -1486,32 +1472,6 @@ pub(super) fn host_rdna() -> u32 {
         return bits;
     }
     if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
-}
-
-/// The form a pixel program is translated in for draws under the console's sample mask
-/// ([`with_pixel_mask`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PixelMask {
-    /// The row of the input signature the program reads `SV_Position` from when its own
-    /// signature has none ([`super::position_row`]); `None`, after the program's other rows.
-    pub position_row: Option<u32>,
-}
-
-thread_local! {
-    static PIXEL_MASK: std::cell::Cell<Option<PixelMask>> = const { std::cell::Cell::new(None) };
-}
-
-/// Runs `f` (a translation, on this thread) with pixel programs made for draws under the
-/// console's sample mask (`OMSetSampleMaskX`).
-pub fn with_pixel_mask<R>(mask: PixelMask, f: impl FnOnce() -> R) -> R {
-    struct Back(Option<PixelMask>);
-    impl Drop for Back {
-        fn drop(&mut self) {
-            PIXEL_MASK.set(self.0);
-        }
-    }
-    let _back = Back(PIXEL_MASK.replace(Some(mask)));
-    f()
 }
 
 /// The refusal of a first half of an interpolation whose result is read
@@ -1869,7 +1829,7 @@ impl<'a> Lower<'a> {
                             })
                         });
                         let mut lds_ok = !(s.lds_dwords > 0 && group > 32) || ok;
-                        if !lds_ok && let Some(meet) = lds_meetings(p, x.st, &all, &lds_order.unordered, cs.threads) {
+                        if !lds_ok && let Some(meet) = lds_meetings(p, x.st, &all, &lds_order.unordered) {
                             lds_meet = Some((all.clone(), meet));
                             lds_ok = true;
                         }
@@ -1925,7 +1885,7 @@ impl<'a> Lower<'a> {
                         why.push("LDS in a group over 32");
                         match all_lane_blocks(x.st) {
                             None => why.push("an indirect exit"),
-                            Some(all) if lds_meetings(p, x.st, &all, &lds_order.unordered, cs.threads).is_none() => {
+                            Some(all) if lds_meetings(p, x.st, &all, &lds_order.unordered).is_none() => {
                                 why.push("an LDS read and write in one lane-branch region")
                             }
                             Some(_) => {}
@@ -2057,7 +2017,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        let mut lower = Lower {
+        Lower {
             s,
             x,
             bad,
@@ -2184,34 +2144,6 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
-        };
-        lower.hoist_lds_inits();
-        lower
-    }
-
-    /// The LDS dwords a compute program initialises for accumulation
-    /// ([`super::lds_init::init_hoists`]), stored with their starting values by every thread
-    /// first thing, then a group barrier (not for a group of one host wave).
-    fn hoist_lds_inits(&mut self) {
-        let StageIo::Cs(cs) = &self.x.native.io else {
-            return;
-        };
-        if self.s.mesh.is_some() || !super::lds_init::on() {
-            return;
-        }
-        let inits = super::lds_init::init_hoists(self.x.p, cs.lds_bytes() / 4);
-        if inits.is_empty() {
-            return;
-        }
-        let e = self.s.entry;
-        let lds = self.s.lds();
-        for (dword, value) in inits {
-            let (at, k) = (self.s.m.i32(dword), self.s.m.i32(value));
-            let ptr = self.s.m.element(e, lds, at);
-            self.s.m.store(e, ptr, k);
-        }
-        if cs.threads.iter().product::<u32>() > 32 {
-            self.group_sync(e);
         }
     }
 
@@ -2882,11 +2814,6 @@ impl<'a> Lower<'a> {
         self.cur = self.s.entry;
         self.find_sections();
         self.inputs()?;
-        if self.s.pixel
-            && let Some(mask) = PIXEL_MASK.get()
-        {
-            self.pixel_mask(mask).map_err(|w| unsupported(0, w))?;
-        }
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
@@ -3155,50 +3082,6 @@ impl<'a> Lower<'a> {
             return Val::Missing("a 16-bit input");
         }
         self.load_any_input(id, col)
-    }
-
-    fn pixel_mask(&mut self, mask: PixelMask) -> Result<(), Why> {
-        self.s.flags &= !flags::EARLY_DEPTH_STENCIL;
-        if !self.s.inputs.iter().any(|e| e.kind == 3) {
-            let after = self.s.inputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
-            let row = mask.position_row.unwrap_or(after);
-            if self.s.inputs.iter().any(|e| e.row == Some(row)) {
-                return Err("the row of the position the sample mask reads is another input's");
-            }
-            let interp = if self.s.outputs.iter().any(|e| matches!(e.kind, 18 | 19)) { 5 } else { 4 };
-            self.s.inputs.push(SigElement {
-                name: "SV_Position".into(),
-                index: 0,
-                kind: 3,
-                comp: 9,
-                interp,
-                row: Some(row),
-                col: 0,
-                cols: 4,
-                usage: 0,
-                half: false,
-            });
-        }
-        let entry = self.s.entry;
-        let one = self.s.m.i32(1);
-        let mut parity = [one; 2];
-        for (c, bit) in parity.iter_mut().enumerate() {
-            let Val::I32(bits) = self.input(Input::Position(c as u8)) else {
-                return Err("the pixel's position for the sample mask");
-            };
-            let f = self.s.m.cast(entry, Cast::Bitcast, bits, self.s.t.f32);
-            let i = self.s.m.cast(entry, Cast::FpToUi, f, self.s.t.i32);
-            *bit = self.s.m.bin(entry, Bin::And, i, one);
-        }
-        let y = self.s.m.bin(entry, Bin::Shl, parity[1], one);
-        let place = self.s.m.bin(entry, Bin::Or, parity[0], y);
-        let mask = self.host_word(RootType::Other(super::shader::USER_PIXEL_MASK), 0, 0);
-        let kept = self.s.m.bin(entry, Bin::LShr, mask, place);
-        let kept = self.s.m.bin(entry, Bin::And, kept, one);
-        let zero = self.s.m.i32(0);
-        let kill = self.s.m.cmp(entry, pred::EQ, kept, zero);
-        self.s.op(entry, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
-        Ok(())
     }
 
     /// An input element's channel as declared (16-bit ones as 32-bit floats).

@@ -148,7 +148,7 @@
 ### 3. 本轮保留的改动
 
 1. **Neptune 工作线程绑 P-core + 助手优先级**：`crates/victory-gpu/src/turbo.rs` 的 worker 现在调用 `keep_helper_on_fast_cores` 和 `Priority::keep`。可比窗口内刷新 10.8 → 9.4 ms。
-2. **`VICTORY_JOIN_PARTS=16`**：小幅降低每帧固定开销；`Start-GTA6-DebugLog.ps1` 与 `measure.ps1` 已统一为 16。
+2. **`VICTORY_JOIN_PARTS=16`**：小幅降低每帧固定开销；`Start-GTA6-DebugLog.ps1` 仍保留 8 作为保守值，实测可用 16。
 3. **地址键快速查找**：`card_before` 的 declared/whole/dirty 判定和 relay 回拷按 copy 合并改用 `FastSet`/`FastMap`，去掉嵌套 `Arc::ptr_eq`。
 4. **分层计时**：帧线新增 `copies in the card's memory`、`refreshes in front of the steps` 等拆分，下一轮无需 profiler 即可定位。
 
@@ -167,41 +167,3 @@
 2. **`card_before` 6.4 ms**：2.7 ms 的 `send::take` 与 1.9 ms 的 204 个 hash pass 是主要部分；可研究把 `send::take` 的内存搬运与同步命令录制重叠，或减少 hash pass 数。
 3. **relay 尾巴**：合并 3.9 ms，且 relay 线程等卡可达 9–16 ms；需要减少每帧 26 个 submission 的固定等待，而不是继续加线程。
 4. 任何改动都必须用实机肉眼确认；`VICTORY_CAPTURE_WORLD` 只抓偶数帧，不能发现隔帧黑屏。
-
----
-
-## 六、2026-11-29 从 Leonida Continued（mandy-main）合入非光追优化
-
-参考仓库：`C:\Users\BlueDarkUP\.gemini\antigravity\brain\c5a47847-68aa-4cc5-94ce-f335ed70ef7c\scratch\mandy\mandy-main\d3d12`。只取非光追、可独立验证的部分；没有导入 `bvh.rs`、`LEONIDA_BVH_BUILDER` 或 BVH arena 代码，也没有启用 DLSS/FrameGen。
-
-### 已合入并编译/测试
-
-1. **Step 1（xmem）**：`VICTORY_SECTION_MB=16`，section 按 16 MiB 分块；`victory-hle --lib xmem` 22 passed。
-2. **Step 2（host 路径）**：
-   - `rootcache.rs` + `VICTORY_STATE_CACHE` 接入 `draw.rs`；
-   - `VICTORY_ALIAS_DIRECT=1`（R32_UINT/R32_SINT -> R9G9B9E5 直接 CopyTextureRegion）；
-   - `VICTORY_PLACED_TITLE=1`；
-   - `VICTORY_INDIRECT_BATCH=3|4`（stores_declared / stores_bound / Spans）；
-   - `victory-gpu --lib` 463 passed。
-3. **Step 3（画面稳定性）**：
-   - `VICTORY_STATIC_SAMPLERS_LINEAR`（仅 `PS_Composite`）；
-   - ambient 的 NaN/Inf 清理、`Role::Reflect` / `Role::Alpha`，以及 `VICTORY_REFLECT_MOST=0.5`、`VICTORY_AMBIENT_ALPHA=4`；
-   - `OMSetSampleMaskX`（slot 142）+ 采样掩码像素着色器；
-   - 修复 `ambient.rs` 中 `guard_reflect` 的 `unused` -> `once`（Set cbuffer 第 12 个字段）。
-4. **Step 4（Wave32 编译优化，部分）**：
-   - `bitcode/opt.rs` 的 `GUARDS`（128）和 `CHAINS`（256）清理 pass，默认集合 447，`VICTORY_SHADER_OPT=511` 可开全部；
-   - `lds_init`：单线程累加器初始化提升到组屏障前；
-   - `lds_flags`：只举起 LDS flag 的 lane-branch 区域；
-   - `lds_exact`：单线程 LDS 区域、读写范围不相交的区域；
-   - 以上 LDS 开关均进入 shader cache key：`VICTORY_LDS_INIT_HOIST`、`VICTORY_LDS_FLAGS`、`VICTORY_LDS_EXACT`。
-
-### 明确未合入
-
-- `paired.rs`（paired lane form）：需要修改 lowering 的 2,000+ 行，且会与 VIvidia 自有的 `water_tile_slots`、`round_even`、`nan_guard` 交织；不能整文件替换。需单独移植并实机验证。
-- `halves.rs`、`port_descriptors.rs`、`port_cbv.rs`、`BARRIER_MERGE`、`COPYBACK_ELIDE`：依赖 Leonida 的 emitter / 同步 API，或会改变同步/回拷语义；本轮不冒险合入。
-
-### 配置与验证状态
-
-- `C:\GTA6\Start-GTA6-DebugLog.ps1` 与 `C:\GTA6\work\measure.ps1` 已加入：`VICTORY_ALIAS_DIRECT=1`、`VICTORY_PLACED_TITLE=1`、`VICTORY_STATE_CACHE=1`、`VICTORY_INDIRECT_BATCH=4`、`VICTORY_REFLECT_MOST=0.5`、`VICTORY_AMBIENT_ALPHA=4`、`VICTORY_STATIC_SAMPLERS_LINEAR=PS_Composite`、`VICTORY_LDS_INIT_HOIST=1`、`VICTORY_LDS_FLAGS=1`、`VICTORY_LDS_EXACT=1`，并把 `VICTORY_JOIN_PARTS` 对齐为 16。
-- `cargo build --release -p victory` 通过；`victory-gpu --lib` 463 passed；`cargo xtask policy` 306 files ok。
-- **未运行游戏测帧**：按要求留给用户先检查代码、再自行运行 170s 静音测帧并确认画面。

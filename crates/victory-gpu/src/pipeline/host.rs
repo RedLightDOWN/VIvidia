@@ -91,56 +91,6 @@ impl Default for GraphicsState {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum LinearScope {
-    None,
-    All,
-    Named(Vec<String>),
-}
-
-impl LinearScope {
-    fn parse(set: &str) -> LinearScope {
-        match set.trim() {
-            "" | "0" => LinearScope::None,
-            "1" => LinearScope::All,
-            names => LinearScope::Named(
-                names.split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned).collect(),
-            ),
-        }
-    }
-
-    fn takes(&self, hash: &str, container: &[u8]) -> bool {
-        match self {
-            LinearScope::None => false,
-            LinearScope::All => true,
-            LinearScope::Named(names) => names.iter().any(|name| {
-                name.eq_ignore_ascii_case(hash)
-                    || container.windows(name.len()).any(|w| w == name.as_bytes())
-            }),
-        }
-    }
-}
-
-fn linear_filter(filter: u32) -> u32 {
-    if filter & 0x7f != 0x54 && filter & 0x7f != 0x55 {
-        filter & 0x180 | 0x15
-    } else {
-        filter
-    }
-}
-
-fn static_filter(shader: &Shader, filter: u32) -> u32 {
-    static SCOPE: std::sync::OnceLock<LinearScope> = std::sync::OnceLock::new();
-    let scope = SCOPE.get_or_init(|| {
-        let scope = LinearScope::parse(&std::env::var("VICTORY_STATIC_SAMPLERS_LINEAR").unwrap_or_default());
-        if scope != LinearScope::None {
-            tracing::info!(?scope, "VICTORY_STATIC_SAMPLERS_LINEAR: immediate samplers made linear");
-        }
-        scope
-    });
-    if scope.takes(&shader.hash, &shader.container) { linear_filter(filter) } else { filter }
-}
-
 /// Integer render target formats: D3D12 cannot blend into them.
 fn integer_format(f: DXGI_FORMAT) -> bool {
     matches!(
@@ -198,30 +148,6 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
         }
     }
     host
-}
-
-impl Clone for GraphicsState {
-    fn clone(&self) -> Self {
-        let names = self.names.clone();
-        let mut inputs = self.inputs.clone();
-        for (input, name) in inputs.iter_mut().zip(&names) {
-            input.SemanticName = windows::core::PCSTR(name.as_ptr().cast());
-        }
-        Self {
-            blend: self.blend,
-            sample_mask: self.sample_mask,
-            rasterizer: self.rasterizer,
-            depth: self.depth,
-            depth_bounds: self.depth_bounds,
-            inputs,
-            names,
-            strip_cut: self.strip_cut,
-            topology: self.topology,
-            targets: self.targets,
-            depth_format: self.depth_format,
-            samples: self.samples,
-        }
-    }
 }
 
 impl GraphicsState {
@@ -652,7 +578,7 @@ impl HostPipeline {
             super::samplers::know(&t.static_samplers);
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
-                    Filter: D3D12_FILTER(static_filter(shader, s.filter_for_host(aniso_point_mip_supported)) as i32),
+                    Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
                     AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
                     AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),

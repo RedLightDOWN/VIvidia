@@ -81,9 +81,6 @@ fn build() -> [u8; 32] {
             "VICTORY_THREAD_TICKET",
             "VICTORY_LDS_LOOP_ATOMICS",
             "VICTORY_LDS_BOUNDS",
-            "VICTORY_LDS_INIT_HOIST",
-            "VICTORY_LDS_FLAGS",
-            "VICTORY_LDS_EXACT",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -134,50 +131,15 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    host_shader_as(container, None)
-}
-
-/// The translation of a pixel shader container for draws under the console's
-/// sample mask (`victory_shader::emit::with_pixel_mask`).
-#[cfg(windows)]
-pub(crate) fn host_shader_masked(
-    container: &[u8],
-    mask: victory_shader::emit::PixelMask,
-) -> Result<HostShader, String> {
-    host_shader_as(container, Some(mask))
-}
-
-fn host_shader_as(
-    container: &[u8],
-    mask: Option<victory_shader::emit::PixelMask>,
-) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| {
-        let run = || victory_shader::emit::translate(c).map_err(|e| e.to_string());
-        match mask {
-            Some(mask) => victory_shader::emit::with_pixel_mask(mask, run),
-            None => run(),
-        }
-    };
-    let key = mask_key(build(), mask);
+    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     let shader = match CACHE.get() {
-        Some(cache) => cached(cache, &key, container, translate),
+        Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),
     }?;
     // Its static samplers into the list every process makes them from.
     #[cfg(windows)]
     crate::pipeline::samplers::know(&shader.static_samplers);
     Ok(shader)
-}
-
-fn mask_key(key: [u8; 32], mask: Option<victory_shader::emit::PixelMask>) -> [u8; 32] {
-    let Some(mask) = mask else {
-        return key;
-    };
-    let mut hash = blake3::Hasher::new();
-    hash.update(&key);
-    hash.update(b"pixel program under the console's sample mask");
-    hash.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
-    *hash.finalize().as_bytes()
 }
 
 /// The cache entry's converter: the build and the container in, the

@@ -2679,40 +2679,6 @@ enum Step {
     Placed(place::Placed),
 }
 
-/// Runs of addresses, joined where they meet or overlap.
-#[derive(Default)]
-pub(crate) struct Spans(std::collections::BTreeMap<u64, u64>);
-
-impl Spans {
-    /// Adds `[start, end)`.
-    pub(crate) fn add(&mut self, start: u64, end: u64) {
-        if end <= start {
-            return;
-        }
-        let (mut start, mut end) = (start, end);
-        if let Some((&s, &e)) = self.0.range(..start).next_back()
-            && e >= start
-        {
-            if e >= end {
-                return;
-            }
-            start = s;
-        }
-        let inside: Vec<u64> = self.0.range(start..=end).map(|(&s, _)| s).collect();
-        for s in inside {
-            if let Some(e) = self.0.remove(&s) {
-                end = end.max(e);
-            }
-        }
-        self.0.insert(start, end);
-    }
-
-    /// Whether any byte of `[start, end)` is in a run.
-    pub(crate) fn touches(&self, start: u64, end: u64) -> bool {
-        end > start && self.0.range(..end).next_back().is_some_and(|(_, &e)| e > start)
-    }
-}
-
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -2767,10 +2733,6 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
-    /// Title memory ranges shaders recorded in this list may write.
-    shader_spans: Spans,
-    /// Title memory ranges shaders recorded since the open indirect batch may write.
-    batch_spans: Spans,
 }
 
 impl Deferred {
@@ -3289,18 +3251,6 @@ fn fill_is_titles(src: usize, len: usize) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     let on = *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_TITLE").is_some_and(|v| v == "1"));
     on && len <= SMALL && (crate::watch::written_since_taken(src, len) || !crate::watch::landed_lately(src, len, 600))
-}
-
-/// Whether a copy at its place in a list ([`place`]) into bytes that flights in the air have declared
-/// written, but that no shader's write went into lately, is taken for the title's own (`VICTORY_PLACED_TITLE=1`;
-/// off by default).
-fn placed_is_titles(dst: usize, len: usize, declared: bool) -> bool {
-    const SMALL: usize = 64 << 10;
-    static ON: OnceLock<bool> = OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_TITLE").is_some_and(|v| v == "1"));
-    static UNDECLARED: OnceLock<bool> = OnceLock::new();
-    let undeclared = *UNDECLARED.get_or_init(|| !std::env::var_os("VICTORY_PLACED_UNDECLARED").is_some_and(|v| v == "0"));
-    on && len <= SMALL && ((!declared && undeclared) || !crate::watch::landed_lately(dst, len, 600))
 }
 
 /// Diagnostics: the waits for flights, by what waited, why it was not done
@@ -7759,32 +7709,6 @@ impl HostList {
         self.deferred().copies.push(Step::Fill(dst as usize, src as usize, len, to));
     }
 
-    /// Shaders recorded in this list may write `[address, address + len)` of title memory.
-    pub(crate) fn shaders_write(&self, address: u64, len: u64) {
-        let mut deferred = self.deferred();
-        let end = address.saturating_add(len);
-        deferred.shader_spans.add(address, end);
-        deferred.batch_spans.add(address, end);
-    }
-
-    /// A batch of indirect records was opened in this list: what its shaders may write is
-    /// kept anew from here ([`HostList::shaders_wrote_since`]).
-    pub(crate) fn batch_opened(&self) {
-        self.deferred().batch_spans = Spans::default();
-    }
-
-    /// Whether shaders this list was told of ([`HostList::shaders_write`]) since its open batch
-    /// was opened ([`HostList::batch_opened`]) may write any of `[address, address + len)`.
-    pub(crate) fn shaders_wrote_since(&self, address: u64, len: u64) -> bool {
-        self.deferred().batch_spans.touches(address, address.saturating_add(len))
-    }
-
-    /// Whether shaders recorded in this list so far may have written any of
-    /// `[address, address + len)` of title memory ([`HostList::shaders_write`]).
-    pub(crate) fn shaders_wrote(&self, address: u64, len: u64) -> bool {
-        self.deferred().shader_spans.touches(address, address.saturating_add(len))
-    }
-
     /// Brings `[address, address + len)` of a buffer's host copy up to date
     /// when the list is submitted (once per range until a title copy
     /// intervenes), keeping the copy alive until the list is reset.
@@ -8304,12 +8228,11 @@ impl HostList {
                         crate::heap_marks::prep_wrote();
                     }
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
-                    let titles = !free && p.titles(air);
                     batch.fill();
-                    if free || titles {
+                    if free {
                         batch.title_written();
                     }
-                    if let Some(bytes) = p.prepare(free, titles) {
+                    if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
                     }
                     (started, p.len)
