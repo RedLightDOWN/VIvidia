@@ -167,3 +167,12 @@
 2. **`card_before` 6.4 ms**：2.7 ms 的 `send::take` 与 1.9 ms 的 204 个 hash pass 是主要部分；可研究把 `send::take` 的内存搬运与同步命令录制重叠，或减少 hash pass 数。
 3. **relay 尾巴**：合并 3.9 ms，且 relay 线程等卡可达 9–16 ms；需要减少每帧 26 个 submission 的固定等待，而不是继续加线程。
 4. 任何改动都必须用实机肉眼确认；`VICTORY_CAPTURE_WORLD` 只抓偶数帧，不能发现隔帧黑屏。
+
+### 2026-11-29 卡内副本页读批量化
+
+- `Shadow::take` 原来每 4 KiB 调一次 `copy_mapped`（`ReadProcessMemory`），约 70 MB/帧 → 17,000 次内核读取，刷新 14.5–15.5 ms。
+- 改为每次 64 KiB 读取，再在块内按页做原有的 `dword_runs`/`changed`/`card_changed_runs`；整页比较走 `word_runs` 的 AVX2 路径，未对齐时自动回退。
+- 同存档约 6,000 draws：刷新 14.5–15.5 → 12.9–13.3 ms，preparing ~40 → ~36–37 ms。帧仍 44–45 ms，剩余大头是 `card_before` 6.0–6.3、ask 4.2–4.5、fills/copies 4.4–5.0。
+- 256 KiB 块未继续收益（13–14 ms），说明剩余是内核拷贝带宽而非调用次数。
+- `victory-gpu --lib`：457 passed / 36 ignored。
+- 启动/测帧脚本统一为 `JOIN_PARTS=32`、`JOIN_LISTS=96`、`TURBO_THREADS=8`；测帧结束自动调用 `unmute-game.ps1`。

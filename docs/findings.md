@@ -489,3 +489,22 @@ The target is 33.3 ms; 3,133 draws are at 38.1. The next gains must come from
 the 9.5 ms refresh and 6.4 ms card-copy preparation, not from more worker threads.
 Splitting a large single-copy refresh into page-level work would need to preserve
 the write-watch journal, the partial-page history, and the pending-write gaps.
+
+# Bulk page reads for card-side copies (2026-11-29)
+
+`Shadow::take` read title memory one 4 KiB page at a time: 70 MB a frame became
+about 17,000 `ReadProcessMemory` calls, and the refresh line sat at 14.5-15.5 ms.
+It now reads a 64 KiB chunk per call and walks the page boundaries inside the
+chunk, keeping the same `dword_runs`/`changed`/`card_changed_runs` work per page.
+The per-page compare uses `word_runs`, which takes the AVX2 path when the page
+is whole-word aligned and falls back to the dword form otherwise.
+
+Measured on the current save, same launcher and 7 leave-out list, around 6,000
+draws: refreshes 14.5-15.5 -> 12.9-13.3 ms, preparing ~40 -> ~36-37 ms. The
+frame is still 44-45 ms because `card_before` (6.0-6.3), the write-watch ask
+(4.2-4.5), fills/copies (4.4-5.0) and the title's own 7-8 ms remain. A 256 KiB
+chunk was tried and was not better (13-14 ms); the remaining cost is the
+kernel copy's bandwidth, not the call count.
+
+This change does not alter which bytes are read or the order of the per-page
+dirty notes. The full `victory-gpu` library suite is 457 passed / 36 ignored.

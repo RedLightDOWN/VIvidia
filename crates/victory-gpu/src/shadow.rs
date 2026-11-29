@@ -4698,35 +4698,48 @@ impl Shadow {
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
+        // One read for a run of pages: page by page these were 17,000 kernel
+        // copies a frame (70 MB in 4 KiB pieces), the refresh's 13-15 ms.
+        const CHUNK: usize = 64 << 10;
         TITLE.with_borrow_mut(|title| {
-            title.resize(PAGE, 0);
+            title.resize(CHUNK, 0);
             let mut at = from;
             while at < to {
-                let n = (PAGE - at % PAGE).min(to - at);
-                let title = &mut title[..n];
+                let n = (to - at).min(CHUNK);
+                let chunk = &mut title[..n];
                 // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
-                // SAFETY: inside the mapping of the copy's CPU side, which
-                // nothing else reads or writes there (the card copies from
-                // it): no shader's range holds it, and the parts of a
-                // refresh lie apart.
-                let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
-                let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
-                for &(a, len) in &runs {
-                    held[a..a + len].copy_from_slice(&title[a..a + len]);
-                    self.changed(at - start + a, at - start + a + len);
+                crate::host::copy_mapped(chunk.as_mut_ptr(), at as *const u8, n, false);
+                let mut off = 0;
+                while off < n {
+                    // A page boundary cuts the piece; the first may be a tail.
+                    let piece = (PAGE - (at + off) % PAGE).min(n - off);
+                    let title = &chunk[off..off + piece];
+                    let here = at + off;
+                    // SAFETY: inside the mapping of the copy's CPU side, which
+                    // nothing else reads or writes there (the card copies from
+                    // it): no shader's range holds it, and the parts of a
+                    // refresh lie apart.
+                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(here - start), piece) };
+                    let was = crate::host::upcheck::on().then(|| held.to_vec());
+                    // Whole pages go as words: the AVX2 compare is the fast
+                    // form here, and falls back to the dword runs itself.
+                    let runs = if whole { vec![(0, piece)] } else { word_runs(here, held, title) };
+                    for &(a, len) in &runs {
+                        held[a..a + len].copy_from_slice(&title[a..a + len]);
+                        self.changed(here - start + a, here - start + a + len);
+                    }
+                    self.card_changed_runs(runs.iter().map(|&(a, len)| (here - start + a, here - start + a + len)));
+                    if let Some(was) = was {
+                        crate::host::upcheck::note(self.id, here - start, &was, held);
+                    }
+                    SEND[0].fetch_add(piece as u64, Ordering::Relaxed);
+                    if runs.is_empty() {
+                        SEND[1].fetch_add(piece as u64, Ordering::Relaxed);
+                    }
+                    SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
+                    SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                    off += piece;
                 }
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
-                if let Some(was) = was {
-                    crate::host::upcheck::note(self.id, at - start, &was, held);
-                }
-                SEND[0].fetch_add(n as u64, Ordering::Relaxed);
-                if runs.is_empty() {
-                    SEND[1].fetch_add(n as u64, Ordering::Relaxed);
-                }
-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
                 at += n;
             }
         });
