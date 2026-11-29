@@ -719,6 +719,38 @@ fn page_table_mut() -> RwLockWriteGuard<'static, Pages> {
     PAGES.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The most pages of one section: `VICTORY_SECTION_MB=<MiB>` makes an
+/// allocation of sections of that many MiB at most (unset, 0 or not a
+/// number: all its pages in one section, as before).
+fn section_pages() -> usize {
+    static PAGES: LazyLock<usize> = LazyLock::new(|| {
+        let pages = pages_per_section(std::env::var("VICTORY_SECTION_MB").ok().as_deref());
+        if pages == usize::MAX || on_wine() {
+            return usize::MAX;
+        }
+        if port_on() {
+            tracing::warn!(
+                "VICTORY_SECTION_MB is left out with VICTORY_PORT_CONSTANTS=1: renderer port 1 needs its 32-bit heap in one section"
+            );
+            return usize::MAX;
+        }
+        tracing::info!(
+            mb = pages * PAGE / MIB,
+            "physical pages: an allocation is made of sections of at most this many MiB (VICTORY_SECTION_MB)"
+        );
+        pages
+    });
+    *PAGES
+}
+
+/// [`section_pages`] for a value of `VICTORY_SECTION_MB`: whole MiB.
+fn pages_per_section(mb: Option<&str>) -> usize {
+    match mb.and_then(|mb| mb.trim().parse::<usize>().ok()).map_or(0, |mb| mb.saturating_mul(MIB / PAGE)) {
+        0 => usize::MAX,
+        pages => pages,
+    }
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -730,61 +762,71 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     // SAFETY: checked non-null.
     let n = unsafe { *count };
-    let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
+    if n.checked_mul(PAGE).is_none_or(|size| size == 0) {
         return 0;
-    };
-    // A pagefile-backed section of `size` bytes, its pages committed when
-    // first mapped or written (`commit`): the title asks for 6.1
-    // GiB at once, which a busy host often cannot commit (error 1450).
-    // SAFETY: plain section creation.
-    let handle = unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            std::ptr::null(),
-            // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
-            (size as u64 >> 32) as u32,
-            size as u32,
-            std::ptr::null(),
-        )
-    };
-    if handle.is_null() {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
-        // SAFETY: checked non-null.
-        unsafe { count.write(0) };
-        return 0;
+    }
+    // Pagefile-backed sections of `n` pages in all ([`section_pages`] each
+    // at most), their pages committed when first mapped or written
+    // (`commit`): the title asks for 6.1 GiB at once, which a busy host
+    // often cannot commit (error 1450).
+    let per = section_pages().clamp(1, n);
+    let mut sections: Vec<Arc<Section>> = Vec::with_capacity(n.div_ceil(per));
+    for first in (0..n).step_by(per) {
+        let here = per.min(n - first);
+        let size = here * PAGE;
+        // SAFETY: plain section creation.
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                // Under Wine a committed section is a sparse file, free until
+                // touched, and committing a reserved one page by page costs a
+                // wineserver request each that scans every range committed so
+                // far: commit it whole there.
+                PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+                (size as u64 >> 32) as u32,
+                size as u32,
+                std::ptr::null(),
+            )
+        };
+        if handle.is_null() {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
+            // SAFETY: checked non-null.
+            unsafe { count.write(0) };
+            return 0;
+        }
+        sections.push(Arc::new(Section {
+            handle,
+            pages: here,
+            window: std::sync::OnceLock::new(),
+            committed: (0..here.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        }));
     }
     tracing::debug!(
         n,
+        sections = sections.len(),
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    let section = Arc::new(Section {
-        handle,
-        pages: n,
-        window: std::sync::OnceLock::new(),
-        committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
-    });
+    for section in &sections {
+        victory_gpu::title_memory_section(section.handle as usize, (section.pages * PAGE) as u64, on_wine());
+    }
     let mut table = page_table_mut();
     let Some(first) = table.take(n) else {
         drop(table);
         // The title keeps 21 bits of a number (`FRAMES`).
         tracing::warn!(n, "XMemAllocatePhysicalPages: out of page numbers");
-        // SAFETY: checked non-null. The section goes with `section`.
+        // SAFETY: checked non-null. The sections go with `sections`.
         unsafe { count.write(0) };
         return 0;
     };
     for index in 0..n {
         let slice = Slice {
-            section: section.clone(),
-            index,
+            section: sections[index / per].clone(),
+            index: index % per,
         };
         table.pages.insert(first + index * FRAMES, slice);
     }

@@ -66,6 +66,10 @@ pub(crate) struct Shader {
     pub(crate) ambient: Option<crate::ambient::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    #[cfg(windows)]
+    pub(crate) mask: Option<victory_shader::emit::PixelMask>,
+    #[cfg(windows)]
+    masked_twins: Mutex<Vec<Arc<Shader>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -118,6 +122,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                mask: None,
+                #[cfg(windows)]
+                masked_twins: Mutex::new(Vec::new()),
             })
         })
         .clone()
@@ -136,9 +144,14 @@ pub(crate) struct Translated {
     pub(crate) stores: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
+    /// Whether it can store to buffer memory otherwise than through a buffer view
+    /// ([`stores_past_views`]); true when its code is not known.
+    pub(crate) stores_past_views: bool,
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
+    /// Whether all its buffer stores go through views bound to it ([`stores_bound`]).
+    pub(crate) bound: std::sync::atomic::AtomicU8,
 }
 
 #[cfg(windows)]
@@ -148,7 +161,7 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let done = translate(&self.container);
+                let done = translate(&self.container, self.mask);
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
@@ -187,6 +200,28 @@ impl Shader {
 
 #[cfg(windows)]
 impl Shader {
+    pub(crate) fn translation_made(&self) -> Option<&Translated> {
+        self.translated.get()?.as_ref()
+    }
+
+    pub(crate) fn masked(&self, mask: victory_shader::emit::PixelMask) -> Arc<Shader> {
+        let mut twins = self.masked_twins.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(twin) = twins.iter().find(|t| t.mask == Some(mask)) {
+            return twin.clone();
+        }
+        let twin = Arc::new(Shader {
+            stage: self.stage,
+            hash: self.hash.clone(),
+            container: self.container.clone(),
+            ambient: None,
+            translated: OnceLock::new(),
+            mask: Some(mask),
+            masked_twins: Mutex::new(Vec::new()),
+        });
+        twins.push(twin.clone());
+        twin
+    }
+
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::{Container, FourCC};
@@ -197,7 +232,7 @@ impl Shader {
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8]) -> Result<Translated, String> {
+fn translate(container: &[u8], mask: Option<victory_shader::emit::PixelMask>) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -206,13 +241,17 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let host = match mask {
+        Some(mask) => crate::shader_cache::host_shader_masked(container, mask)?,
+        None => crate::shader_cache::host_shader(container)?,
+    };
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    let stores_past_views = programs.is_empty() || programs.iter().any(stores_past_views);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -231,7 +270,9 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         tables,
         stores,
         stores_by_address,
+        stores_past_views,
         picks: Default::default(),
+        bound: Default::default(),
     })
 }
 
@@ -389,6 +430,142 @@ fn stores(program: &victory_shader::NativeProgram) -> bool {
     })
 }
 
+/// Whether a console program can store to buffer memory otherwise than through a buffer view.
+#[cfg(windows)]
+fn stores_past_views(program: &victory_shader::NativeProgram) -> bool {
+    use victory_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return true;
+    };
+    code.iter().any(|i| {
+        let name = i.name();
+        match i.encoding {
+            Encoding::Mubuf | Encoding::Mtbuf => name.is_none(),
+            Encoding::Smem | Encoding::Flat | Encoding::Global => {
+                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+            }
+            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+            _ => false,
+        }
+    })
+}
+
+/// Whether everything a console program can store to buffers goes through views a list is told
+/// of at every bind of it (`VICTORY_INDIRECT_BATCH=4`).
+#[cfg(windows)]
+fn stores_in_bound_views(program: &victory_shader::NativeProgram) -> bool {
+    use victory_shader::gfx10::Fields;
+    use victory_shader::native::{ResourceType, RootType};
+    use victory_shader::resource::{Role, Source};
+    if !stores(program) {
+        return true;
+    }
+    if stores_past_views(program) || victory_shader::spill::is_spilled(program) {
+        return false;
+    }
+    let Ok(p) = victory_shader::spill::build(program) else {
+        return false;
+    };
+    let plain = victory_shader::resource::track(&p, &program.layout, program.stage, None);
+    let res = plain.or_else(|_| {
+        let st = victory_shader::structure::structure(&p);
+        victory_shader::resource::track(&p, &program.layout, program.stage, st.as_ref().ok())
+    });
+    let Ok(res) = res else {
+        return false;
+    };
+    let declared = |leaf: &Source| match leaf {
+        Source::Loaded { load, first } => {
+            let Some((_, a)) = res.scalar.iter().find(|(site, _)| site == load) else {
+                return false;
+            };
+            let Some(rp) = program.layout.get(a.param) else {
+                return false;
+            };
+            if rp.root != RootType::Table || a.dynamic.is_some() {
+                return false;
+            }
+            let descriptor = (a.offset / 4 + u32::from(*first)) / 8;
+            program
+                .used
+                .iter()
+                .find(|u| u.root == RootType::Table && u.user_data == rp.user_data && u.table_offset_dwords / 8 == descriptor)
+                .is_some_and(|u| u.kind == ResourceType::Uav)
+        }
+        Source::Built { address, .. } => program.layout.get(address.param).is_some_and(|rp| {
+            rp.root == RootType::Descriptor
+                && program
+                    .used
+                    .iter()
+                    .find(|u| u.root == RootType::Descriptor && u.user_data == rp.user_data)
+                    .is_some_and(|u| u.kind == ResourceType::Uav)
+        }),
+        _ => false,
+    };
+    p.blocks.iter().enumerate().all(|(b, block)| {
+        block.insts.iter().enumerate().all(|(i, inst)| {
+            let name = inst.name();
+            let stores = matches!(inst.fields, Fields::Buffer { .. }) && (name.contains("store") || name.contains("atomic"));
+            let mut found = res.descriptors.iter().filter(|d| d.site == (b, i) && d.role == Role::Resource).peekable();
+            !stores || found.peek().is_some() && found.all(|d| d.source.leaves().into_iter().all(declared))
+        })
+    })
+}
+
+#[cfg(windows)]
+fn bound_programs(all: &[victory_shader::NativeProgram]) -> bool {
+    use victory_shader::HwStage;
+    let first = all.iter().position(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs));
+    !all.is_empty() && all.iter().enumerate().all(|(i, p)| !stores(p) || (Some(i) == first && stores_in_bound_views(p)))
+}
+
+#[cfg(windows)]
+const BOUND_UNKNOWN: u8 = 0;
+#[cfg(windows)]
+const BOUND_ASKED: u8 = 1;
+#[cfg(windows)]
+const BOUND_YES: u8 = 2;
+#[cfg(windows)]
+const BOUND_NO: u8 = 3;
+
+#[cfg(windows)]
+pub(crate) fn stores_bound(shader: &Arc<Shader>, t: &Translated) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match t.bound.load(Relaxed) {
+        BOUND_YES => true,
+        BOUND_UNKNOWN => {
+            if t.bound.compare_exchange(BOUND_UNKNOWN, BOUND_ASKED, Relaxed, Relaxed).is_ok() {
+                ask_bound(shader.clone());
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn ask_bound(shader: Arc<Shader>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::mpsc::{Sender, channel};
+    static ASKS: OnceLock<Mutex<Sender<Arc<Shader>>>> = OnceLock::new();
+    let asks = ASKS.get_or_init(|| {
+        let (send, asks) = channel::<Arc<Shader>>();
+        let _ = std::thread::Builder::new().name("victory-bound".into()).spawn(move || {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+            // SAFETY: this thread's own.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            for shader in asks {
+                let yes = shader.programs().is_some_and(|all| bound_programs(&all));
+                if let Some(t) = shader.translated() {
+                    t.bound.store(if yes { BOUND_YES } else { BOUND_NO }, Relaxed);
+                }
+            }
+        });
+        Mutex::new(send)
+    });
+    let _ = asks.lock().unwrap_or_else(|e| e.into_inner()).send(shader);
+}
+
 /// Whether a console program can store to memory through raw addresses
 /// (`crate::memory`): a flat or global store or atomic, or code that does
 /// not decode. The programs that only walk ray-tracing structures do not,
@@ -418,6 +595,10 @@ struct Pipeline {
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
     host: Arc<make::Pending>,
+    /// The host pipeline with its pixel shader translated for the console's sample mask, made on
+    /// the first draw under one ([`host_pipeline_masked`]); `None` without a pixel shader.
+    #[cfg(windows)]
+    masked: OnceLock<Option<Arc<make::Pending>>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -448,6 +629,11 @@ pub(crate) fn bound(this: This) {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn is_graphics(this: This) -> bool {
+    !this.is_null() && pipeline(this).host.graphics.is_some()
+}
+
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
@@ -457,6 +643,36 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// The host pipeline of a title pipeline for a draw under the console's sample mask
+/// (`victory_shader::emit::with_pixel_mask`).
+#[cfg(windows)]
+pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    let masked = match p.masked.get() {
+        Some(masked) => masked.as_ref()?,
+        None => {
+            let ps = p.shaders.iter().position(|s| s.stage == "pixel");
+            let before = p.shaders.iter().find(|s| matches!(s.stage, "vertex" | "mesh"));
+            let position_row = match (ps, before) {
+                (Some(_), Some(before)) => victory_shader::emit::position_row(&before.translation_made()?.host.dxil),
+                _ => None,
+            };
+            p.masked
+                .get_or_init(|| {
+                    let mut shaders = p.shaders.clone();
+                    shaders[ps?] = shaders[ps?].masked(victory_shader::emit::PixelMask { position_row });
+                    let graphics = p.host.graphics.as_deref().cloned().map(Box::new);
+                    Some(Arc::new(make::Pending::new(shaders, graphics)))
+                })
+                .as_ref()?
+        }
+    };
+    make::ready(masked)
 }
 
 /// Host pipelines queued and not made yet.
@@ -593,6 +809,8 @@ fn hand_out(
         packet: [0; 8],
         #[cfg(windows)]
         host,
+        #[cfg(windows)]
+        masked: OnceLock::new(),
         #[cfg(windows)]
         builder,
         shaders,

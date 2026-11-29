@@ -147,11 +147,36 @@ static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 /// it out for a copy (the same bytes: the texels are as wide), the written
 /// texture's layout first.
 struct Through {
-    buffer: ID3D12Resource,
+    buffer: std::sync::OnceLock<Option<ID3D12Resource>>,
+    bytes: u64,
+    name: String,
+    direct: bool,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     )>,
+}
+
+fn through_buffer(host: &crate::host::Host, bytes: u64, name: &str) -> Option<ID3D12Resource> {
+    let buffer = host.uav_buffer(bytes)?;
+    crate::host::name(&buffer, || name.to_owned());
+    Some(buffer)
+}
+
+/// Whether the host copies a texture of format `written` into one of format `read` texel for
+/// texel as they are, bits unchanged (e.g. R32_UINT / R32_SINT -> R9G9B9E5_SHAREDEXP).
+fn direct_pair(written: i32, read: i32) -> bool {
+    const R32_UINT: i32 = 42;
+    const R32_SINT: i32 = 43;
+    const R9G9B9E5: i32 = 67;
+    matches!(written, R32_UINT | R32_SINT) && read == R9G9B9E5
+}
+
+/// Whether the copy behind an aliased view goes from texture to texture where the host copies
+/// between the two formats ([`direct_pair`]), instead of through a buffer
+/// (`VICTORY_ALIAS_DIRECT=1`; off by default).
+fn alias_direct() -> bool {
+    crate::toggled!("VICTORY_ALIAS_DIRECT")
 }
 
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
@@ -245,15 +270,18 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
                     return false;
                 }
-                let Some(buffer) = host.uav_buffer(bytes[0]) else {
-                    return false;
-                };
-                crate::host::name(&buffer, || {
-                    format!(
-                        "alias copy {}x{} f{} to f{}",
-                        of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
-                    )
-                });
+                let name = format!(
+                    "alias copy {}x{} f{} to f{}",
+                    of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
+                );
+                let direct = direct_pair(of_from.Format.0, of_to.Format.0);
+                let buffer = std::sync::OnceLock::new();
+                if !(direct && alias_direct()) {
+                    let Some(made) = through_buffer(host, bytes[0], &name) else {
+                        return false;
+                    };
+                    let _ = buffer.set(Some(made));
+                }
                 tracing::info!(
                     view = ?placed,
                     texture = ?source,
@@ -267,6 +295,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
                     buffer,
+                    bytes: bytes[0],
+                    name,
+                    direct,
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
                 map.insert(placed as usize, through.clone());
@@ -302,9 +333,35 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             SubresourceIndex: index as u32,
         },
     };
+    let buffer = if through.direct && alias_direct() {
+        None
+    } else {
+        through
+            .buffer
+            .get_or_init(|| through_buffer(host, through.bytes, &through.name))
+            .as_ref()
+    };
+    let Some(buffer) = buffer else {
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| format!("alias direct of {source:?} into {placed:?}"));
+        // SAFETY: an open list and live textures, the source in the copy source state and the
+        // view's in the copy destination state; the two have the same parts of the same sizes.
+        unsafe {
+            for index in 0..through.parts.len() {
+                list.list
+                    .CopyTextureRegion(&part(to, index), 0, 0, 0, &part(from, index), None);
+            }
+        }
+        if let Some(before) = before
+            && before & TARGET_OR_UNORDERED != 0
+        {
+            crate::list::ensure_state(list, source, before);
+        }
+        return true;
+    };
     let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: as above.
-        pResource: unsafe { std::mem::transmute_copy(&through.buffer) },
+        pResource: unsafe { std::mem::transmute_copy(buffer) },
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
             PlacedFootprint: *row,
@@ -321,21 +378,21 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // the footprints and rests in the common state between copies.
     unsafe {
         list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
+            .ResourceBarrier(&[crate::host::transition(buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
         list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
+            .ResourceBarrier(&[crate::host::transition(buffer, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
         }
         list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
+            .ResourceBarrier(&[crate::host::transition(buffer, read, common)]);
     }
-    list.keep(&through.buffer);
+    list.keep(buffer);
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.

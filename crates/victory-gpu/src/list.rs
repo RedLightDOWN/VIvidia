@@ -2469,8 +2469,31 @@ const fn newer_slot(slot: usize) -> usize {
 /// called from the title's state flush with its result unused.
 /// shortcut: 0x470's purpose is unknown; ignored until a title shows it
 /// matters.
+extern "system" fn sample_mask_x(this: This, mask: u64) {
+    if !sample_mask_on() {
+        return;
+    }
+    #[cfg(windows)]
+    with_state(this, |_, s| s.set_sample_mask(mask));
+    #[cfg(not(windows))]
+    let _ = this;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SEEN: AtomicBool = AtomicBool::new(false);
+    if victory_shader::emit::quad_pixels(mask).is_some() && !SEEN.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            mask = format_args!("{mask:#018x}"),
+            "a sample mask that leaves pixels out: draws under it discard those pixels (VICTORY_SAMPLE_MASK=0: ignored)"
+        );
+    }
+}
+
+fn sample_mask_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLE_MASK").as_deref().is_none_or(|v| v != "0"))
+}
+
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, sample_mask_x as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];

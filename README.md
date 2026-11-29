@@ -105,13 +105,43 @@ The remaining CPU wall in a 3,100-draw frame is dominated by: refreshes of host 
 Verified lossless CPU/scheduling changes kept in this pass:
 
 - **Neptune worker affinity:** `turbo::parallel_for` helpers now request the fast-core set and helper priority, like the existing wide/landing pools. In a comparable 3,080-draw window this moved refreshes from 10.8 ms to 9.4 ms.
-- **Declared passes:** `VICTORY_JOIN_PARTS=16` reduced fixed per-submission overhead in the sampled heavy windows; `8` remains the conservative default in the launcher, `16` is the tested tuning value.
+- **Declared passes:** `VICTORY_JOIN_PARTS=16` reduced fixed per-submission overhead in the sampled heavy windows; the launcher now uses `16`.
 - **Pointer lookups:** `card_before` and relay range merging now use address-keyed fast sets/maps instead of nested `Arc::ptr_eq` scans.
 - **Instrumentation:** per-frame lines now split `card_before`, refresh-front, and write-watch costs so the next pass can be measured without a profiler.
 
 Rejected after measurement (not enabled): deferred pre-write snapshot batching (cross-copy aliasing can corrupt host copies and regressed to 8–12 FPS), 10 turbo workers, 8 landing threads, `VICTORY_ASK_EARLY`, a 32 MiB write-watch merge gap, and `VICTORY_CARD_STEPS=1` (saved 2.4 ms of planning but added 8.8 ms of flight waits).
 
 > **Status:** the native 30 FPS target is **not yet met in the densest scenes**. The next viable work is narrower than thread-count tuning: reduce the 9.5 ms refresh and 6.4 ms card-copy preparation without changing the `writing`/snapshot order, and shorten the relay landing tail.
+
+### 2026-11-29 Non-RT Merge from Leonida Continued (`mandy-main`)
+
+The following pieces were taken from `mandy-main/d3d12` after review; no BVH/ray-tracing code was imported, and no DLSS/FrameGen path was enabled.
+
+**Host side**
+
+- `VICTORY_SECTION_MB=16`: virtual-memory sections are split into 16 MiB chunks (`victory-hle/src/modules/xmem.rs`).
+- `VICTORY_STATE_CACHE`: root-signature/state cache (`rootcache.rs`) wired into `draw.rs`; defaults on, `0` restores recording every call.
+- `VICTORY_ALIAS_DIRECT=1`: `R32_UINT`/`R32_SINT` alias pairs copy directly to `R9G9B9E5` with `CopyTextureRegion`.
+- `VICTORY_PLACED_TITLE=1`: a placed title write whose page no shader wrote recently is taken as the title's own.
+- `VICTORY_INDIRECT_BATCH=4`: indirect batching carries stores-declared, stores-bound and span checks. Tested values `3` and `4`; `4` is the launcher setting.
+- `VICTORY_STATIC_SAMPLERS_LINEAR=PS_Composite`: immediate samplers are made linear for the named pass only.
+- Ambient stability: NaN/Inf clearing in the air volume, `VICTORY_REFLECT_MOST=0.5`, `VICTORY_AMBIENT_ALPHA=4`, and the alpha/reflection roles from `CS_UpdateHistory`/`CS_SpatialFilterAlpha`.
+- `OMSetSampleMaskX` support (slot 142): draws under a sample mask get a pixel shader that discards the pixels the mask leaves out; all four pixels keeps the ordinary shader.
+
+**Shader side**
+
+- `bitcode/opt.rs`: exact clean-up passes `GUARDS` (128) and `CHAINS` (256), now part of the default 447-bit pass set; `511` runs every pass including the wide loads.
+- `lds_init`: hoists one-thread accumulator initialisations (water tile min/max) behind a group barrier, so a thread that returns early cannot leave another group's values in the tile.
+- `lds_flags`: accepts lane-branch regions that only raise an LDS flag, where the halves need no internal order.
+- `lds_exact`: accepts single-thread LDS regions and regions whose read/write ranges cannot meet.
+- All three LDS forms are exact and default-on; `VICTORY_LDS_INIT_HOIST=0`, `VICTORY_LDS_FLAGS=0`, or `VICTORY_LDS_EXACT=0` turns each off. They are part of the shader-cache key.
+
+**Deliberately not merged**
+
+- `paired.rs` (paired lane form): its integration is a 2,000+ line change to the lowering and interacts with VIvidia's own water-tile, round-even and nan-guard paths. It needs its own port and in-game validation, not a wholesale file replacement.
+- `halves.rs` (typed half views) and `port_descriptors.rs`/`port_cbv.rs`/`BARRIER_MERGE`/`COPYBACK_ELIDE`: these depend on Leonida emitter/synchronisation APIs that VIvidia does not have in the same shape. They were reviewed and left out rather than importing unrelated refactors or weakening the lossless baseline.
+
+No gameplay frame-time run was made for this merge; the launcher and measure script are updated, and the user will validate visuals and timing.
 
 ---
 

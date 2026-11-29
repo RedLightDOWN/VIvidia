@@ -52,6 +52,8 @@ mod indirect;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
+mod rootcache;
+#[cfg(windows)]
 mod port;
 #[cfg(windows)]
 mod land;
