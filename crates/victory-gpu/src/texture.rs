@@ -1654,7 +1654,7 @@ impl Staging {
                     return false;
                 }
                 last.hash = Some(hash);
-                if crate::turbo::is_all_zero(&read) {
+                if crate::turbo::is_all_zero(read) {
                     return false;
                 }
                 self.detile(read);

@@ -4022,8 +4022,8 @@ pub fn title_memory_made_real(at: usize, len: usize) {
     if len == 0 {
         return;
     }
-    let mut g = guards();
-    open(&mut g, at, at.saturating_add(len));
+    let g = guards();
+    open(&g, at, at.saturating_add(len));
 }
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
