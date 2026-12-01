@@ -33,6 +33,7 @@ impl Whole {
         to.saturating_sub(from) >= MIN_BYTES
             && shadow.unwatched()
             && !shadow.in_place()
+            && !shadow.has_owned()
             && from >= shadow.start as usize
             && to <= (shadow.start + shadow.len) as usize
             && !(shadow.card.is_some() && crate::host::upcheck::on())

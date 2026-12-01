@@ -2855,7 +2855,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             if cover(&g, block, block + 1, None) {
                 g.clean.insert(block);
             }
-        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
+        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) && !crate::gpu_owned::is_owned_block(block) {
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else if let Some((from, to)) = run.take() {
             protect(&g, from, to);
@@ -2919,7 +2919,7 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
             if g.protected.contains(block) && !g.clean.contains(block) && cover(&g, block, block + 1, Some(&mut claims)) {
                 g.clean.insert(block);
             }
-        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
+        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) && !crate::gpu_owned::is_owned_block(block) {
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else if let Some((from, to)) = run.take() {
             protect_claimed(&g, from, to);
@@ -3099,7 +3099,7 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
         SOFT_GUARDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return true;
     }
-    if g.rests(block, rest()) {
+    if g.rests(block, rest()) || crate::gpu_owned::is_owned_block(block) {
         return false;
     }
     // Ahead of the protection.
@@ -3331,6 +3331,7 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    crate::gpu_owned::demote_range(at, len, "kernel_write");
     // The kernel's write does not fault into the handler.
     materialize(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -3447,6 +3448,16 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
 /// again - and are, the pages noted written, which also has the next check
 /// guard the new view ([`cover`]).
 pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
+    // Demote any Class 2 GPU-owned blocks on existing alias views of these
+    // physical pages before CPU writes through the newly mapped view can
+    // bypass PAGE_NOACCESS.
+    if crate::gpu_owned::any_owned() {
+        for (at, n) in crate::inplace::all_views_of_section(section, offset, len) {
+            if crate::gpu_owned::any_in(at, at.saturating_add(n)) {
+                crate::gpu_owned::demote_range(at, n, "alias_view_mapped");
+            }
+        }
+    }
     if !view_guard() {
         return;
     }
@@ -3707,7 +3718,70 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// next write to it an access violation nobody takes (`on_write` finds it
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
+/// Releases any read-only view guard bookkeeping on `block` before Class 2
+/// GPU-resident ownership arms `PAGE_NOACCESS` on it.
+pub(crate) fn release_guard_block(block: usize) {
+    let g = guards();
+    g.protected.remove(block);
+    g.clean.remove(block);
+    g.aliased.remove(block);
+    PUBLISHED.clear(block);
+    PROTECTED.clear(block);
+}
+
+/// Whether `block` (`va / BLOCK`) is currently published as a clean read-only view guard.
+pub(crate) fn is_published_block(block: usize) -> bool {
+    PUBLISHED.any(block, block + 1)
+}
+
+/// Freshly checks whether `block` (`va / PAGE`) has any CPU write newer than
+/// `since`, bypassing the submission's `ahead` cache and never re-arming guards.
+pub(crate) fn block_written_since(block: usize, since: u64) -> Option<bool> {
+    let _range = Asking::hold(block, block + 1);
+    if let Some(pages) = kernel_written(block, block + 1) {
+        if !pages.is_empty() {
+            if port_journal() {
+                let _ = note_shared(&pages);
+            } else {
+                let mut j = journal_mut();
+                let now = next_asking();
+                for &(page, parts) in &pages {
+                    j.notes.note(page, parts, now);
+                }
+            }
+            return Some(true);
+        }
+        let j = journal();
+        let held = j.notes.hold(shards_of(block, block + 1), false);
+        return Some(held.range(block, block + 1).iter().any(|&(_, at)| at > since));
+    }
+    let j = journal();
+    let held = j.notes.hold(shards_of(block, block + 1), false);
+    if held.range(block, block + 1).iter().any(|&(_, at)| at > since) {
+        return Some(true);
+    }
+    None
+}
+
+/// Marks `spans` (`(va, len)`) as newly updated in title memory / alias views
+/// after `gpu_owned` materializes VRAM bytes back to CPU memory.
+pub(crate) fn told(spans: &[(usize, usize)]) {
+    if spans.is_empty() {
+        return;
+    }
+    let mut pages = Vec::new();
+    for &(at, len) in spans.iter().filter(|s| s.1 > 0) {
+        let first = at / KERNEL_PAGE;
+        let last = (at + len - 1) / KERNEL_PAGE;
+        pages.extend(first..=last);
+    }
+    if !pages.is_empty() {
+        let _ = landed_beside(&pages, spans);
+    }
+}
+
 pub fn title_memory_remapped(at: usize, len: usize) {
+    crate::gpu_owned::forget_range(at, len);
     crate::texback::remapped(at, len);
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -3718,6 +3792,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    crate::gpu_owned::forget_range(at, len);
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
@@ -3743,6 +3818,11 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    if len != 0 {
+        crate::gpu_owned::forget_range(at, len);
+    } else if crate::gpu_owned::any_owned() {
+        crate::gpu_owned::forget_range(at, allocation_end(at, at).saturating_sub(at));
+    }
     crate::shadow::write_combined_freed(at, len);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -3972,6 +4052,19 @@ pub(crate) fn install() {
             unsafe { (*context).Rip = exit as u64 };
             EXCEPTION_CONTINUE_EXECUTION
         };
+        // Class 2 GPU-resident ownership (`VICTORY_GPU_RESIDENT=1`): pull the
+        // `64 KiB` piece from VRAM on demand and permanently demote to Class 4.
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && (r.ExceptionInformation[0] == READ || r.ExceptionInformation[0] == WRITE)
+            && crate::gpu_owned::handle_fault(
+                r.ExceptionInformation[1],
+                r.ExceptionInformation[0] == WRITE,
+                r.ExceptionAddress as usize,
+            )
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // Memory the runtime mapped lazily: mapped now, and the access is
         // made again (any access, the title's or ours).
         if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
