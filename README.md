@@ -1,6 +1,6 @@
 # VIvidia
 
-**VIvidia** is an experimental, research-oriented Xbox Series (Scarlett) compatibility, binary-recompilation/HLE runtime, and shader-translation layer targeting native Windows x86-64 execution on **NVIDIA GeForce RTX** GPUs (Direct3D 12, Shader Model 6.6+, Wave32). It currently focuses on running **GTA VI** (`game_scarlett_master.exe`, Xbox Series build `v1.0.2.1`) using user-supplied files.
+**VIvidia** is an experimental, research-oriented Xbox Series (Scarlett) compatibility runtime, HLE layer, and GFX10/RDNA2-to-DXIL shader translator targeting native Windows x86-64 execution on **NVIDIA GeForce RTX** GPUs (Direct3D 12, Shader Model 6.6+, Wave32). It currently focuses on running **GTA VI** (`game_scarlett_master.exe`, Xbox Series build `v1.0.2.1`) using user-supplied title files.
 
 > **Legal & Asset Safety Notice**
 > This repository contains **zero proprietary game files, binaries, shaders, textures, archives, keys, or screenshots**. Users must supply their own legally obtained dump of the title outside the repository directory. See [Asset Policy](docs/asset-policy.md).  
@@ -12,10 +12,10 @@
 
 - [Project Scope & Architecture](#project-scope--architecture)
 - [Workspace Crates](#workspace-crates)
-- [Milestones & Current Status](#milestones--current-status)
+- [Milestones & Recently Resolved Issues](#milestones--recently-resolved-issues)
 - [Self-Reported Hardware & Performance](#self-reported-hardware--performance)
 - [Shader & Wave64 → Wave32 Lowering Status](#shader--wave64--wave32-lowering-status)
-- [Known Issues & Active Investigations](#known-issues--active-investigations)
+- [Known Issues & Roadmap](#known-issues--roadmap)
 - [Prerequisites & Building from Source](#prerequisites--building-from-source)
 - [Usage & Key Environment Variables](#usage--key-environment-variables)
 - [Repository Safety & Policy Enforcement](#repository-safety--policy-enforcement)
@@ -29,8 +29,12 @@ VIvidia executes native console x86-64 title code under Windows while translatin
 
 1. **PE Mapping & TLS Redirection (`victory-pe`, `victory-loader`)**: Validates and maps the title executable and companion DLLs into the host address space, redirects static TLS slot accesses, and installs a structured crash handler (`module+rva` unwind reporting).
 2. **Console High-Level Emulation (`victory-hle`)**: Implements console-only runtime modules (`xgameruntime.dll`, virtual storage path mapping under `VICTORY_DATA_DIR`, offline service stubs, audio, and GameInput/DualSense/DualShock 4 USB & Bluetooth support) while enforcing a strict host DLL pass-through policy (`HostPolicy`).
-3. **GFX10/RDNA2 → DXIL Shader Translation (`victory-shader`)**: Lifts native GPU shader binaries to an SSA IR, strips hardware `EXEC` masks via control-flow structurization, traces descriptor/memory lineage back to root signatures, performs Wave64 → Wave32 lowering (`widen`, `with_pair_meetings`, `split_lds_kernel` with `SLOT_GROUP_SCRATCH`, and `SLOT_VIEW_ADDRESSES`), and emits Shader Model 6.6 DXIL bitcode validated against `dxil.dll`.
-4. **D3D12.X Command & Memory Bridge (`victory-gpu`, `victory-formats`)**: Translates console D3D12.X command buffers, tracks unified-memory modifications via Windows `GetWriteWatch`, manages tiled-to-linear texture detiling / BCPack decoding, maintains block-pooled VRAM and staging allocators (`pool.rs`) with host commit-headroom admission (`residency.rs`), and supports the title's BVH/ray-tracing workload (`VICTORY_BVH_BUILDER=1`).
+3. **GFX10/RDNA2 → DXIL Shader Translation (`victory-shader`)**: Lifts native GPU shader binaries to an SSA IR, strips hardware `EXEC` masks via control-flow structurization, traces descriptor/memory lineage back to root signatures, performs Wave64 → Wave32 lowering (`widen`, `with_pair_meetings`, `split_lds_kernel` with `SLOT_GROUP_SCRATCH`, and `SLOT_VIEW_ADDRESSES`), and emits Shader Model 6.6 DXIL bitcode validated against `dxil.dll`. Since commit `17303ca`, `VICTORY_NAN_GUARD` is **disabled by default** (and keyed in `shader_cache.rs`) so valid `±Inf` values exported by shadow-mask pixel shaders are preserved intact.
+4. **D3D12.X Memory & Command Bridge (`victory-gpu`, `victory-formats`)**:
+   - **Coherency & View Guards (`watch.rs`, `shadow.rs`, `inplace.rs`, `safecopy.rs`)**: Tracks unified-memory writes via Windows `GetWriteWatch`, read-only view guards, and `beside` copy/store fast paths.
+   - **Class 2 GPU-Resident Ownership (`gpu_owned.rs`, `VICTORY_GPU_RESIDENT=1`)**: Keeps GPU-written `64 KiB` pieces of VRAM-backed (`Card`) title buffers authoritative in local VRAM without periodic GPU piece-hashing, PCIe readback, or CPU `land.rs` merges, while arming `PAGE_NOACCESS` VEH traps on the CPU mirror for on-demand synchronous `FastCopy` (`COPY` queue) pull-back and automatic circuit-breaking (`MAX_BUFFER_VEH_FAULTS = 8`, `4 MiB` sub-region batch demotion).
+   - **Submission & Staging Offloads (`host.rs`, `host/fast.rs`, `shadow/par_refresh.rs`, `texture.rs`)**: Asynchronous retired D3D12 object destruction (`VICTORY_BURY_ASIDE`, `victory-bury` worker), R8 single-level linear plane deduplication (`VICTORY_PLANE_SAME`), and longest-first + batched front-pass scheduling (`VICTORY_FRONT_FAST=1`).
+   - **Allocators, Textures & BVH (`pool.rs`, `book.rs`, `residency.rs`, `indirect.rs`)**: Block-pooled VRAM and staging allocators with OS commit-headroom admission, AMD-only gated SQ descriptor address decoding in `book.rs`, tiled-to-linear texture detiling / BCPack decoding, and console compute/BVH ray tracing (`VICTORY_BVH_BUILDER=1`).
 
 All converted caches, pipeline libraries, and runtime save data are written strictly outside the source tree via `victory_core::ensure_outside_repo`.
 
@@ -44,7 +48,7 @@ All converted caches, pipeline libraries, and runtime save data are written stri
 | `crates/victory-pe` | Read-only PE32+ and import-library inspection |
 | `crates/victory-loader` | Console image mapping, import binding, TLS redirection, crash diagnostics |
 | `crates/victory-hle` | Console OS/WinRT/XGameRuntime/filesystem/input HLE and `HostPolicy` |
-| `crates/victory-gpu` | D3D12.X command replay, write-watch tracking, pools, descriptors, BVH host bridge |
+| `crates/victory-gpu` | D3D12.X command replay, Class 2 GPU ownership (`gpu_owned`), write-watch guards, pools, descriptors |
 | `crates/victory-shader` | GFX10/RDNA2 disassembler, SSA IR, structurizer, Wave32 lowering, DXIL emitter |
 | `crates/victory-formats` | Console texture tiling/detiling, BCPack decompression, audio format decoding |
 | `crates/victory-pipeline` | Converter trait and content-addressed conversion cache |
@@ -55,17 +59,18 @@ All converted caches, pipeline libraries, and runtime save data are written stri
 
 ---
 
-## Milestones & Current Status
+## Milestones & Recently Resolved Issues
 
-> **Self-Reported Verification Note:** All measurements and stability observations below are self-reported from local testing on the hardware profile documented in the next section using **native rendering (no DLSS, no Frame Generation)**.
+> **Self-Reported Verification Note:** All measurements and stability observations below are self-reported from local testing on the hardware profile documented below using **native rendering (no DLSS, no Frame Generation)**.
 
-| Milestone | Status | Technical Notes |
+| Milestone / Fix | Status | Technical Notes |
 | --- | --- | --- |
-| **Executable boot** | ✅ Verified | `game_scarlett_master.exe` (Xbox Series `v1.0.2.1`) boots and initializes under HLE modules. |
-| **Shader & Wave32 translation** | 🔧 Nearly Complete | `25,787 / 25,787` runnable containers translate in default cache census; **1** compute shader (`6b82bc7d22016cb5`) currently panics when explicitly lowered under `VICTORY_HOST_WAVE=32` (tracked below). |
-| **Menu & input** | ✅ Verified | Title menu renders and responds to DualSense/DS4, XInput, and keyboard input. |
-| **In-world rendering & RT** | ✅ Functional | Opening cutscenes, street traversal, shoreline/ocean physics, and optional ray tracing (`VICTORY_BVH_BUILDER=1`) execute in-world. |
-| **Target 30 FPS (≤ 33.3 ms)** | 🔧 In Progress | Light scenes (1,500 draws) reach 30.7 FPS / 32.6 ms; dense scenes (3,100–4,200 draws) reach 23.7–26.2 FPS / 38.1–42.1 ms, still CPU-bound in submission preparation and refresh/landing work. |
+| **Executable boot & HLE** | ✅ Verified | `game_scarlett_master.exe` (Xbox Series `v1.0.2.1`) boots, handles menu/DualSense/DS4/XInput input, and enters open-world gameplay. |
+| **Stair-step / blocky shadow artifacts** | ✅ Fixed (`17303ca`) | Root cause: `nan_guard` clamped `±Inf` in pixel-shader exports inside shadow masks. Disabled `VICTORY_NAN_GUARD` by default and keyed it into `shader_cache.rs`. |
+| **NVIDIA `POOL:` diagnostic false positive** | ✅ Fixed (`ca92822`) | `book::texture_address()` decoded CPU descriptor heaps using AMD `SQ_IMG_RSRC` layout; gated by `crate::indirect::amd(&host.device)` (`0` errors in `diag` and `release` logs). |
+| **Retired D3D12 drop stalls & R8 plane churn** | ✅ Fixed (`ca92822`) | Offloaded `bury()` D3D12 drops onto `victory-bury` (`VICTORY_BURY_ASIDE=1` default) and deduplicated unchanged single-level linear R8 uploads (`VICTORY_PLANE_SAME=1` default). |
+| **Class 2 GPU-resident piece ownership** | ✅ Verified | `gpu_owned.rs` (`VICTORY_GPU_RESIDENT=1`) + `FastCopy` dedicated `COPY` queue keeps `419` blocks (`27.5 MB`) VRAM-owned on RTX 4090, skipping `374` compares and `27.0–27.6 MB` refreshes per frame with `0 ERROR, 0 WARN`. |
+| **Target 30 FPS in dense scenes** | 🔧 Close | Light/medium scenes (1,079–1,517 draws) hit `27.9–29.6 FPS`; dense street scenes (4,646–6,119 draws) reach `25.9–27.9 FPS` cleanly, with `0.0–1.1 ms` on GPU and CPU `preparing` (~30–36 ms) remaining as the sole bottleneck. |
 
 ---
 
@@ -73,69 +78,63 @@ All converted caches, pipeline libraries, and runtime save data are written stri
 
 ### Test Environment
 
-- **GPU:** NVIDIA GeForce RTX 4090 (24 GB VRAM, native Wave32, SM 6.8, driver `32.0.16.1714`)
+- **GPU:** NVIDIA GeForce RTX 4090 (24 GB VRAM, native Wave32, SM 6.8)
 - **CPU:** Intel Core i9-13900K (24 cores / 32 threads)
 - **Memory & OS:** 64 GB DDR5, Windows 11 (`x86_64-pc-windows-msvc`)
 - **Execution Profile:** Series S (`1280x720` internal), **native rendering (no DLSS / no FrameGen)**, `release` build, `VICTORY_HOST_WAVE=32`, `VICTORY_COPY_BESIDE=1`, `VICTORY_STORE_BESIDE=1`
 
-### Baseline Frame-Time Measurements (`opt1`, Release Build, Non-RT)
+### 2026-12-01/02 Optimization Progression (Native 720p, Non-RT)
 
-| Scene Complexity | Draws / Frame | Median Frame Time | Approximate FPS |
-| --- | --- | --- | --- |
-| Opening cutscene (title-locked) | 8–10 | 33.3 ms | 30.0 FPS |
-| World — light / open water | 800–1,500 | 28.9–30.0 ms | 33.3–34.6 FPS |
-| World — medium | 1,500–2,500 | 33.2–35.5 ms | 28.2–30.1 FPS |
-| World — dense street | 2,500–3,500 | 37.3–38.5 ms | 26.0–26.8 FPS |
-| World — heavy | 3,500–7,900 | 42.8–44.9+ ms | 14–23 FPS |
+All three checkpoints below were recorded on the same machine, clean shader cache (`VICTORY_NAN_GUARD` off), and in-world streaming/street traversal (`gta6-debug-*.log` `0 ERROR, 0 WARN`):
 
-- **Primary Bottleneck (CPU vs GPU):** On the RTX 4090, GPU utilization sits around ~55–71% with `0.0 ms` GPU wait time. Frame pacing is strictly limited by single-threaded CPU preparation (`preparing` 35–45 ms/frame in heavy scenes: `copy_mapped` at ~70–100 MB/frame, readback/landing at ~21–22 MB/frame, `GetWriteWatch` span queries, and texture refreshes).
-### 2026-11-29 CPU Submission Pass (Native, Series S)
+| Build / Checkpoint | Scene Complexity (draws/frame) | FPS | Frame Time | CPU Preparing | GPU Time | Copy-Back | Scene-Load Min FPS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Baseline (`17303ca`)** | Heavy (`5,665`) | `20.2` | `49.5 ms` | `~39–63 ms` | `1.7 ms` | `13.0 ms` | — |
+| **Step 1 (`ca92822`: `BURY_ASIDE` + `PLANE_SAME` + `FRONT_FAST`)** | Heavy (`4,751`) | `26.8` | `37.3 ms` | `32.8 ms` | `0.0 ms` | `10.6 ms` | `4.4` (`225.5 ms`) |
+| **Step 1 (`ca92822`)** | Densest (`6,344`) | `24.3` | `41.1 ms` | `36.7 ms` | `0.0 ms` | `9.8 ms` | `4.4` (`225.5 ms`) |
+| **Step 2 (`+ GPU_RESIDENT=1`, `STAGE_MS=8`)** | Light/Stream (`1,079–1,517`) | **`27.9–29.6`** | **`33.8–35.8 ms`** | `29.7–31.0 ms` | `0.6–1.1 ms` | `7.9–8.2 ms` | **`17.8` (`56.2 ms`)** |
+| **Step 2 (`+ GPU_RESIDENT=1`, `STAGE_MS=8`)** | Dense Street (`4,646–4,779`) | **`25.9–27.9`** | **`35.8–38.6 ms`** | `31.7–34.4 ms` | `0.0–0.1 ms` | `8.8–9.4 ms` | **`17.8` (`56.2 ms`)** |
+| **Step 2 (`+ GPU_RESIDENT=1`, `STAGE_MS=8`)** | Densest (`6,098–6,119`) | **`23.9–25.9`** | **`38.5–41.8 ms`** | `33.8–36.1 ms` | `0.3–1.1 ms` | `9.3–9.9 ms` | **`17.8` (`56.2 ms`)** |
 
-Measured on the same RTX 4090 / i9-13900K profile with a `release` build, native 1280x720 rendering, no DLSS and no Frame Generation. The game was entered from the same autosave and allowed to stream before sampling; figures are the in-game ten-second frame lines.
+**Where the remaining CPU `preparing` (~34.4 ms) goes on the RTX 4090:**
+1. **`refreshes` (`11.5–12.2 ms`)**: `6.5–6.7 ms` synchronous front-pass waits (`refreshes in front of the steps`) + `2.3 ms` per-write flushes (`~205` items) + `3.6–4.0 ms` copies/fills on bidirectional host-written buffers (`66.8–75.1 MB/frame`).
+2. **`copies in the card's memory` (`5.9–6.3 ms`)**: `card_before` (`3.1–3.3 ms` declaring/taking + `1.7 ms` sync list).
+3. **`asking the write watch` (`3.9–4.1 ms`)**.
+4. **Remaining list steps & overhead (`~9–10 ms`)**.
 
-| Scene (draws/frame) | Median frame time | FPS | Preparing | Copy-back |
-| --- | ---: | ---: | ---: | ---: |
-| Light (1,507) | 32.6 ms | 30.7 | 27.6 ms | 8.9 ms |
-| Heavy street (3,133) | 38.1 ms | 26.2 | 30.4 ms | 13.5 ms |
-| Heavy street (3,230) | 39.8 ms | 25.2 | 30.3 ms | 13.4 ms |
-| Densest sampled (4,187) | 42.1 ms | 23.7 | 30.1 ms | 12.5 ms |
+### Rejected / Reverted Experiments (Do Not Re-Enable)
 
-The remaining CPU wall in a 3,100-draw frame is dominated by: refreshes of host copies 9.5 ms, copies in the card's memory (`card_before`) 6.4 ms, the one write-watch asking 4.3 ms, planning the steps done on the card 3.2 ms, and title bytes put under flights' writes 2.7 ms. Copy-back runs on the relay thread and overlaps preparing, but its tail still contributes roughly 13 ms when the card is behind.
-
-Verified lossless CPU/scheduling changes kept in this pass:
-
-- **Neptune worker affinity:** `turbo::parallel_for` helpers now request the fast-core set and helper priority, like the existing wide/landing pools. In a comparable 3,080-draw window this moved refreshes from 10.8 ms to 9.4 ms.
-- **Declared passes:** `VICTORY_JOIN_PARTS=16` reduced fixed per-submission overhead in the sampled heavy windows; `8` remains the conservative default in the launcher, `16` is the tested tuning value.
-- **Pointer lookups:** `card_before` and relay range merging now use address-keyed fast sets/maps instead of nested `Arc::ptr_eq` scans.
-- **Instrumentation:** per-frame lines now split `card_before`, refresh-front, and write-watch costs so the next pass can be measured without a profiler.
-
-Rejected after measurement (not enabled): deferred pre-write snapshot batching (cross-copy aliasing can corrupt host copies and regressed to 8–12 FPS), 10 turbo workers, 8 landing threads, `VICTORY_ASK_EARLY`, a 32 MiB write-watch merge gap, and `VICTORY_CARD_STEPS=1` (saved 2.4 ms of planning but added 8.8 ms of flight waits).
-
-> **Status:** the native 30 FPS target is **not yet met in the densest scenes**. The next viable work is narrower than thread-count tuning: reduce the 9.5 ms refresh and 6.4 ms card-copy preparation without changing the `writing`/snapshot order, and shorten the relay landing tail.
+- **`VICTORY_SEND_THREAD=1` (asynchronous submit queue without frozen send snapshots)**: Lowered `sending the lists` (`1.5 → 0.0 ms`), but dynamic skinning/face buffers updated by subsequent submissions caused severe character face corruption because `VIvidia` only freezes explicit snapshots rather than all dynamic host copies. Removed cleanly before `ca92822`.
+- **`VICTORY_ALIAS_TARGETS=1` + `VICTORY_GPU_DETILE=1` (`732113e`)**: Copy-queue synchronous waits and extra prelude compute dispatches regressed FPS and broke face rendering at frame 9846. Reverted.
+- **`VICTORY_NAN_GUARD=1` by default**: Clamped valid `±Inf` values in shadow-mask pixel exports, producing blocky stair-step shadows. Disabled by default (`17303ca`).
+- **`VICTORY_COPY_BESIDE` / `VICTORY_WC_BAR=1` / `VICTORY_PORT_CONSTANTS=1` pitfalls**: `WC_BAR` and `PORT_CONSTANTS` are explicitly avoided due to driver/PCIe stalls and face corruption reported upstream.
 
 ---
 
 ## Shader & Wave64 → Wave32 Lowering Status
 
-- **Default Cache Census (`victory.exe shaders`, non-host-wave):** `25,787` runnable shaders translated and cached (`198` skipped: `195` unreferenced dead-code `Gs`-only containers and `3` empty containers).
-- **Dynamic Descriptor View Addresses:** All 5 dynamic-offset `shadowmask:CS_TraceShadowRays_Half` variants translate and validate (`SLOT_VIEW_ADDRESSES` SRV table `t251` + Wave32 `MASK_ELSEWHERE` handling).
-- **Full-LDS Wave64 Compute Shaders:** Both 32 KiB LDS `vfx_triangleClip` kernels map per-group spill storage via `SLOT_GROUP_SCRATCH` UAV `u250` (`32 MiB` bounded backing).
+- **Shader Cache Census (`victory.exe preload` under `VICTORY_HOST_WAVE=32`, `VICTORY_NAN_GUARD` off):** **`25,787`** runnable shaders translated and cached in `100 s` (`198` unsupported containers: `195` unreferenced geometry-only `Gs` containers and `3` empty containers).
+- **Used Pipeline Prewarming (`victory.exe warm --used`):** `3,709` actively drawn pipelines (`3,387` + `322`) compiled cleanly for NVIDIA GeForce RTX 4090 in `39 s` for the incremental pass (`0` failures).
+- **Dynamic Descriptor View Addresses & Full-LDS Kernels:** Dynamic-offset shadow mask variants (`SLOT_VIEW_ADDRESSES` table `t251` + `MASK_ELSEWHERE`) and 32 KiB LDS `vfx_triangleClip` compute kernels (`SLOT_GROUP_SCRATCH` UAV `u250`) are supported.
 
 ---
 
-## Known Issues & Active Investigations
+## Known Issues & Roadmap
 
-1. **Wave32 Lowering Panic in `6b82bc7d22016cb5` (`vfx_triangleClip:CS_CollectTriangles*`):**
-   - Running with `VICTORY_HOST_WAVE=32` triggers a compiler panic on a background pipeline worker (`forward reference outside a phi` in `crates/victory-shader/src/emit/bitcode.rs`, observed via `widen` where `Cast(Bitcast, Inst(90))` references `Extract(Inst(89), 0)` before its block order position). Until resolved, dispatches using this compute pipeline are dropped.
-2. **Heavy-Scene & Ray-Tracing CPU Overhead (< 30 FPS):**
-   - Scenes exceeding ~2,500 draws/frame and ray-traced runs (`VICTORY_BVH_BUILDER=1`, which adds substantial `GetWriteWatch` scanning and BVH memory traffic) currently exceed the 33.3 ms budget.
-3. **Observed Visual & Streaming Artifacts (`diag` Captures on RTX 4090):**
-   - Localized black pixel clusters near volumetric/headlight fog, dynamic gray mosaic artifacts on ocean surfaces, black in-game phone display surface, and intermittent corrupted/rainbow skin textures on specific NPCs in crowded interior scenes.
-   - Multi-frame texture/prop pop-in when launch configs aggressively throttle texture staging (`VICTORY_TEXTURE_STAGE_MS=16`, `VICTORY_TEXTURE_CATCHUP=0`, `VICTORY_SHOW_NEW_LATER=1`).
-4. **Windows Commit-Limit Throttling (`residency.rs`):**
-   - When available OS commit falls below 4 GiB (even with > 16 GiB physical RAM free), `residency.rs` enters host memory pressure mode and throttles speculative texture prefetch and spare pool retention.
-5. **NVIDIA Diagnostic False Positives in `pool.rs`:**
-   - In `--features diagnostics` builds, `where_the_card_reads` logs `POOL: the card reads a pooled texture's first level past the end of the piece it was placed in` with multi-gigabyte offsets (`into > 0x10_0000_0000`) because its descriptor-base subtraction assumes AMD-style flat GPU virtual addresses inside a heap.
+### Current Known Issues
+1. **Heavy-Scene CPU Ceiling (>4,500 draws/frame):** GPU time on the RTX 4090 sits at `0.0–1.1 ms`, while synchronous `refresh_front` waiting and bidirectional buffer copies keep dense scenes at `24–28 FPS`.
+2. **Wave32 Visual Approximations & Material Quirks:**
+   - Certain vehicles render with solid green fallback textures (`VICTORY_HOST_WAVE=32` / untranslated or partial compute/wave paths).
+   - Localized black pixel tiles on water transmission lighting (`water_tile_append` / `water_light_writers`), blocky hair/character shadows from `APPROXIMATE` Wave64 local-wave lowering, and missing loose-piece shader pipelines (`native/pieces.rs`).
+3. **Host Commit-Limit Throttling (`residency.rs`):** Speculative texture prefetch throttles automatically if available Windows commit headroom drops below 4 GiB.
+
+### Planned Next Steps (From Tested Upstream Forks)
+- **Step 3 — Async Front-Pass Join (`host/join.rs`, `VICTORY_REFRESH_JOIN=late`):** Overlap the `6.5 ms` `refresh_front` work with list step walking to cross the native `30 FPS` threshold in dense scenes.
+- **Step 4 — Shader & Wave32 Completeness:**
+  - Folded Wave64 emulation (`fold.rs`, `emit/lds.rs`) to make shadow masks & hair shaders exact instead of approximate;
+  - `foxhound` Wave32 water lighting fixes (`water_tile_append.rs`, `water_light_writers.rs`);
+  - `Broadside-RT` loose-piece pipeline support (`native/pieces.rs`) and `canon.rs` twin shader deduplication;
+  - `Whiplash` `sparse_buf.rs` (`64 KiB` Tier-4 virtual sparse buffer pool for `LOOSE` windows) to reduce host commit usage.
 
 ---
 
@@ -145,7 +144,7 @@ Rejected after measurement (not enabled): deferred pre-write snapshot batching (
 
 - **OS:** Windows 11 (x64), or Windows 10 22H2+ with Direct3D 12 Agility SDK (`victory get-d3d12` / `D3D12\D3D12Core.dll`)
 - **GPU:** NVIDIA GeForce RTX GPU (or D3D12 SM 6.6 + mesh-shader capable adapter) with current drivers
-- **RAM / Storage:** 32 GB+ system RAM (64 GB recommended; ensure sufficient Windows pagefile/commit headroom), NVMe SSD
+- **RAM / Storage:** 32 GB+ system RAM (64 GB recommended; ensure generous Windows pagefile/commit headroom), NVMe SSD
 - **Build Tools:**
   - [Rust](https://rustup.rs) toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml) (`1.98.1`, `x86_64-pc-windows-msvc`, Rust edition `2024`)
   - Visual Studio Build Tools with *Desktop development with C++* (MSVC & Windows SDK, including `dxil.dll` for `--validate`)
@@ -159,8 +158,11 @@ cargo xtask policy
 # Optional: install git pre-commit asset-policy hook
 cargo xtask install-hooks
 
-# Release build (standard runtime)
-cargo build --release
+# Run victory-gpu unit & hardware D3D12 tests
+cargo test -p victory-gpu --lib
+
+# Release build (standard runtime — creates target\release\victory.exe)
+cargo build --release -p victory
 
 # Diagnostics build (separate target\diag profile with tracing/diagnostics enabled)
 cargo build --profile diag -p victory --features diagnostics
@@ -170,39 +172,45 @@ cargo build --profile diag -p victory --features diagnostics
 
 ## Usage & Key Environment Variables
 
-Configure your external game dump path in `victory.toml` (outside the repository) or pass it on the command line:
+Configure external title/cache paths outside the repository:
 
 ```powershell
 # Inspect missing/covered console imports without executing title code
 target\release\victory.exe census C:\Path\To\TitleDump --missing
 
-# Pre-translate shaders into the external cache
+# Pre-translate all shaders into the external cache
+$env:VICTORY_HOST_WAVE = "32"
 target\release\victory.exe shaders C:\Path\To\TitleDump
 
-# Validate shader translation under explicit Wave32 host constraints
-$env:VICTORY_HOST_WAVE = "32"
-target\release\victory.exe translate C:\Path\To\TitleDump --validate --pipelines
+# Pre-warm only pipelines previously drawn in-game (fast, ~1 minute)
+target\release\victory.exe warm --used
 
-# Launch via the play launcher (or direct HLE execution)
-target\release\victory.exe play C:\Path\To\TitleDump\game_scarlett_master.exe --series-s
+# Or run full shaders + warm + pipeline library preload
+target\release\victory.exe preload C:\Path\To\TitleDump
+
+# Direct HLE execution (window title: "VIvidia | <fps> fps ...")
 target\release\victory.exe run --execute C:\Path\To\TitleDump\game_scarlett_master.exe --console series-s
 ```
 
 ### Selected Runtime Flags
 
-| Variable | Purpose |
-| --- | --- |
-| `VICTORY_GAME_DIR` / `VICTORY_CACHE_DIR` / `VICTORY_DATA_DIR` | External paths for title dump, derived caches, and saves (kept outside the repo) |
-| `VICTORY_HOST_WAVE` | Target wave width override (e.g., `32` for NVIDIA GeForce RTX Wave32 testing) |
-| `VICTORY_BVH_BUILDER` | Enables title compute/BVH ray tracing (`1`) |
-| `VICTORY_COPY_BESIDE` / `VICTORY_STORE_BESIDE` | Side-channel copy/store optimizations for host memory bridging |
-| `VICTORY_TEXTURE_POOL` / `VICTORY_POOL_SMALL` | Controls 64 MiB heap/staging block pooling (`0` disables pooling) |
-| `VICTORY_TEXTURE_STAGE_MS` / `VICTORY_TEXTURE_CATCHUP` | Per-pass texture upload millisecond cap (default `250`) and 3× backlog catch-up (`0` disables) |
-| `VICTORY_SHOW_NEW_LATER` / `VICTORY_TEXTURE_NO_WAIT` | Delays showing newly pooled textures / avoids blocking texture refreshes during title remaps |
-| `VICTORY_EARLY_DEPTH` / `VICTORY_LEAVE_OUT` | Keeps console early-depth behavior / skips specific shader hashes by 16-hex ID |
-| `VICTORY_PIPELINE_BOOK` | Records created pipelines for `victory warm` driver-cache prewarming |
-| `VICTORY_JOIN_PARTS` | Joins independently-preparable submission parts; `16` measured as a small fixed-overhead win on the 13900K. |
-| `VICTORY_AHEAD_GAP_MB` | Write-watch merge gap in MiB (default `8`); larger values reduced ask calls but increased ask time in testing. |
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `VICTORY_GAME_DIR` / `VICTORY_CACHE_DIR` / `VICTORY_DATA_DIR` | From `victory.toml` | External paths for title dump, derived caches, and saves (kept outside the repo) |
+| `VICTORY_HOST_WAVE` | Auto | Target wave width override (`32` for NVIDIA GeForce RTX Wave32) |
+| `VICTORY_GPU_RESIDENT` | `0` | Enables Class 2 `64 KiB` GPU-resident buffer piece ownership (`1`) with `PAGE_NOACCESS` VEH fault handling and `FastCopy` readback |
+| `VICTORY_FRONT_FAST` | `0` | Enables longest-first + batched claiming (`1`) in `Batch::refresh_front` |
+| `VICTORY_BURY_ASIDE` | `1` | Offloads retired D3D12 object destruction to background `victory-bury` worker (`0` disables) |
+| `VICTORY_PLANE_SAME` | `1` | Deduplicates unchanged single-level linear R8 plane uploads across frames (`0` disables) |
+| `VICTORY_NAN_GUARD` | `0` | Clamps `Inf`/`NaN` in translated shader exports (`1` enables; off by default to preserve shadow masks) |
+| `VICTORY_COPY_BESIDE` / `VICTORY_STORE_BESIDE` | `0` | Side-channel copy/store fast paths beside write-watch guards (`1` enables) |
+| `VICTORY_TEXTURE_POOL` / `VICTORY_POOL_SMALL` | `1` / `1` | Controls `64 MiB` heap/staging block pooling |
+| `VICTORY_TEXTURE_STAGE_MS` / `VICTORY_TEXTURE_CATCHUP` | `250` / `1` | Per-pass texture upload millisecond cap (`8` smooths scene-load drops) and 3× catch-up (`0` disables) |
+| `VICTORY_SHOW_NEW_LATER` / `VICTORY_TEXTURE_NO_WAIT` | `0` / `0` | Delays showing newly pooled textures / avoids blocking texture refreshes during title remaps |
+| `VICTORY_CARD_BUFFERS_MIN_KB` | `1024`–`16384` | Minimum title buffer size (KiB) promoted to `Card` local VRAM (`64` covers sub-1 MiB buffers) |
+| `VICTORY_BVH_BUILDER` | `0` | Enables title compute/BVH ray tracing (`1`) |
+| `VICTORY_PIPELINE_BOOK` | `0` | Records created pipelines for `victory warm` driver-cache prewarming |
+| `VICTORY_JOIN_PARTS` / `VICTORY_TURBO_THREADS` | Auto | Joins submission parts (`16`–`128`) and configures Neptune worker thread count (`8` on 13900K) |
 
 ---
 
@@ -219,4 +227,6 @@ target\release\victory.exe run --execute C:\Path\To\TitleDump\game_scarlett_mast
 - **License:** Workspace crates are licensed under **GPL-3.0-or-later** (see [Cargo.toml](Cargo.toml); excluding the documented `bcpack-tables.bin` format-constant table).
 - **Upstream Acknowledgements:** **VIvidia** builds directly upon and gratefully credits the open-source research and engineering of the VIctory community:
   - **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)** — primary upstream base for NVIDIA Wave32 lowering, `beside` copy/store optimizations, DualSense/DS4 input HLE, Streamline integration, and memory-packing work.
-  - **fxceless/victory-fork**, **Marvisak/VIctory**, **DexNom/VIctory**, **Belobug/VIctory-Belobug-AMD**, and **FQY55kai/ZJOU-VICTORY** — foundational shader translator, GPU memory/write-watch tracking, BVH ray-tracing work, pool diagnostics, and HLE contributions documented in [docs/findings.md](docs/findings.md) and [docs/bug-journal.md](docs/bug-journal.md).
+  - **Whiplash** — Class 2 `64 KiB` GPU-resident piece ownership (`gpu_owned.rs`), `FastCopy` dedicated `COPY` readback queue, and longest-first/batched front-pass refresh (`host/fast.rs`).
+  - **foxhound** — background retired D3D12 object destruction (`victory-bury`) and single-level R8 plane deduplication (`VICTORY_PLANE_SAME`).
+  - **Broadside-RT**, **fxceless/victory-fork**, **Marvisak/VIctory**, **DexNom/VIctory**, **Belobug/VIctory-Belobug-AMD**, and **FQY55kai/ZJOU-VICTORY** — foundational shader translator, GPU memory/write-watch tracking, BVH ray-tracing work, pool diagnostics, and HLE contributions documented in [docs/findings.md](docs/findings.md) and [docs/bug-journal.md](docs/bug-journal.md).
