@@ -500,6 +500,27 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
 }
 
+/// Batched [`retire_resource`]: acquires `RETIRED` once for the whole batch.
+#[allow(dead_code)]
+pub(crate) fn retire_resources(mut objects: Vec<ID3D12Resource>) {
+    if objects.is_empty() {
+        return;
+    }
+    let queued = crate::queue::queued();
+    let started = STARTED.load(Ordering::Acquire) + queued;
+    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(objects.len() as u64, Ordering::Relaxed);
+        drop(objects);
+        return;
+    }
+    RETIREMENTS[1].fetch_add(objects.len() as u64, Ordering::Relaxed);
+    let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    retired.reserve(objects.len());
+    for object in objects.drain(..) {
+        retired.push_back((started, Retired::Resource(object)));
+    }
+}
+
 /// How many submissions later than it could (the last one that may use it
 /// has finished) an object let go is dropped, and a host list that has run
 /// is reset, about two frames: the device losses of the night of 2026-11-25
@@ -527,7 +548,109 @@ fn bury(finished: u64) {
         }
         retired.drain(..n).collect()
     };
-    drop(done);
+    // Dropped by a thread of their own (`VICTORY_BURY_ASIDE=0`: here, as
+    // before), so the thread telling the title the card is done does not
+    // stall dropping thousands of host D3D12 objects at scene starts.
+    static ASIDE: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Vec<(u64, Retired)>>>>> = OnceLock::new();
+    let aside = ASIDE.get_or_init(|| {
+        if std::env::var_os("VICTORY_BURY_ASIDE").is_some_and(|v| v == "0") {
+            return None;
+        }
+        let (sender, receiver) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
+        std::thread::Builder::new()
+            .name("victory-bury".into())
+            .spawn(move || {
+                for gone in receiver {
+                    let _dropping = crate::timeline::span("retired objects dropped");
+                    let n = gone.len() as u64;
+                    #[cfg(feature = "diagnostics")]
+                    bury_timed(gone);
+                    #[cfg(not(feature = "diagnostics"))]
+                    drop(gone);
+                    BURY_WAITING.fetch_sub(n, Ordering::Relaxed);
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(sender))
+    });
+    match aside {
+        Some(sender) if BURY_WAITING.load(Ordering::Relaxed) < BURY_MOST => {
+            let n = done.len() as u64;
+            let waiting = BURY_WAITING.fetch_add(n, Ordering::Relaxed) + n;
+            BURY_SEEN[0].fetch_max(waiting, Ordering::Relaxed);
+            if let Err(back) = sender.lock().unwrap_or_else(|e| e.into_inner()).send(done) {
+                BURY_WAITING.fetch_sub(n, Ordering::Relaxed);
+                drop(back.0);
+            }
+        }
+        _ => {
+            if aside.is_some() {
+                let n = BURY_SEEN[1].fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n.is_multiple_of(1000) {
+                    tracing::info!(
+                        times = n,
+                        waiting = BURY_WAITING.load(Ordering::Relaxed),
+                        most_waiting = BURY_SEEN[0].load(Ordering::Relaxed),
+                        "retired objects dropped by the caller: the thread that drops them is behind (VICTORY_BURY_ASIDE)"
+                    );
+                }
+            }
+            drop(done);
+        }
+    }
+}
+
+/// Retired objects handed to the thread that drops them and not dropped yet
+/// ([`bury`]); the most there were, and how often the caller dropped its own
+/// because more than [`BURY_MOST`] waited.
+static BURY_WAITING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BURY_SEEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Some fifty frames' worth of what a frame retires.
+const BURY_MOST: u64 = 1_000_000;
+
+/// Diagnostics: drops `gone` one by one and counts them by kind and latency band.
+#[cfg(feature = "diagnostics")]
+fn bury_timed(gone: Vec<(u64, Retired)>) {
+    use std::sync::atomic::AtomicU64;
+    // [kind][band]: count, nanoseconds.
+    static SEEN: [[[AtomicU64; 2]; 5]; 2] = [const { [const { [const { AtomicU64::new(0) }; 2] }; 5] }; 2];
+    static SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    for (_, object) in gone {
+        let kind = usize::from(matches!(object, Retired::Any(_)));
+        let began = std::time::Instant::now();
+        drop(object);
+        let ns = began.elapsed().as_nanos() as u64;
+        let band = match ns {
+            0..1_000 => 0,
+            1_000..10_000 => 1,
+            10_000..100_000 => 2,
+            100_000..1_000_000 => 3,
+            _ => 4,
+        };
+        SEEN[kind][band][0].fetch_add(1, Ordering::Relaxed);
+        SEEN[kind][band][1].fetch_add(ns, Ordering::Relaxed);
+    }
+    let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    let began = *since.get_or_insert_with(std::time::Instant::now);
+    if began.elapsed().as_secs() >= 5 {
+        *since = Some(std::time::Instant::now());
+        let line = |kind: usize| {
+            (0..5)
+                .map(|band| {
+                    let [n, ns] = [0, 1].map(|i| SEEN[kind][band][i].swap(0, Ordering::Relaxed));
+                    format!("{n} in {:.1} ms", ns as f64 / 1e6)
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        tracing::info!(
+            "retired objects dropped in the last 5 s, by how long each took (under 1 us, 10 us, 100 us, 1 ms, more): slots' references {}; others {}; {} waiting now, {} at most",
+            line(0),
+            line(1),
+            BURY_WAITING.load(Ordering::Relaxed),
+            BURY_SEEN[0].load(Ordering::Relaxed)
+        );
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -4221,6 +4344,7 @@ pub(crate) mod awake;
 mod card_steps;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
+pub(crate) mod fast;
 mod font;
 mod menu;
 mod panel;
@@ -8517,6 +8641,7 @@ fn submit_split_line(frames: f64) {
              {again:.1} begun again after a wait for flights"
         );
     }
+    fast::line(frames);
 }
 
 /// More of the preparing, per frame, for the frame-rate line (diagnostics).
@@ -9126,15 +9251,25 @@ impl Batch {
         REFRESH_SPLIT[2].fetch_add(asked.elapsed().as_nanos() as u64, Ordering::Relaxed);
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         let copied = std::time::Instant::now();
-        let (us, bytes) = crate::shadow::par_refresh::run(
-            crate::shadow::par_refresh::enabled(),
-            spans,
-            due.len(),
-            move |i| due[i].refresh(),
-            move |(shadow, from, to)| {
-                Self::update(shadow, *from, *to);
-            },
-        );
+        let (us, bytes) = if fast::on() {
+            let (us, bytes, items, claims) = crate::shadow::par_refresh::run_fast(
+                crate::shadow::par_refresh::enabled(),
+                spans,
+                due,
+            );
+            fast::count(true, items, claims, copied.elapsed().as_nanos() as u64);
+            (us, bytes)
+        } else {
+            crate::shadow::par_refresh::run(
+                crate::shadow::par_refresh::enabled(),
+                spans,
+                due.len(),
+                move |i| due[i].refresh(),
+                move |(shadow, from, to)| {
+                    Self::update(shadow, *from, *to);
+                },
+            )
+        };
         REFRESH_SPLIT[3].fetch_add(copied.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if bytes > 0 {
             PREPARING[0].fetch_add(us, Ordering::Relaxed);

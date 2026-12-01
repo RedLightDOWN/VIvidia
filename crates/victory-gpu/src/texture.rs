@@ -110,6 +110,29 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// Linear planes the CPU writes ([`Staging::movie_plane`]): the digest of
+    /// the memory at the last asking ([`Staging::plane_unchanged`]), the frame
+    /// of that asking and what it found, how many askings in a row found it
+    /// changed, and the frame until which it is taken as changing unasked.
+    plane: Option<Digest>,
+    plane_frame: u64,
+    plane_same: bool,
+    plane_changes: u32,
+    plane_trust_until: u64,
+}
+
+/// Whether a linear plane the CPU writes is uploaded again only when its
+/// memory changed (`VICTORY_PLANE_SAME=0`: by every list that uses it, every
+/// frame, as before).
+///
+/// Every single-level linear R8 texture counts as such a plane (a video's
+/// frames are), and each list that used one filled an upload buffer with all
+/// of it when it was submitted, changed or not: in foxhound's profile of run
+/// opt3-prof2 a fifth of the submitting thread's samples were `fill_plane`,
+/// and the frame line had 19 ms and 25 MB of textures a frame.
+fn plane_same() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_SAME").is_none_or(|v| v != "0"))
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -846,6 +869,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         let footprint = staging.footprints[0].Footprint;
         let pitch = footprint.RowPitch as usize;
         let bytes = pitch * staging.rows[0] as usize;
+        // Its memory is what it was when a list last recorded its upload:
+        // the host copy holds these bytes.
+        if plane_same() && staging.uploaded.load(Relaxed) && staging.plane_unchanged() {
+            return;
+        }
         let plane = staging.clone();
         let Some(source) = list.plane_upload(bytes as u64, (at, len), move |dst| {
             fill_plane(&plane.layout, at, len, dst, bytes, pitch);
@@ -1391,6 +1419,39 @@ impl Staging {
         (self.memory as usize, self.read)
     }
 
+    /// Whether the CPU-written linear plane's memory is what it was when a
+    /// list last asked: its digest, once a frame; after four changed askings
+    /// in a row it is taken as changing for 30 frames without asking (a video
+    /// at 24 to 30 frames a second is never mistaken for still).
+    fn plane_unchanged(&self) -> bool {
+        const VIDEO: u32 = 4;
+        const TRUST: u64 = 30;
+        let frame = crate::frame::current();
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if frame < last.plane_trust_until {
+            return false;
+        }
+        if last.plane.is_some() && last.plane_frame == frame {
+            return last.plane_same;
+        }
+        let (at, len) = self.memory();
+        let now = with_title(at as *const u8, len, digest);
+        let same = last.plane == Some(now);
+        last.plane = Some(now);
+        last.plane_frame = frame;
+        last.plane_same = same;
+        if same {
+            last.plane_changes = 0;
+        } else {
+            last.plane_changes += 1;
+            if last.plane_changes >= VIDEO {
+                last.plane_changes = 0;
+                last.plane_trust_until = frame + TRUST;
+            }
+        }
+        same
+    }
+
     /// The title's level and the array slice of the staging buffer's part
     /// `i`.
     fn part(&self, i: usize) -> (u32, u32) {
@@ -1415,6 +1476,40 @@ impl Staging {
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
+    }
+
+    /// [`Staging::refresh`] without touching the shared `PREPARING` counters:
+    /// returns `(microseconds, read_bytes)` so batched passes add once per claim.
+    pub(crate) fn refresh_quiet(&self) -> (u64, usize) {
+        let started = std::time::Instant::now();
+        let _texture = crate::timeline::span("a texture's refresh");
+        let read = self.refresh_now();
+        (started.elapsed().as_micros() as u64, read)
+    }
+
+    /// Heuristic for front-pass scheduling: whether [`Staging::refresh`] is
+    /// likely to read title memory, told without taking blocking locks.
+    pub(crate) fn likely_read(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.exact.load(Relaxed) {
+            return true;
+        }
+        let Ok(last) = self.last.try_lock() else {
+            return false;
+        };
+        if self.once.load(Relaxed) {
+            return last.hash.is_none();
+        }
+        const HASH_EVERY: u64 = 16;
+        let frame = crate::frame::current();
+        let turn = frame.wrapping_add((self.memory as usize >> 16) as u64).is_multiple_of(HASH_EVERY);
+        let hot = hot_textures() && (last.hot_until == 0 || frame < last.hot_until);
+        last.asked == 0 || turn || hot
+    }
+
+    /// Bytes of title memory read when this staging buffer refreshes.
+    pub(crate) fn read_len(&self) -> usize {
+        self.read
     }
 
     fn movie_plane(&self) -> bool {

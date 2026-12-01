@@ -269,6 +269,12 @@ fn texture_address(texture: &ID3D12Resource, desc: &D3D12_RESOURCE_DESC) -> Opti
         return None;
     }
     let host = crate::host::made_host()?;
+    // `decode` below reads AMD's SQ_IMG_RSRC descriptor layout; on NVIDIA and
+    // other non-AMD cards the CPU descriptor heap holds a different format.
+    static AMD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*AMD.get_or_init(|| crate::indirect::amd(&host.device)) {
+        return None;
+    }
     let mut slot = SLOT.lock().unwrap_or_else(|e| e.into_inner());
     if slot.is_none() {
         // SAFETY: plain heap creation.

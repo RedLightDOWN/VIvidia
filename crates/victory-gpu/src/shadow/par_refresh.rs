@@ -121,6 +121,93 @@ pub(crate) fn run(
     (us, bytes)
 }
 
+/// Fast-path refresh (`VICTORY_FRONT_FAST=1`): schedules divided 256 KiB pieces,
+/// likely-read textures, and >= [`crate::host::fast::LONG`] spans first (one per
+/// claim, longest first), and batches short spans/idle textures into blocks so
+/// shared `PREPARING` counters update once per claim.
+pub(crate) fn run_fast(
+    parallel: bool,
+    mut spans: Vec<Span>,
+    due: Vec<Arc<crate::texture::Staging>>,
+) -> (u64, u64, usize, crate::host::fast::Claims) {
+    use crate::host::fast;
+
+    let mut whole = Vec::new();
+    let mut pieces = Vec::new();
+    if parallel {
+        spans.retain(|(shadow, from, to)| {
+            if !Whole::eligible(shadow, *from, *to) {
+                return true;
+            }
+            pieces.extend((*from..*to).step_by(PIECE).map(|at| (whole.len(), at)));
+            whole.push(Whole {
+                shadow: shadow.clone(),
+                from: *from,
+                to: *to,
+                started: OnceLock::new(),
+                elapsed_us: AtomicU64::new(0),
+            });
+            false
+        });
+    }
+    let due_len = due.len();
+    let pieces_len = pieces.len();
+    let total_items = due_len + pieces_len + spans.len();
+    if total_items == 0 {
+        return (0, 0, 0, fast::Claims { claims: 0, long: 0 });
+    }
+    let threads = crate::turbo::worker_count().max(1);
+    let weights = due
+        .iter()
+        .map(|t| if t.likely_read() { t.read_len().max(1) as u64 } else { 0 })
+        .chain(std::iter::repeat_n(PIECE as u64, pieces_len))
+        .chain(spans.iter().map(|(_, from, to)| fast::span_weight(*from, *to)));
+    let plan = Arc::new(fast::Plan::new(weights, threads));
+    let claims = fast::Claims {
+        claims: plan.claims(),
+        long: plan.long,
+    };
+    let whole = Arc::new(whole);
+    let work = whole.clone();
+    super::wide_each(claims.claims, move |c| {
+        let mut tally = fast::Tally::default();
+        for &idx in plan.claim(c) {
+            if let Some(rest) = idx.checked_sub(due_len) {
+                if let Some(span_idx) = rest.checked_sub(pieces_len) {
+                    let (shadow, from, to) = &spans[span_idx];
+                    let (us, copied) = fast::update_quiet(shadow, *from, *to);
+                    tally.preparing[0] += us;
+                    tally.preparing[1] += copied as u64;
+                } else {
+                    let (item, from) = pieces[rest];
+                    work[item].copy_piece(from);
+                }
+            } else {
+                let (us, read) = due[idx].refresh_quiet();
+                tally.preparing[2] += us;
+                tally.preparing[3] += read as u64;
+            }
+        }
+        tally.add();
+    });
+    let (mut us, mut bytes) = (0, 0);
+    for item in whole.iter() {
+        item.shadow.copied_range(item.from, item.to);
+        let len = item.to - item.from;
+        let took = item.elapsed_us.load(Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::copystat::{self, C};
+            copystat::add(C::WholeBytes, len as u64);
+            copystat::whole(item.from, len, took);
+            copystat::range(item.from, len, took, 0);
+        }
+        us += took;
+        bytes += len as u64;
+    }
+    (us, bytes, total_items, claims)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +307,57 @@ mod tests {
         for ((bytes, dirty), (want_bytes, want_dirty)) in divided.iter().zip(&reference) {
             assert!(bytes == want_bytes);
             assert_eq!(dirty, want_dirty);
+        }
+    }
+
+    #[test]
+    fn run_fast_matches_reference_bytes_and_dirty_ranges() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        let len = 2 * MIN_BYTES + 79;
+        let title: Vec<u8> = (0..len)
+            .map(|i| (1 + (i ^ (i >> 11)) % 251) as u8)
+            .collect();
+        let at = title.as_ptr() as usize;
+        let make_inputs = || {
+            let mut spans = Vec::new();
+            let mut shadows = Vec::new();
+            for (i, (lo, hi)) in [(13, len - 9), (3, len), (0, 113), (8, MIN_BYTES + 8)]
+                .into_iter()
+                .enumerate()
+            {
+                let mut shadow = copy_of(at, len).expect("mapped test buffer");
+                *shadow.watched.get_mut() = NOT_WATCHED;
+                if i == 1 {
+                    shadow
+                        .pending
+                        .get_mut()
+                        .unwrap()
+                        .push((at + PIECE - 7, at + PIECE + 9));
+                    *shadow.pending_nonempty.get_mut() = true;
+                }
+                let shadow = Arc::new(shadow);
+                spans.push((shadow.clone(), at + lo, at + hi));
+                shadows.push(shadow);
+            }
+            (spans, shadows)
+        };
+        let (ref_spans, ref_shadows) = make_inputs();
+        run(false, ref_spans, 0, |_| {}, |(s, a, b)| {
+            s.update(*a, *b - *a);
+        });
+        let (fast_spans, fast_shadows) = make_inputs();
+        let (_, fast_bytes, items, claims) = run_fast(true, fast_spans, Vec::new());
+        let eligible = len - 22 + MIN_BYTES;
+        assert_eq!(fast_bytes, eligible as u64);
+        assert!(items > 0 && claims.claims > 0);
+        for (fast_s, ref_s) in fast_shadows.iter().zip(&ref_shadows) {
+            // SAFETY: both passes joined and Arc keeps mappings alive.
+            let got = unsafe { std::slice::from_raw_parts(fast_s.data, len) };
+            let want = unsafe { std::slice::from_raw_parts(ref_s.data, len) };
+            assert!(got == want);
+            assert_eq!(fast_s.take_dirty(), ref_s.take_dirty());
         }
     }
 }

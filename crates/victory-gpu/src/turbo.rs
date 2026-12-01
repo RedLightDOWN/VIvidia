@@ -112,7 +112,7 @@ struct PoolState {
 static POOL_NEXT: AtomicUsize = AtomicUsize::new(0);
 static POOL: OnceLock<Pool> = OnceLock::new();
 
-fn worker_count() -> usize {
+pub(crate) fn worker_count() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
         let default = std::thread::available_parallelism()
