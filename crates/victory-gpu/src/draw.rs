@@ -877,6 +877,40 @@ fn heap_recheck() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_RECHECK").is_none_or(|v| v != "0"))
 }
+
+/// Frames between ongoing periodic rechecks for texture slots previously
+/// observed changing in place (`VICTORY_PAINTED_EVERY`, default `4`, `0` off).
+fn painted_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("VICTORY_PAINTED_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(4)
+    })
+}
+
+fn painted_slots() -> &'static std::sync::Mutex<std::collections::HashMap<u32, u64>> {
+    static SLOTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u32, u64>>> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn note_painted_slot(index: u32, write: u64) {
+    painted_slots().lock().unwrap_or_else(|e| e.into_inner()).insert(index, write);
+}
+
+fn painted_slot(index: u32, write: u64) -> bool {
+    painted_slots()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&index)
+        .copied()
+        == Some(write)
+}
+
+fn forget_painted_slot(index: u32) {
+    painted_slots().lock().unwrap_or_else(|e| e.into_inner()).remove(&index);
+}
 /// Times a placed texture's slot was passed over because its memory is not
 /// mapped.
 pub(crate) static HEAP_TEXTURES_SAME: AtomicU64 = AtomicU64::new(0);
@@ -3348,9 +3382,15 @@ impl State {
                     outcome(slot_outcome::UNCHANGED);
                     tells.tell(index, write, match RECHECK_FRAMES.get(usize::from(looks) + 1) {
                         Some(wait) => Told::Recheck(frame + wait, (at, len), print, looks + 1, uploaded),
+                        None if painted_every() > 0 && painted_slot(index, write) => {
+                            Told::Recheck(frame + painted_every(), (at, len), print, looks, uploaded)
+                        }
                         None => Told::Done(None),
                     });
                     continue;
+                }
+                if painted_every() > 0 {
+                    note_painted_slot(index, write);
                 }
                 if recheck_soon() {
                     again_in = 1;
@@ -3390,6 +3430,7 @@ impl State {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::AWAY);
                     // Streamed out: what the slot showed is let go.
+                    forget_painted_slot(index);
                     rest(0, || host.texture_slot_gone(index));
                     tells.tell(index, write, Told::Later(frame, most));
                     continue;

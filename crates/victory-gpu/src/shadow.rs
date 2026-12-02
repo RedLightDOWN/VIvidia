@@ -2596,7 +2596,7 @@ fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
 /// What it cannot know: that the title wrote a value over the same value.
 /// Where a shader wrote in between, through a view nobody declared, the
 /// shader's stays.
-fn send_changed() -> bool {
+pub(super) fn send_changed() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         #[cfg(feature = "diagnostics")]
@@ -3582,6 +3582,9 @@ impl Shadow {
             && self.write_combined()
         {
             self.written.store(true, Ordering::Relaxed);
+            if self.card.is_some() && !self.mapped {
+                self.keep_stores();
+            }
             let span_len = len.min(self.left(address));
             if self.card.is_some() && !self.mapped && wc_no_back_shared() && span_len > 0 {
                 let start = address as usize;
@@ -4499,7 +4502,11 @@ impl Shadow {
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        self.copy(from, to);
+        if self.card.is_some() && (self.changes_only.load(Ordering::Relaxed) || send_changed()) {
+            self.take_all(vec![(from, to, false)]);
+        } else {
+            self.copy(from, to);
+        }
         // Mark whole 64 KiB pages initialized even on unwatched buffers so
         // Class 2 can promote GPU-written pieces cleanly after initial upload.
         if self.card.is_some() && (cfg!(test) || crate::gpu_owned::enabled()) {
@@ -4782,7 +4789,9 @@ impl Shadow {
             }
             return self.copy(from, to);
         };
-        let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        let whole = !known
+            && !self.written.load(Ordering::Relaxed)
+            && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
         // One read for a run of pages: page by page these were 17,000 kernel
         // copies a frame (70 MB in 4 KiB pieces), the refresh's 13-15 ms.
@@ -5621,6 +5630,48 @@ mod land_tests {
             let last = writer.join().expect("nothing undone");
             assert!((1..LEN / 4).step_by(4 * 331).all(|i| dword(i).load(Ordering::Relaxed) == last));
         });
+    }
+
+    #[test]
+    fn keep_stores_and_written_emits_only_changed_dwords_on_first_take() {
+        const PAGE: usize = crate::watch::PAGE;
+        let mem = memory(2 * PAGE, false);
+        let Some(shadow) = copy_of(mem, 2 * PAGE) else {
+            return; // no host GPU
+        };
+        // Write two separate non-zero dwords in the second page (title RAM).
+        // SAFETY: `mem` is a 2-page VirtualAlloc with read/write access.
+        unsafe {
+            ((mem + PAGE + 128) as *mut u32).write_volatile(0x1122_3344);
+            ((mem + PAGE + 136) as *mut u32).write_volatile(0x5566_7788);
+        }
+        shadow.keep_stores();
+        shadow.written.store(true, Ordering::Relaxed);
+        shadow.take(mem + PAGE, mem + 2 * PAGE, false);
+        let dirty = shadow.take_dirty();
+        assert_eq!(dirty, vec![(PAGE + 128, PAGE + 132), (PAGE + 136, PAGE + 140)]);
+    }
+
+    #[test]
+    fn update_free_whole_with_keep_stores_and_written_emits_only_changed_dwords() {
+        const PAGE: usize = crate::watch::PAGE;
+        let mem = memory(PAGE, false);
+        let Some(shadow) = copy_of(mem, PAGE) else {
+            return; // no host GPU
+        };
+        // Only offset +128 changed in title RAM relative to the CPU staging
+        // copy (both hold 0 everywhere else, including +256 where an undeclared
+        // shader may have written on the card). Whole-page refresh would emit
+        // `(0, PAGE)` and overwrite the card; `take_all` must emit only `(128, 132)`.
+        // SAFETY: `mem` is valid for `PAGE` bytes.
+        unsafe {
+            ((mem + 128) as *mut u32).write_volatile(0x1122_3344);
+        }
+        shadow.keep_stores();
+        shadow.written.store(true, Ordering::Relaxed);
+        shadow.update_free_whole(mem, mem + PAGE);
+        let dirty = shadow.take_dirty();
+        assert_eq!(dirty, vec![(128, 132)]);
     }
 }
 

@@ -34,6 +34,7 @@ impl Whole {
             && shadow.unwatched()
             && !shadow.in_place()
             && !shadow.has_owned()
+            && !(shadow.card.is_some() && (shadow.changes_only.load(Ordering::Relaxed) || super::send_changed()))
             && from >= shadow.start as usize
             && to <= (shadow.start + shadow.len) as usize
             && !(shadow.card.is_some() && crate::host::upcheck::on())
@@ -360,5 +361,20 @@ mod tests {
             assert!(got == want);
             assert_eq!(fast_s.take_dirty(), ref_s.take_dirty());
         }
+    }
+
+    #[test]
+    fn changes_only_card_shadow_is_not_divided_for_parallel_refresh() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        let len = 2 * MIN_BYTES;
+        let title = vec![0u8; len];
+        let at = title.as_ptr() as usize;
+        let mut shadow = copy_of(at, len).expect("mapped test buffer");
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        assert!(Whole::eligible(&shadow, at, at + len));
+        shadow.keep_stores();
+        assert!(!Whole::eligible(&shadow, at, at + len));
     }
 }
