@@ -68,6 +68,17 @@ pub(crate) enum Role {
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
     Miss,
+    /// Samples the ray-traced irradiance cache into 56-byte L2 SH records for
+    /// `LightMixOutputCS_Scene_Emitters` / `LightMixOutputCS_Scene_Lights`
+    /// (`CS_LightMixer_SampleIrradianceCache`). Without a BVH the cache is
+    /// empty indoors, so auto-brightness emitters (such as Lucia's phone
+    /// screen) read 0 lux and clamp to their darkroom floor (~0.55 nits).
+    LightMixer,
+    /// Evaluates auto-brightness curves for scene emitters whose `sample_idx`
+    /// is `-1` (direct 8-tap IrradianceCache grid branch in
+    /// `LightMixOutputCS_Scene_Emitters`) using the room's average
+    /// visible-surface radiance.
+    LightMixEmitters,
 }
 
 /// The program's part in this, by its name in the container.
@@ -79,6 +90,10 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
+    } else if has(b"CS_LightMixer_SampleIrradianceCache") {
+        Some(Role::LightMixer)
+    } else if has(b"LightMixOutputCS_Scene_Emitters") {
+        Some(Role::LightMixEmitters)
     } else if is_miss(container) {
         Some(Role::Miss)
     } else {
@@ -110,6 +125,45 @@ pub(crate) const MISS_DEPTH: (u8, u32) = (0, 1000);
 /// The miss program's first root constant: which surfaces its rays are of.
 pub(crate) const MISS_OPAQUE: u32 = 0;
 pub(crate) const MISS_ALPHA: u32 = 1;
+/// Where `CS_LightMixer_SampleIrradianceCache` writes its 56-byte L2 SH records
+/// (`table1 + 96` bytes = 24 dwords) and where `CS_CacheScreenSpaceRadiance`
+/// binds the frame's `[pre_exp, inv_pre_exp, ic_pre_exp, inv_ic_pre_exp]`
+/// buffer (`table0 + 672` bytes = 168 dwords).
+pub(crate) const LIGHTMIXER_SH: (u8, u32) = (1, 24);
+pub(crate) const EXPOSURE_RATIO_AT: (u8, u32) = (0, 168);
+/// Bindings of `LightMixOutputCS_Scene_Emitters` in root descriptor table 1
+/// (pair A is written first and bound to `tbl2080`; pair B is written second).
+pub(crate) const LIGHTMIX_EMIT_COUNTS: (u8, u32) = (1, 24);
+pub(crate) const LIGHTMIX_EMIT_DESC_A: (u8, u32) = (1, 16);
+pub(crate) const LIGHTMIX_EMIT_OUT_A: (u8, u32) = (1, 48);
+pub(crate) const LIGHTMIX_EMIT_DESC_B: (u8, u32) = (1, 32);
+pub(crate) const LIGHTMIX_EMIT_OUT_B: (u8, u32) = (1, 40);
+pub(crate) const LIGHTMIX_EMIT_CB: (u8, u32) = (1, 72);
+
+/// Last observed `pre_exp / ic_pre_exp` ratio and `pre_exp` from the frame's
+/// exposure buffer, stored as `f32::to_bits`. Used by `Role::LightMixer` and
+/// `Role::LightMixEmitters` to convert pre-exposed room radiance
+/// (`cells[CELLS]`, `nits / pre_exp`).
+static EXPOSURE_RATIO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0f32.to_bits());
+static PRE_EXP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(16.0f32.to_bits());
+
+pub(crate) fn note_exposure_ratio(pre_exp: f32, ic_pre_exp: f32) {
+    if pre_exp.is_finite() && pre_exp > 0.0 {
+        PRE_EXP.store(pre_exp.to_bits(), AtomicOrdering::Relaxed);
+        if ic_pre_exp.is_finite() && ic_pre_exp > 0.0 {
+            let ratio = (pre_exp / ic_pre_exp).clamp(0.01, 4096.0);
+            EXPOSURE_RATIO.store(ratio.to_bits(), AtomicOrdering::Relaxed);
+        }
+    }
+}
+
+fn exposure_ratio() -> f32 {
+    f32::from_bits(EXPOSURE_RATIO.load(AtomicOrdering::Relaxed))
+}
+
+fn pre_exp() -> f32 {
+    f32::from_bits(PRE_EXP.load(AtomicOrdering::Relaxed))
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -218,7 +272,9 @@ cbuffer Set : register(b0) {
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
 };
+#ifndef LIGHTMIX_EMITTERS
 Texture2D<float> depth : register(t0);
+#endif
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are, from SHARES on the share of the title's own
 // light at each of the 25 places of a cell the keep reads (x; y: written).
@@ -228,6 +284,7 @@ RWStructuredBuffer<float4> cells : register(u1);
 RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
+#ifndef LIGHTMIX_EMITTERS
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
     float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
@@ -235,6 +292,7 @@ float3 seen(int2 p, float2 size) {
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 }
+#endif
 
 #ifdef KEEP
 RWTexture2D<float3> radiance : register(u0);
@@ -491,6 +549,80 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
 }
 #endif
+
+#ifdef LIGHTMIXER
+RWByteAddressBuffer sh_out : register(u0);
+// Raises the L0 (DC) spherical-harmonics floor of each 56-byte probe record
+// written by `CS_LightMixer_SampleIrradianceCache` to the room's average
+// visible-surface radiance (`cells[CELLS]`), converted from pre-exposed units
+// (`nits / pre_exp`) to IrradianceCache SH units (`nits / ic_pre_exp / 0.88622695`).
+// `width` = probe count, `tan_y` = `pre_exp / ic_pre_exp`.
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void lightmixer(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width) return;
+    uint off = at.x * 56u;
+    uint w0 = sh_out.Load(off);
+    uint w1 = sh_out.Load(off + 4u);
+    float3 was = float3(f16tof32(w0 & 0xffffu), f16tof32(w0 >> 16), f16tof32(w1 & 0xffffu));
+    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    float3 room = constant > 0.0 ? float3(1.0, 0.98, 0.94) * constant : cells[CELLS].rgb * level;
+    room = any(isnan(room)) || any(isinf(room)) ? 0.0 : max(room, 0.0);
+    float3 floor_l0 = clamp(room * (tan_y / 0.88622695), 0.0, 65504.0);
+    float3 now = max(was, floor_l0);
+    uint new_w0 = (f32tof16(now.r) & 0xffffu) | ((f32tof16(now.g) & 0xffffu) << 16);
+    uint new_w1 = (f32tof16(now.b) & 0xffffu) | (w1 & 0xffff0000u);
+    sh_out.Store(off, new_w0);
+    sh_out.Store(off + 4u, new_w1);
+}
+#endif
+
+#ifdef LIGHTMIX_EMITTERS
+struct EmitDesc {
+    uint w[32];
+};
+StructuredBuffer<EmitDesc> emit_desc : register(t0);
+RWStructuredBuffer<float4> emit_out : register(u0);
+// Evaluates auto-brightness emitters that fell back to the direct 8-tap
+// IrradianceCache grid branch (`sample_idx == -1`) using the room's average
+// visible-surface radiance (`cells[CELLS]`, `nits / pre_exp`).
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void lightmix_emitters(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width) return;
+    EmitDesc d = emit_desc[at.x];
+    uint flags = d.w[16];
+    int sample_idx = asint(d.w[17]);
+    if ((flags & 256u) == 0u || sample_idx != -1) return;
+    float4 was = emit_out[at.x];
+    float was_w = was.w;
+    float p0 = strength;
+    float p1 = radius;
+    float min_s = near;
+    float max_s = tan_y;
+    float norm = max(follow, 1e-6);
+    float pre_e = most;
+    float inv_e = air;
+    if (!(was_w > 0.0) || !(min_s > 0.0) || !(max_s > min_s)) return;
+    float3 room = constant > 0.0 ? float3(1.0, 0.98, 0.94) * constant : cells[CELLS].rgb * level;
+    room = any(isnan(room)) || any(isinf(room)) ? 0.0 : max(room, 0.0);
+    float3 room_nits = room * pre_e;
+    float lum = dot(room_nits, float3(0.2125, 0.7154, 0.0721));
+    float lum_tm = lum / (1.0 + 0.99999994 * lum * inv_e);
+    float m = saturate(p0 / norm);
+    float x = saturate(lum_tm / norm);
+    float t;
+    if (x < m) {
+        t = (x * m) / max(x + p1 * (m - x), 1e-6);
+    } else {
+        t = 1.0 + ((x - 1.0) * (1.0 - m)) / max((1.0 - x) - p1 * (m - x), 1e-6);
+    }
+    t = saturate(t);
+    float mult = max(min_s, max_s * t) / min_s;
+    float now_w = min(was_w * max(1.0, mult), 65504.0);
+    emit_out[at.x] = float4(was.rgb, now_w);
+}
+#endif
 "#;
 
 /// Bytes of the cells' buffer and of the points'.
@@ -507,6 +639,8 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    lightmixer: ID3D12PipelineState,
+    lightmix_emitters: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -539,6 +673,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    let lightmixer = pipeline("LIGHTMIXER", s!("lightmixer"))?;
+    let lightmix_emitters = pipeline("LIGHTMIX_EMITTERS", s!("lightmix_emitters"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -549,6 +685,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
+        lightmixer,
+        lightmix_emitters,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -586,6 +724,8 @@ pub(crate) struct Views {
     pub(crate) slices: u32,
     /// The size of the depth (the image's but for [`Role::Miss`]).
     pub(crate) depth_size: [u32; 2],
+    /// Auto-brightness parameters `[p0, p1, min_scale, max_scale, norm]` for [`Role::LightMixEmitters`].
+    pub(crate) auto_bright: [f32; 5],
 }
 
 /// For the line every ten seconds: what the stand-in for reflections did.
@@ -714,17 +854,37 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.cells);
     list.keep(&pass.points);
     let [strength, radius] = shade();
-    let floats = [level, constant, strength, radius, 0.1, 0.45];
+    let tan_y = if role == Role::LightMixer { exposure_ratio() } else { 0.45 };
+    let floats = if role == Role::LightMixEmitters {
+        [
+            level,
+            constant,
+            views.auto_bright[0],
+            views.auto_bright[1],
+            views.auto_bright[2],
+            views.auto_bright[3],
+        ]
+    } else {
+        [level, constant, strength, radius, 0.1, tan_y]
+    };
     let mut words = [0u32; 12];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
-    words[8] = 0.04f32.to_bits();
-    words[9] = 4.0f32.to_bits();
-    words[10] = air().to_bits();
-    words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
+    if role == Role::LightMixEmitters {
+        let pe = pre_exp();
+        words[8] = views.auto_bright[4].to_bits();
+        words[9] = pe.to_bits();
+        words[10] = (1.0 / pe).to_bits();
+        words[11] = 0.0f32.to_bits();
+    } else {
+        words[8] = 0.04f32.to_bits();
+        words[9] = 4.0f32.to_bits();
+        words[10] = air().to_bits();
+        words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
+    }
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -762,6 +922,16 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.place, 8, 9, 1);
                 run(&pass.gather, 20, 45, 1);
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+            }
+            Role::LightMixer => {
+                if views.size[0] > 0 {
+                    run(&pass.lightmixer, views.size[0].div_ceil(64), 1, 1);
+                }
+            }
+            Role::LightMixEmitters => {
+                if views.size[0] > 0 {
+                    run(&pass.lightmix_emitters, views.size[0].div_ceil(64), 1, 1);
+                }
             }
         }
     }
@@ -802,6 +972,14 @@ mod tests {
         assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
         assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
         assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
+        assert_eq!(
+            role(b"..CS_LightMixer_SampleIrradianceCache_72e643bc_Wrapped.."),
+            Some(Role::LightMixer)
+        );
+        assert_eq!(
+            role(b"..LightMixOutputCS_Scene_Emitters_352ecd94_Wrapped.."),
+            Some(Role::LightMixEmitters)
+        );
     }
 
     /// The keep and raise as they act on the light, frame after frame, for

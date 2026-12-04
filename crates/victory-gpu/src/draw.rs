@@ -3890,10 +3890,27 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+        use crate::ambient::{
+            AIR, DEPTH, EXPOSURE_RATIO_AT, LIGHT, LIGHTMIX_EMIT_CB, LIGHTMIX_EMIT_COUNTS, LIGHTMIX_EMIT_DESC_A,
+            LIGHTMIX_EMIT_DESC_B, LIGHTMIX_EMIT_OUT_A, LIGHTMIX_EMIT_OUT_B, LIGHTMIXER_SH, MISS_DEPTH, MISS_LIGHT,
+            MissNote, RADIANCE, Role, Views,
+        };
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
+        if role == Role::Radiance
+            && let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(EXPOSURE_RATIO_AT.0))
+            && let Some((va, sz)) = crate::descriptor::view(table + u64::from(EXPOSURE_RATIO_AT.1) * 4)
+                .and_then(|v| crate::descriptor::host::buffer_range(&v))
+            && sz >= 16
+        {
+            let mut f = [0f32; 4];
+            if crate::host::read_into(va as *const u8, unsafe {
+                std::slice::from_raw_parts_mut(f.as_mut_ptr().cast::<u8>(), 16)
+            }) {
+                crate::ambient::note_exposure_ratio(f[0], f[2]);
+            }
+        }
         // Which surfaces the miss program's rays are of (its first root
         // constant): water's reflections are left as they are (the depth
         // here is of what lies under it).
@@ -3928,6 +3945,117 @@ impl State {
         else {
             return false;
         };
+        if role == Role::LightMixer {
+            let has_sh = t.used.iter().any(|u| {
+                u.kind == ResourceType::Uav && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == LIGHTMIXER_SH
+            });
+            if !has_sh {
+                return false;
+            }
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(LIGHTMIXER_SH.0)) else {
+                return false;
+            };
+            let Some((_va, byte_len)) = crate::descriptor::view(table + u64::from(LIGHTMIXER_SH.1) * 4)
+                .and_then(|v| crate::descriptor::host::buffer_range(&v))
+            else {
+                return false;
+            };
+            let max_probes = (byte_len / 56) as u32;
+            let count = t
+                .host
+                .user_data
+                .iter()
+                .find(|u| u.index == 6)
+                .map_or(0, |u| match u.root {
+                    RootType::Other(k) => self.host_word(true, k, u.slot, u.dword, None),
+                    _ => self.user_value(true, u.slot, u.root, u.dword),
+                })
+                .min(max_probes);
+            if count == 0 {
+                return false;
+            }
+            let start = match self.ambient_tables.iter().find(|m| m.0 == LIGHTMIXER_SH.0) {
+                Some(m) => m.1,
+                None => self.user_value(true, LIGHTMIXER_SH.0, RootType::Table, 0),
+            };
+            let handle = heap.gpu_handle((start + LIGHTMIXER_SH.1 * 4) / 32);
+            return crate::ambient::after(list, role, &Views {
+                image: handle,
+                depth: handle,
+                size: [count, 1],
+                slices: 1,
+                depth_size: [count, 1],
+                auto_bright: [0.0; 5],
+            });
+        }
+        if role == Role::LightMixEmitters {
+            let Some(Root::Table(table1)) = self.roots_ref(true).get(usize::from(LIGHTMIX_EMIT_COUNTS.0)).cloned()
+            else {
+                return false;
+            };
+            let mut counts = [0u32; 2];
+            let count_ok = crate::descriptor::view(table1 + u64::from(LIGHTMIX_EMIT_COUNTS.1) * 4)
+                .and_then(|v| crate::descriptor::host::buffer_range(&v))
+                .is_some_and(|(va, byte_len)| {
+                    byte_len >= 8
+                        && crate::host::read_into(va as *const u8, unsafe {
+                            std::slice::from_raw_parts_mut(counts.as_mut_ptr().cast::<u8>(), 8)
+                        })
+                });
+            let mut cb_floats = [0f32; 5];
+            let cb_ok = crate::descriptor::view(table1 + u64::from(LIGHTMIX_EMIT_CB.1) * 4).is_some_and(|v| {
+                let range = match v {
+                    View::Constant(va, sz) => Some((va, u64::from(sz))),
+                    _ => crate::descriptor::host::buffer_range(&v),
+                };
+                range.is_some_and(|(va, sz)| {
+                    sz >= 20
+                        && crate::host::read_into(va as *const u8, unsafe {
+                            std::slice::from_raw_parts_mut(cb_floats.as_mut_ptr().cast::<u8>(), 20)
+                        })
+                })
+            });
+            if !count_ok || !cb_ok {
+                return false;
+            }
+            let start = match self.ambient_tables.iter().find(|m| m.0 == LIGHTMIX_EMIT_COUNTS.0) {
+                Some(m) => m.1,
+                None => self.user_value(true, LIGHTMIX_EMIT_COUNTS.0, RootType::Table, 0),
+            };
+            let mut any_ran = false;
+            for (desc_at, out_at, raw_count) in [
+                (LIGHTMIX_EMIT_DESC_A, LIGHTMIX_EMIT_OUT_A, counts[0]),
+                (LIGHTMIX_EMIT_DESC_B, LIGHTMIX_EMIT_OUT_B, counts[1]),
+            ] {
+                let has_out = t.used.iter().any(|u| {
+                    u.kind == ResourceType::Uav
+                        && u.root == RootType::Table
+                        && (u.slot, u.table_offset_dwords) == out_at
+                });
+                let has_desc = t.used.iter().any(|u| {
+                    u.kind == ResourceType::Srv
+                        && u.root == RootType::Table
+                        && (u.slot, u.table_offset_dwords) == desc_at
+                });
+                let max_emitters = crate::descriptor::view(table1 + u64::from(out_at.1) * 4)
+                    .and_then(|v| crate::descriptor::host::buffer_range(&v))
+                    .map_or(0, |(_, byte_len)| (byte_len / 16) as u32);
+                let count = raw_count.min(max_emitters);
+                if has_out && has_desc && count > 0 {
+                    let desc_handle = heap.gpu_handle((start + desc_at.1 * 4) / 32);
+                    let out_handle = heap.gpu_handle((start + out_at.1 * 4) / 32);
+                    any_ran |= crate::ambient::after(list, role, &Views {
+                        image: out_handle,
+                        depth: desc_handle,
+                        size: [count, 1],
+                        slices: 1,
+                        depth_size: [count, 1],
+                        auto_bright: cb_floats,
+                    });
+                }
+            }
+            return any_ran;
+        }
         let entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
             t.used.iter().find(|u| {
                 u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
@@ -3958,6 +4086,7 @@ impl State {
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Miss => MISS_LIGHT,
+            Role::LightMixer | Role::LightMixEmitters => return false,
         };
         // Variants of the miss program bind the rays' image and the depth at
         // other places of their tables than the one found first (run
@@ -4115,7 +4244,7 @@ impl State {
                 }
                 plain
             }),
-            Role::Radiance | Role::Air => image,
+            Role::Radiance | Role::Air | Role::LightMixer | Role::LightMixEmitters => image,
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
@@ -4190,6 +4319,7 @@ impl State {
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
+            auto_bright: [0.0; 5],
         });
         if ran && role == Role::Miss {
             crate::ambient::note_miss(MissNote::Ran(layer));
@@ -5519,12 +5649,17 @@ impl State {
             self.drew(Some(p));
         }
         // The stand-in for reflections after the program that gives rays
-        // that found nothing the sky (`crate::ambient`, `Role::Miss`): the
+        // that found nothing the sky (`crate::ambient`, `Role::Miss`), and for
+        // the light-mixer irradiance cache sampler (`Role::LightMixer`): the
         // execution held back is recorded first. (Not after one joined to
         // the run before: the tables noted are another program's.)
         if kind == DISPATCH
             && !joined
-            && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
+            && let Some(
+                role @ (crate::ambient::Role::Miss
+                | crate::ambient::Role::LightMixer
+                | crate::ambient::Role::LightMixEmitters),
+            ) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
         {
             unsettle_indirect(list);

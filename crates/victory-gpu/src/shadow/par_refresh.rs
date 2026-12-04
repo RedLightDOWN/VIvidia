@@ -34,7 +34,10 @@ impl Whole {
             && shadow.unwatched()
             && !shadow.in_place()
             && !shadow.has_owned()
-            && !(shadow.card.is_some() && (shadow.changes_only.load(Ordering::Relaxed) || super::send_changed()))
+            && !(shadow.card.is_some()
+                && (shadow.changes_only.load(Ordering::Relaxed)
+                    || super::send_changed()
+                    || shadow.any_gpu_written(from, to)))
             && from >= shadow.start as usize
             && to <= (shadow.start + shadow.len) as usize
             && !(shadow.card.is_some() && crate::host::upcheck::on())
@@ -374,7 +377,11 @@ mod tests {
         let mut shadow = copy_of(at, len).expect("mapped test buffer");
         *shadow.watched.get_mut() = NOT_WATCHED;
         assert!(Whole::eligible(&shadow, at, at + len));
-        shadow.keep_stores();
+        shadow.written.store(true, Ordering::Relaxed);
+        shadow.note_gpu_written_pages(at as u64, crate::watch::PAGE as u64);
         assert!(!Whole::eligible(&shadow, at, at + len));
+        assert!(Whole::eligible(&shadow, at + MIN_BYTES, at + len));
+        shadow.keep_stores();
+        assert!(!Whole::eligible(&shadow, at + MIN_BYTES, at + len));
     }
 }

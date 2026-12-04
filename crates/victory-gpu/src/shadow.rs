@@ -88,6 +88,10 @@ pub(crate) struct Shadow {
     unsized_asks: AtomicU64,
     /// Whether shaders were ever declared to write it.
     written: std::sync::atomic::AtomicBool,
+    /// Per-64 KiB page bitmap of pages written on the card via `gpu_writes`
+    /// without CPU readback (`WC_NO_BACK`), so refreshes use dword-diff only
+    /// on pages shaders actually wrote instead of poisoning whole buffers.
+    gpu_written_pages: Vec<AtomicU64>,
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
@@ -3536,6 +3540,9 @@ impl Shadow {
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
             written: Default::default(),
+            gpu_written_pages: std::iter::repeat_with(|| AtomicU64::new(0))
+                .take((pages as usize).div_ceil(64))
+                .collect(),
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
@@ -3582,10 +3589,10 @@ impl Shadow {
             && self.write_combined()
         {
             self.written.store(true, Ordering::Relaxed);
-            if self.card.is_some() && !self.mapped {
-                self.keep_stores();
-            }
             let span_len = len.min(self.left(address));
+            if self.card.is_some() && !self.mapped && span_len > 0 {
+                self.note_gpu_written_pages(address, span_len);
+            }
             if self.card.is_some() && !self.mapped && wc_no_back_shared() && span_len > 0 {
                 let start = address as usize;
                 let shared = held_elsewhere_now(self.id, start, start + span_len as usize);
@@ -4504,6 +4511,25 @@ impl Shadow {
         let started = std::time::Instant::now();
         if self.card.is_some() && (self.changes_only.load(Ordering::Relaxed) || send_changed()) {
             self.take_all(vec![(from, to, false)]);
+        } else if self.card.is_some() && self.any_gpu_written(from, to) {
+            let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+            let mut at = from;
+            while at < to {
+                let next = ((at / PAGE + 1) * PAGE).min(to);
+                let gpu_w = self.page_gpu_written(at / PAGE);
+                match runs.last_mut() {
+                    Some((_, end, prev)) if *prev == gpu_w => *end = next,
+                    _ => runs.push((at, next, gpu_w)),
+                }
+                at = next;
+            }
+            for (a, b, gpu_w) in runs {
+                if gpu_w {
+                    self.take_all(vec![(a, b, false)]);
+                } else {
+                    self.copy(a, b);
+                }
+            }
         } else {
             self.copy(from, to);
         }
@@ -4783,15 +4809,14 @@ impl Shadow {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
+        let buf_preserve = self.changes_only.load(Ordering::Relaxed) || send_changed();
+        let Some(card) = self.card.as_ref().filter(|_| buf_preserve || self.any_gpu_written(from, to)) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
             }
             return self.copy(from, to);
         };
-        let whole = !known
-            && !self.written.load(Ordering::Relaxed)
-            && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        let card_before_none = card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
         // One read for a run of pages: page by page these were 17,000 kernel
         // copies a frame (70 MB in 4 KiB pieces), the refresh's 13-15 ms.
@@ -4816,6 +4841,12 @@ impl Shadow {
                     // refresh lie apart.
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(here - start), piece) };
                     let was = crate::host::upcheck::on().then(|| held.to_vec());
+                    let gpu_w = self.page_gpu_written(here / PAGE);
+                    let whole = if buf_preserve {
+                        !known && !gpu_w && card_before_none
+                    } else {
+                        !gpu_w
+                    };
                     // Whole pages go as words: the AVX2 compare is the fast
                     // form here, and falls back to the dword runs itself.
                     let runs = if whole { vec![(0, piece)] } else { word_runs(here, held, title) };
@@ -4979,6 +5010,51 @@ impl Shadow {
     /// the title changes go up ([`by_address`]).
     pub(crate) fn keep_stores(&self) {
         self.changes_only.store(true, Ordering::Relaxed);
+    }
+
+    fn note_gpu_written_pages(&self, address: u64, len: u64) {
+        let (off_from, off_to) = self.inside(address as usize, len as usize);
+        if off_from >= off_to {
+            return;
+        }
+        let start = self.start as usize;
+        let base = start / PAGE;
+        let first = (start + off_from) / PAGE - base;
+        let last = (start + off_to - 1) / PAGE - base;
+        for idx in first..=last {
+            if let Some(word) = self.gpu_written_pages.get(idx / 64) {
+                word.fetch_or(1u64 << (idx % 64), Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(super) fn page_gpu_written(&self, page: usize) -> bool {
+        let base = self.start as usize / PAGE;
+        let Some(idx) = page.checked_sub(base) else {
+            return false;
+        };
+        self.gpu_written_pages
+            .get(idx / 64)
+            .is_some_and(|w| (w.load(Ordering::Relaxed) >> (idx % 64)) & 1 != 0)
+    }
+
+    pub(super) fn any_gpu_written(&self, from: usize, to: usize) -> bool {
+        if !self.written.load(Ordering::Relaxed) || from >= to {
+            return false;
+        }
+        let (off_from, off_to) = self.inside(from, to - from);
+        if off_from >= off_to {
+            return false;
+        }
+        let start = self.start as usize;
+        let base = start / PAGE;
+        let first = (start + off_from) / PAGE - base;
+        let last = (start + off_to - 1) / PAGE - base;
+        (first..=last).any(|idx| {
+            self.gpu_written_pages
+                .get(idx / 64)
+                .is_some_and(|w| (w.load(Ordering::Relaxed) >> (idx % 64)) & 1 != 0)
+        })
     }
 
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
@@ -5633,45 +5709,46 @@ mod land_tests {
     }
 
     #[test]
-    fn keep_stores_and_written_emits_only_changed_dwords_on_first_take() {
+    fn gpu_written_pages_emit_only_changed_dwords_while_untouched_pages_copy_whole() {
         const PAGE: usize = crate::watch::PAGE;
         let mem = memory(2 * PAGE, false);
         let Some(shadow) = copy_of(mem, 2 * PAGE) else {
             return; // no host GPU
         };
-        // Write two separate non-zero dwords in the second page (title RAM).
+        // Write two separate non-zero dwords in the second page (GPU-written)
+        // and one dword in the first page (untouched by GPU).
         // SAFETY: `mem` is a 2-page VirtualAlloc with read/write access.
         unsafe {
+            ((mem + 64) as *mut u32).write_volatile(0x99aa_bbcc);
             ((mem + PAGE + 128) as *mut u32).write_volatile(0x1122_3344);
             ((mem + PAGE + 136) as *mut u32).write_volatile(0x5566_7788);
         }
-        shadow.keep_stores();
         shadow.written.store(true, Ordering::Relaxed);
-        shadow.take(mem + PAGE, mem + 2 * PAGE, false);
+        shadow.note_gpu_written_pages((mem + PAGE) as u64, PAGE as u64);
+        shadow.take(mem, mem + 2 * PAGE, false);
         let dirty = shadow.take_dirty();
-        assert_eq!(dirty, vec![(PAGE + 128, PAGE + 132), (PAGE + 136, PAGE + 140)]);
+        assert_eq!(dirty, vec![(0, PAGE), (PAGE + 128, PAGE + 132), (PAGE + 136, PAGE + 140)]);
     }
 
     #[test]
-    fn update_free_whole_with_keep_stores_and_written_emits_only_changed_dwords() {
+    fn update_free_whole_splits_gpu_written_and_untouched_pages() {
         const PAGE: usize = crate::watch::PAGE;
-        let mem = memory(PAGE, false);
-        let Some(shadow) = copy_of(mem, PAGE) else {
+        let mem = memory(2 * PAGE, false);
+        let Some(shadow) = copy_of(mem, 2 * PAGE) else {
             return; // no host GPU
         };
-        // Only offset +128 changed in title RAM relative to the CPU staging
-        // copy (both hold 0 everywhere else, including +256 where an undeclared
-        // shader may have written on the card). Whole-page refresh would emit
-        // `(0, PAGE)` and overwrite the card; `take_all` must emit only `(128, 132)`.
-        // SAFETY: `mem` is valid for `PAGE` bytes.
+        // Page 0 has GPU writes recorded: only offset +128 changed in title RAM,
+        // so +256 is preserved. Page 1 has no GPU writes, so it copies whole.
+        // SAFETY: `mem` is valid for `2 * PAGE` bytes.
         unsafe {
             ((mem + 128) as *mut u32).write_volatile(0x1122_3344);
+            ((mem + PAGE + 256) as *mut u32).write_volatile(0xdead_beef);
         }
-        shadow.keep_stores();
         shadow.written.store(true, Ordering::Relaxed);
-        shadow.update_free_whole(mem, mem + PAGE);
+        shadow.note_gpu_written_pages(mem as u64, PAGE as u64);
+        shadow.update_free_whole(mem, mem + 2 * PAGE);
         let dirty = shadow.take_dirty();
-        assert_eq!(dirty, vec![(128, 132)]);
+        assert_eq!(dirty, vec![(128, 132), (PAGE, 2 * PAGE)]);
     }
 }
 
