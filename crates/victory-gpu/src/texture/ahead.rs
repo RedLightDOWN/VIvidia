@@ -122,7 +122,9 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         return turned_down();
     }
     super::PICKING.set(Some(there));
+    super::AHEAD_CPU_ONLY.set(true);
     let staging = super::staging(resource, &copy, first);
+    super::AHEAD_CPU_ONLY.set(false);
     super::PICKING.set(None);
     let Some(staging) = staging.filter(|s| {
         !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)

@@ -639,6 +639,61 @@ impl Layout {
         (u64::from(x / bw) << self.alignment.trailing_zeros()) | u64::from(flip(&flips[0], x))
     }
 
+    /// One subresource's detiling parameters as a shader does it.
+    pub fn detile_params(&self, mip: u32, slice: u32) -> Option<DetileParams> {
+        let m = self.mips.get(mip as usize)?;
+        let first = if self.desc.dimension == Dimension::Tex3d {
+            if slice != 0 {
+                return None;
+            }
+            0
+        } else {
+            slice
+        };
+        let linear = self.desc.swizzle == Swizzle::LINEAR;
+        if first >= self.slices
+            || !self.addressable()
+            || (!linear && (self.desc.swizzle.xor() || self.flips.is_none()))
+            || self.size > u64::from(u32::MAX >> 1)
+        {
+            return None;
+        }
+        Some(DetileParams {
+            linear,
+            element_bytes: self.desc.element_bytes,
+            width: m.width,
+            height: m.height,
+            depth: m.depth,
+            first,
+            slab: if self.thick { self.block[2] } else { 1 },
+            slice_size: self.slice_size as u32,
+            mip_offset: m.offset as u32,
+            pitch: m.pitch,
+            block_w: self.block[0],
+            block_h: self.block[1],
+            block_log2: self.alignment.trailing_zeros(),
+            tail_x: m.tail.map_or(0, |t| t.x),
+            tail_y: m.tail.map_or(0, |t| t.y),
+        })
+    }
+
+    /// The byte offsets inside a block of each element coordinate along x,
+    /// y and z (block width, height and depth entries; empty for linear).
+    pub fn pattern_tables(&self) -> [Vec<u32>; 3] {
+        if self.desc.swizzle == Swizzle::LINEAR || self.desc.swizzle.xor() {
+            return [Vec::new(), Vec::new(), Vec::new()];
+        }
+        let Some(flips) = &self.flips else {
+            return [Vec::new(), Vec::new(), Vec::new()];
+        };
+        let bd = if self.thick { self.block[2] } else { 1 };
+        [
+            (0..self.block[0]).map(|x| flip(&flips[0], x)).collect(),
+            (0..self.block[1]).map(|y| flip(&flips[1], y)).collect(),
+            (0..bd).map(|z| flip(&flips[2], z)).collect(),
+        ]
+    }
+
     /// Depth slices a subresource of mip `mip` covers: the mip's depth for
     /// 3D textures, else 1 (one array slice).
     pub fn subresource_depth(&self, mip: u32) -> u32 {
@@ -1994,5 +2049,46 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+/// One subresource's detiling as a shader does it ([`Layout::detile_params`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetileParams {
+    pub linear: bool,
+    pub element_bytes: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub first: u32,
+    pub slab: u32,
+    pub slice_size: u32,
+    pub mip_offset: u32,
+    pub pitch: u32,
+    pub block_w: u32,
+    pub block_h: u32,
+    pub block_log2: u32,
+    pub tail_x: u32,
+    pub tail_y: u32,
+}
+
+impl DetileParams {
+    /// The tiled byte offset of element (`x`, `y`, `z`) of the subresource,
+    /// by the arithmetic the shader does, with [`Layout::pattern_tables`].
+    pub fn address(&self, tables: [&[u32]; 3], x: u32, y: u32, z: u32) -> u64 {
+        let z = self.first + z;
+        let (slice, inner) = (z / self.slab, z % self.slab);
+        let base = u64::from(slice) * u64::from(self.slice_size) + u64::from(self.mip_offset);
+        let n = u64::from(self.element_bytes);
+        if self.linear {
+            return base + (u64::from(y) * u64::from(self.pitch) + u64::from(x)) * n;
+        }
+        let (x, y) = (x + self.tail_x, y + self.tail_y);
+        let row = (u64::from(y / self.block_h) * u64::from(self.pitch / self.block_w)) << self.block_log2;
+        let column = u64::from(x / self.block_w) << self.block_log2;
+        base + row
+            + column
+            + u64::from(tables[1][(y % self.block_h) as usize] | tables[2][inner as usize])
+            + u64::from(tables[0][(x % self.block_w) as usize])
     }
 }

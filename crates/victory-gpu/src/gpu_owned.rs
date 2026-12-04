@@ -14,6 +14,8 @@
 //! ownership isolates pure-GPU slices without triggering false demotions on
 //! neighboring CPU-written slices and eliminates unwatched whole-copy ping-pong.
 
+mod lazy_back;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
@@ -709,6 +711,7 @@ pub(crate) fn pin_class4_range(at: usize, len: usize, reason: &'static str) {
             STATS[5].fetch_add(1, Ordering::Relaxed);
             demote_block(block, false, reason, 0);
         }
+        lazy_back::forget(block);
     }
 }
 
@@ -723,6 +726,7 @@ pub(crate) fn forget_range(at: usize, len: usize) {
     let last = at.saturating_add(len).div_ceil(BLOCK);
     let any = any_owned();
     for block in first..last {
+        lazy_back::forget(block);
         clear_demoted(block);
         if !any {
             continue;
@@ -822,6 +826,7 @@ pub(crate) fn forget_shadow(shadow_id: u64, start: u64, len: u64) {
 /// (one GPU fence wait instead of per-block VEH stalls) and permanently demoting
 /// them to Class 4. Called on `victory-submit` outside VEH handlers.
 pub(crate) fn drain_retired_buffers() {
+    lazy_back::tick(clear_demoted);
     if RETIRE_PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -988,6 +993,7 @@ fn demote_block(block: usize, is_write: bool, reason: &'static str, rip: usize) 
     }
     // Permanently demote this 64 KiB piece to Class 4 so it will not fault again.
     mark_demoted(block);
+    lazy_back::touched(block);
     let va = block * BLOCK;
     let mut pulled_ok = false;
     let mut shadow_span = (0u64, 0u64);

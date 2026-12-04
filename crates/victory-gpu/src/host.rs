@@ -2864,6 +2864,8 @@ struct Deferred {
     /// Title textures whose upload the list's prelude records if the check at
     /// submission finds it due (`crate::texture::prelude_uploads`).
     prelude_uploads: Vec<crate::texture::PreludeUpload>,
+    /// Title textures whose staging buffer the list's prelude detiles on the card.
+    detiles: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -6450,7 +6452,7 @@ impl Host {
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
-            if let Some(prelude) = list.prelude(&uploads) {
+            if let Some(prelude) = list.prelude(&uploads, this_submission) {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -7635,10 +7637,11 @@ impl HostList {
     /// `crate::texture::prelude_uploads`) are copied into their host copies
     /// here, right before the list runs (Belobug/VIctory-Belobug-AMD
     /// 5d6bd84).
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
+    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)], submission: u64) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
+        let detiles = self.deferred().detiles.clone();
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         // The copies (depth texture, twin, whether into the twin); the
         // sides are then as this list leaves them.
@@ -7728,7 +7731,7 @@ impl HostList {
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
+        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && detiles.is_empty() {
             return None;
         }
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
@@ -7759,7 +7762,11 @@ impl HostList {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
                 for (upload, _) in uploads {
+                    upload.staging().record_detile(list, submission);
                     upload.record(list);
+                }
+                for staging in &detiles {
+                    staging.record_detile(list, submission);
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
@@ -8354,6 +8361,10 @@ impl HostList {
     /// [`HostList::defer_texture`] of a texture whose upload the list's
     /// prelude records if the check finds it due
     /// (`crate::texture::prelude_uploads`; [`HostList::prelude_uploads`]).
+    pub(crate) fn detile_texture(&self, staging: std::sync::Arc<crate::texture::Staging>) {
+        self.deferred().detiles.push(staging);
+    }
+
     pub(crate) fn defer_prelude_upload(&self, upload: crate::texture::PreludeUpload) {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Texture(upload.staging()));

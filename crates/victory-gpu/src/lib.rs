@@ -54,6 +54,8 @@ mod indirect;
 #[cfg(windows)]
 mod gpu_owned;
 #[cfg(windows)]
+mod gpudetile;
+#[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
 mod port;

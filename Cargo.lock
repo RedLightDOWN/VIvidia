@@ -681,6 +681,7 @@ dependencies = [
  "victory-formats",
  "victory-pipeline",
  "victory-shader",
+ "victory-simd",
  "windows",
  "windows-sys",
  "zlib-rs",
@@ -744,6 +745,13 @@ dependencies = [
  "windows",
  "windows-sys",
  "zlib-rs",
+]
+
+[[package]]
+name = "victory-simd"
+version = "0.1.0"
+dependencies = [
+ "tracing",
 ]
 
 [[package]]

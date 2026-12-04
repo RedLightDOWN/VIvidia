@@ -2271,6 +2271,22 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    let scan = victory_simd::memory::byte_kernels();
+    if scan.vector {
+        let n = now.len().min(was.len());
+        let mut runs = Vec::new();
+        let mut i = 0;
+        while i < n {
+            i += (scan.common_prefix)(&now[i..n], &was[i..n]);
+            if i >= n {
+                break;
+            }
+            let diff = (scan.differing_prefix)(&now[i..n], &was[i..n]);
+            runs.push((i, diff));
+            i += diff;
+        }
+        return runs;
+    }
     let n = now.len().min(was.len());
     let mut runs = Vec::new();
     let mut i = 0;
