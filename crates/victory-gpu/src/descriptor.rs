@@ -1612,10 +1612,12 @@ pub(crate) fn evictable_slots(
 /// Puts the slots of title texture `resource` back to waiting for its host
 /// copy ([`evictable_slots`]): null now, made again when the texture is
 /// ([`make_waiting`]) or after the draw that reads them through a table.
-/// Returns how many were made. Called before the host copy is let go.
+/// Returns how many were made, and whether a slot was being made by another
+/// thread meanwhile ([`HostHeap::texture_slot_evicted`]): then the texture is
+/// in use and its host copy must stay. Called before the host copy is let go.
 #[cfg(windows)]
-pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32)]) -> u64 {
-    let mut n = 0;
+pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32)]) -> (u64, bool) {
+    let (mut n, mut busy) = (0, false);
     for &(at, index) in slots {
         // (The heap stays while the lock is held: `mirror`.)
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -1627,7 +1629,11 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32)]) -> u64 {
         let (Some(handle), Some(Some(host))) = (heap.handle(index), heap.host.get()) else {
             continue;
         };
-        if host.texture_slot_evicted(index) {
+        let Some(evicted) = host.texture_slot_evicted(index) else {
+            busy = true;
+            continue;
+        };
+        if evicted {
             drop(heaps);
             let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
             let handles = waiting.entry(resource).or_default();
@@ -1637,7 +1643,7 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32)]) -> u64 {
             n += 1;
         }
     }
-    n
+    (n, busy)
 }
 
 fn record(handle: u64, view: View) {

@@ -450,12 +450,21 @@ fn sweep() {
     {
         return;
     }
+    if sweeper::ask(now) {
+        return;
+    }
+    sweep_pass();
+}
+
+fn sweep_pass() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    let pressured = crate::residency::pressured();
+    if pressured {
         trim_spare_chunks();
     }
+    uav_pool::trim_uav_spare(pressured);
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
@@ -1511,6 +1520,14 @@ impl Drop for HostList {
         if self.prelude.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
             PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
         }
+        let mut to_retire = Vec::new();
+        if let Some(Some(buf)) = self.card_budget.take() {
+            to_retire.push((buf, uav_pool::uav_bucket_size(256)));
+        }
+        if let Some((buf, cap)) = self.indirect_args.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            to_retire.push((buf, cap));
+        }
+        uav_pool::retire_uavs(to_retire);
     }
 }
 
@@ -2748,6 +2765,38 @@ impl CardPlan {
             let changed = (0..r.span.pieces).find(|p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)));
             if let Some(p) = changed {
                 crate::picked::found(&r.shadow, r.shadow.card_piece(&r.span, p).0);
+            }
+        }
+    }
+
+    /// Verification mode (`VICTORY_GPU_RO_CHECK=1`): warns if any compared
+    /// 64 KiB piece that changed on the card overlaps a GPU-read-only region.
+    fn check_gpu_ro(&self, differs: &[u32]) {
+        if !crate::shadow::gpu_ro_check() {
+            return;
+        }
+        static WARNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        for r in self.ranges.iter().filter(|r| !r.picked && r.compared) {
+            let (base, shadow_len) = r.shadow.span();
+            for p in 0..r.span.pieces {
+                if !differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)) {
+                    continue;
+                }
+                let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                let at = base + lo as u64;
+                let len = (hi - lo) as u64;
+                if crate::shadow::overlaps_gpu_readonly(at, len) {
+                    let n = WARNED.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 16 || n.is_power_of_two() {
+                        tracing::warn!(
+                            hit = n,
+                            piece = format_args!("{at:#x}..{:#x}", at + len),
+                            declared = format_args!("{:#x}..{:#x}", r.declared.0, r.declared.1),
+                            shadow = format_args!("{base:#x}+{shadow_len:#x}"),
+                            "VICTORY_GPU_RO_CHECK: GPU compare saw changed bytes inside a GPU-read-only region"
+                        );
+                    }
+                }
             }
         }
     }
@@ -4350,6 +4399,9 @@ mod menu;
 mod panel;
 mod place;
 mod send;
+mod send_thread;
+mod sweeper;
+mod uav_pool;
 pub(crate) fn sends_own() -> bool {
     send::own()
 }
@@ -5075,6 +5127,7 @@ impl Host {
                         }
                     }
                     list.Close()?;
+                    send_thread::wait_idle();
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })()
@@ -5332,6 +5385,7 @@ impl Host {
             let mut seen = std::collections::HashSet::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
+                plan.check_gpu_ro(differs);
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
                     .iter()
@@ -5466,6 +5520,7 @@ impl Host {
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                send_thread::wait_idle();
                 self.queue.ExecuteCommandLists(&lists);
                 let after = *order;
                 drop(order);
@@ -5663,6 +5718,7 @@ impl Host {
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
             bury(last);
+            uav_pool::drain_retired_uavs(last);
         }
         stage.next("landing: the rest");
         self.log_messages();
@@ -5733,6 +5789,7 @@ impl Host {
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         plan.picked_found(differs);
+        plan.check_gpu_ro(differs);
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
             for p in 0..r.span.pieces {
                 if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
@@ -5767,6 +5824,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
+                    send_thread::wait_idle();
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent();
                     *submitted += 1;
@@ -6141,6 +6199,7 @@ impl Host {
             if last > 0 {
                 FINISHED.store(last, Ordering::Release);
                 bury(last);
+                uav_pool::drain_retired_uavs(last);
             }
             line().landed.extend(landed);
         }
@@ -6482,22 +6541,19 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
-            // SAFETY: closed lists; the fence is ours.
-            let signalled = unsafe {
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
-                }
-                self.queue.Signal(&self.fence, *submitted)
-            };
-            if signalled.is_ok() {
-                SUBMITTED_FENCE.fetch_max(*submitted, Ordering::Release);
-            }
-            awake::sent(&self.device);
+            let fence = *submitted;
+            let job = send_thread::Job::new(lists, cuts, fence, card.as_ref().map_or(0, |c| c.sent_as));
             #[cfg(feature = "diagnostics")]
-            crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
-            self.card_sent();
+            let job = job.timed(sending, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
+            let signalled = if send_thread::on() {
+                match send_thread::hand_over(job) {
+                    Ok(()) => Ok(()),
+                    Err(mut job) => job.run(self),
+                }
+            } else {
+                let mut job = job;
+                job.run(self)
+            };
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
@@ -6555,6 +6611,7 @@ impl Host {
         };
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
+        send_thread::wait_idle();
         submitting(2, runs.len());
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
@@ -6613,6 +6670,7 @@ impl Host {
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
+        uav_pool::drain_retired_uavs(this_submission);
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -8049,7 +8107,7 @@ impl HostList {
             return None;
         }
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(256)?;
+        let buffer = uav_pool::take_uav(host()?, uav_pool::uav_bucket_size(256))?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
@@ -8127,11 +8185,8 @@ impl HostList {
             return Some(buffer.clone());
         }
         let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
-        let alloc = prev
-            .saturating_mul(2)
-            .max(needed)
-            .next_multiple_of(64 << 10);
-        let buffer = host()?.uav_buffer(alloc)?;
+        let alloc = uav_pool::uav_bucket_size(prev.saturating_mul(2).max(needed));
+        let buffer = uav_pool::take_uav(host()?, alloc)?;
         name(&buffer, || format!("indirect arguments {alloc:#x}"));
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
@@ -8692,6 +8747,7 @@ fn submit_split_line(frames: f64) {
         );
     }
     fast::line(frames);
+    send_thread::line(frames);
     crate::gpu_owned::report(frames);
 }
 
@@ -10167,11 +10223,13 @@ impl Meter {
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
-            if passes + compares + wc_left > 0.0 {
+            let gpu_ro_left = crate::shadow::GPU_RO_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+            if passes + compares + wc_left + gpu_ro_left > 0.0 {
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
                      ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
-                     {wc_left:.1} MB declared written in write-combined memory left on the card (VICTORY_WC_NO_BACK)",
+                     {wc_left:.1} MB declared written in write-combined memory left on the card (VICTORY_WC_NO_BACK); \
+                     {gpu_ro_left:.1} MB declared written in GPU-read-only memory clipped (VICTORY_GPU_RO_SKIP)",
                     if rehash_runs() { "on" } else { "off" }
                 );
             }
@@ -10880,6 +10938,7 @@ impl Host {
                 },
             );
             let called = crate::streamline::present_called(&presenting);
+            send_thread::wait_idle();
             let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
             if shown.is_err() && p.presents_tearing {
                 // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
@@ -11176,6 +11235,7 @@ impl Host {
         if dst.is_empty() {
             return true;
         }
+        send_thread::wait_idle();
         let wait_fence = SUBMITTED_FENCE.load(Ordering::Acquire);
         let mut guard = self.fast_copy_mutex().lock().unwrap_or_else(|e| e.into_inner());
         let Some(fc) = guard.as_mut() else {
@@ -11230,6 +11290,7 @@ impl Host {
         }
         const MAX_CHUNK_BYTES: usize = 8 << 20;
         let per_chunk = (MAX_CHUNK_BYTES / piece_len).max(1);
+        send_thread::wait_idle();
         let wait_fence = SUBMITTED_FENCE.load(Ordering::Acquire);
         let mut out = vec![0u8; offsets.len().checked_mul(piece_len)?];
         let mut guard = self.fast_copy_mutex().lock().unwrap_or_else(|e| e.into_inner());

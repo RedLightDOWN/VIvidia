@@ -29,7 +29,7 @@
 //!
 //! `VICTORY_SAMPLER_ORDER=0`: in the order each process makes them, as before.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock, RwLock};
@@ -89,13 +89,39 @@ pub(crate) fn order() -> Vec<u8> {
     bytes
 }
 
+/// Static samplers made by [`prime`] at startup in list order, mapped to their
+/// deterministic 0-based driver table positions (`primed_places`).
+static PRIMED: OnceLock<HashMap<Words, u32>> = OnceLock::new();
+
 /// Makes the samplers of the list, in its order: called when the device is
 /// made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
     if on() {
-        let made = sync(device, &[]);
+        let (made, taken) = sync(device, &[]);
+        let _ = PRIMED.set(
+            taken
+                .into_iter()
+                .enumerate()
+                .map(|(i, w)| (w, i as u32))
+                .collect(),
+        );
         tracing::info!(samplers = made, "static samplers made in the order of the cache's list");
     }
+}
+
+/// Deterministic driver table positions of `samplers` if every sampler was
+/// already primed in fixed list order by [`prime`].
+pub(crate) fn primed_places(samplers: &[StaticSampler]) -> Option<Vec<u32>> {
+    if samplers.is_empty() || !on() {
+        return None;
+    }
+    let primed = PRIMED.get()?;
+    let host = crate::host::host_made()?;
+    let supported = aniso_point_mip(&host.device);
+    samplers
+        .iter()
+        .map(|s| primed.get(&words(s, supported)).copied())
+        .collect()
 }
 
 /// A shader with these static samplers is about to get a pipeline, or was
@@ -114,7 +140,7 @@ pub(crate) fn know(samplers: &[StaticSampler]) {
             return;
         }
     }
-    sync(&host.device, &words);
+    let _ = sync(&host.device, &words);
 }
 
 fn aniso_point_mip(device: &ID3D12Device) -> bool {
@@ -189,8 +215,8 @@ fn open_alone() -> Option<std::fs::File> {
 
 /// Makes what the list holds and this process has not made yet, in the
 /// list's order, then `mine` where new (added to the list). How many this
-/// process has made in all.
-fn sync(device: &ID3D12Device, mine: &[Words]) -> usize {
+/// process has made in all, and those of this call the driver took, in order.
+fn sync(device: &ID3D12Device, mine: &[Words]) -> (usize, Vec<Words>) {
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     let made = made.get_or_insert_with(|| Made { known: HashSet::new(), kept: Vec::new() });
     let mut file = open_alone();
@@ -212,9 +238,13 @@ fn sync(device: &ID3D12Device, mine: &[Words]) -> usize {
             added.push('\n');
         }
     }
+    let mut taken = Vec::with_capacity(new.len());
     for w in &new {
         match root_with(device, w) {
-            Ok(root) => made.kept.push(root),
+            Ok(root) => {
+                made.kept.push(root);
+                taken.push(*w);
+            }
             Err(e) => tracing::warn!(error = %e, sampler = line(w), "a static sampler of the list was refused"),
         }
     }
@@ -231,7 +261,7 @@ fn sync(device: &ID3D12Device, mine: &[Words]) -> usize {
     drop(file);
     let mut seen = SEEN.write().unwrap_or_else(|e| e.into_inner());
     seen.get_or_insert_default().extend(new);
-    made.known.len()
+    (made.known.len(), taken)
 }
 
 /// A root signature with the one static sampler `w`.

@@ -2,9 +2,9 @@
 //! of cores. `cpu_sets` and `keep_on_fast_cores` are fxceless/victory-fork's
 //! (`framelog.rs`, commit 0b0074e0, GPL-3.0-or-later, as this).
 
-/// The system's processor sets of group 0: each one's id and its efficiency
-/// class (higher is faster).
-fn cpu_sets() -> Vec<(u32, u8)> {
+/// The system's processor sets of group 0: each one's id, its efficiency
+/// class (higher is faster), logical processor index, and physical core index.
+fn cpu_sets() -> Vec<(u32, u8, u8, u8)> {
     use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut bytes = 0u32;
@@ -24,7 +24,7 @@ fn cpu_sets() -> Vec<(u32, u8)> {
         // SAFETY: the record's type is CpuSet (the only one there is).
         let set = unsafe { &info.Anonymous.CpuSet };
         if set.Group == 0 {
-            sets.push((set.Id, set.EfficiencyClass));
+            sets.push((set.Id, set.EfficiencyClass, set.LogicalProcessorIndex, set.CoreIndex));
         }
         at += info.Size as usize;
     }
@@ -63,10 +63,70 @@ pub(crate) fn keep_helper_on_fast_cores(what: &str) {
     ask(what, 2);
 }
 
+/// Places the single submitting thread (`victory-submit`) on fast cores and
+/// raises its priority (`VICTORY_SUBMIT_PRIORITY`, default `ABOVE_NORMAL` or
+/// `HIGHEST` when `VICTORY_SUBMIT_CORE_ALONE=1` reserves a dedicated P-Core).
+pub(crate) fn keep_submit_core(what: &str) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, SetProcessDefaultCpuSets, SetThreadPriority, SetThreadSelectedCpuSets,
+        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
+    };
+    keep_on_fast_cores(what);
+    static SUBMIT_SET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static ALONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let alone = *ALONE.get_or_init(|| {
+        let asked = std::env::var_os("VICTORY_SUBMIT_CORE_ALONE").is_some_and(|v| v == "1");
+        if asked {
+            let sets = cpu_sets();
+            let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
+            let fast = fast_of(&classes);
+            let pool: Vec<u32> = if fast.is_empty() { sets.iter().map(|s| s.0).collect() } else { fast };
+            if let Some(last_core) = sets.iter().filter(|s| pool.contains(&s.0)).map(|s| s.3).max()
+                && let Some(primary) = sets.iter().find(|s| pool.contains(&s.0) && s.3 == last_core)
+            {
+                let rest: Vec<u32> = sets.iter().filter(|s| s.3 != last_core).map(|s| s.0).collect();
+                if !rest.is_empty()
+                    && unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), rest.as_ptr(), rest.len() as u32) } != 0
+                {
+                    SUBMIT_SET.store(primary.0, std::sync::atomic::Ordering::Release);
+                    return true;
+                }
+            }
+        }
+        false
+    });
+    let prio = match std::env::var("VICTORY_SUBMIT_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
+        Some(p) => p.clamp(-2, 2),
+        None => if alone { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_ABOVE_NORMAL },
+    };
+    // SAFETY: our own thread.
+    unsafe { SetThreadPriority(GetCurrentThread(), prio) };
+    let id = SUBMIT_SET.load(std::sync::atomic::Ordering::Acquire);
+    if id != 0 {
+        let ids = [id];
+        // SAFETY: our own thread and a valid system CPU set id.
+        if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), ids.as_ptr(), 1) } != 0 {
+            tracing::info!(what, set = id, priority = prio, "submitting thread placed on dedicated P-Core (VICTORY_SUBMIT_CORE_ALONE=1)");
+        }
+    }
+}
+
 /// [`keep_on_fast_cores`] for one of many threads whose work is ahead of what
 /// a frame waits for.
 pub(crate) fn keep_many_on_fast_cores(what: &str) {
     ask(what, 3);
+}
+
+/// Priority and core selection for command-list translators (`victory-list`).
+/// `VICTORY_LIST_PRIORITY` (`-2..=2`) overrides priority.
+pub(crate) fn keep_list_worker(what: &str) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    ask(what, 3);
+    if let Some(p) = std::env::var("VICTORY_LIST_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
+        let prio = p.clamp(-2, 2);
+        // SAFETY: this thread's own priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), prio) };
+    }
 }
 
 /// The priority our own threads that a frame waits for, and those they share
@@ -96,7 +156,8 @@ fn ask(what: &str, from: u32) {
     static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
     let (fast, of) = FAST.get_or_init(|| {
         let sets = cpu_sets();
-        (fast_of(&sets), sets.len())
+        let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
+        (fast_of(&classes), sets.len())
     });
     // All alike (or nothing known): nothing to ask for.
     if fast.is_empty() {

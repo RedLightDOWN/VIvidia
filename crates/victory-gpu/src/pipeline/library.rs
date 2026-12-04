@@ -258,51 +258,50 @@ thread_local! {
     /// Whether the pipeline this thread makes has static samplers
     /// ([`with_static_samplers`]).
     static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The places of the static samplers of the pipeline this thread makes,
+    /// where it may go into the library with them: part of its [`name`].
+    static PLACES: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 /// The pipelines this thread makes while the guard lives have static
 /// samplers (`samplers`): they are made, never loaded from or stored in the
-/// library, unless `VICTORY_LIBRARY_STATIC_SAMPLERS=1`.
-///
-/// Why: the card's driver (NVIDIA, 4070 SUPER) keeps static samplers in a
-/// table of its own and puts their places in that table into the compiled
-/// pipeline. A pipeline loaded from the library in another process keeps the
-/// places of the process that stored it; where that process made other
-/// static samplers first, they are other samplers. Measured
-/// (`examples/lut3d_probe.rs`): a pipeline whose root signature has a point,
-/// a linear and a trilinear sampler, stored, then loaded in a process that
-/// made ten other static samplers before its own, sampled a 3D table
-/// through the linear one unfiltered (every result a table entry); made in
-/// that process instead, filtered. In the title, PS_CompositeNMB loaded so
-/// read its colour-grading tables unfiltered: posterized light in steps of
-/// 0.44 stops with green and magenta fringes (2026-11-26 runs; made in the
-/// run, the image was smooth). Every loaded pipeline with static samplers
-/// may read through another one's: other filters, address modes, levels
-/// and comparisons.
-/// shortcut: they are compiled every run (the driver's own cache on disk
-/// makes that quick); a fixed order of static samplers made before any
-/// pipeline would let the library keep them again.
-pub(crate) fn with_static_samplers(samplers: bool) -> StaticSamplers {
-    StaticSamplers(STATIC_SAMPLERS.replace(samplers && !static_samplers_kept()))
+/// library, unless their samplers hold the same places in every process
+/// (`places`: those of `samplers::prime`, see `samplers::primed_places`),
+/// or `VICTORY_LIBRARY_STATIC_SAMPLERS=1` keeps them all.
+/// `VICTORY_LIBRARY_STATIC_SAMPLERS=0`: none of them, as before 2026-11-28.
+/// With `VICTORY_PIPELINE_SAMPLER_TABLE=1` (`host::sampler_table`) a stage's
+/// samplers are a table in the sampler heap and only the stages that cannot
+/// have one (no room, an integer border colour) come here.
+pub(crate) fn with_static_samplers(samplers: bool, places: Option<&[u32]>) -> StaticSamplers {
+    let kept = samplers && static_samplers_kept().unwrap_or(places.is_some());
+    let text = match places.filter(|_| kept) {
+        Some(places) => format!("static samplers at {places:?}"),
+        None => String::new(),
+    };
+    StaticSamplers(STATIC_SAMPLERS.replace(samplers && !kept), PLACES.replace(text))
 }
 
 /// While it lives, the pipelines this thread makes skip the library if they
-/// have static samplers ([`with_static_samplers`]); the setting before it
-/// comes back when it is dropped.
-pub(crate) struct StaticSamplers(bool);
+/// have static samplers that may not go there ([`with_static_samplers`]);
+/// the settings before it come back when it is dropped.
+pub(crate) struct StaticSamplers(bool, String);
 
 impl Drop for StaticSamplers {
     fn drop(&mut self) {
         STATIC_SAMPLERS.set(self.0);
+        PLACES.replace(std::mem::take(&mut self.1));
     }
 }
 
-/// `VICTORY_LIBRARY_STATIC_SAMPLERS=1`: pipelines with static samplers are
-/// loaded from and stored in the library too, as before.
-fn static_samplers_kept() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+/// `VICTORY_LIBRARY_STATIC_SAMPLERS`: `1`, every pipeline with static
+/// samplers is loaded from and stored in the library; `0`, none is; unset
+/// (`None`), those whose samplers were primed are.
+fn static_samplers_kept() -> Option<bool> {
+    static ON: OnceLock<Option<bool>> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_LIBRARY_STATIC_SAMPLERS").is_some_and(|v| v == "1")
+        std::env::var("VICTORY_LIBRARY_STATIC_SAMPLERS")
+            .ok()
+            .map(|v| v.trim() == "1")
     })
 }
 
@@ -577,6 +576,15 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
     }
+    // The static samplers' places, where the pipeline may be kept with them
+    // (nothing is added for the others: their names are as they were).
+    PLACES.with(|p| {
+        let p = p.borrow();
+        if !p.is_empty() {
+            h.update(&(p.len() as u64).to_le_bytes());
+            h.update(p.as_bytes());
+        }
+    });
     h.finalize().to_hex()[..32].to_owned()
 }
 
@@ -870,7 +878,7 @@ mod tests {
     fn pipelines_with_static_samplers_skip_the_library() {
         let looked = std::cell::Cell::new(false);
         {
-            let _guard = with_static_samplers(true);
+            let _guard = with_static_samplers(true, None);
             let made = pipeline(
                 "with static samplers",
                 |_, _| {
@@ -882,12 +890,34 @@ mod tests {
             assert!(made.is_err());
             assert!(!looked.get(), "the library was asked");
             {
-                let _inner = with_static_samplers(false);
+                let _inner = with_static_samplers(false, None);
                 assert!(!STATIC_SAMPLERS.get());
             }
             assert!(STATIC_SAMPLERS.get());
         }
         assert!(!STATIC_SAMPLERS.get());
+    }
+
+    #[test]
+    fn primed_static_samplers_keep_the_library_under_their_places() {
+        if static_samplers_kept().is_some() {
+            return;
+        }
+        let base = name("graphics", b"root", &[b"vs", b"ps"], "state");
+        let _guard = with_static_samplers(true, Some(&[0, 3]));
+        assert!(!STATIC_SAMPLERS.get(), "skips the library");
+        let at = name("graphics", b"root", &[b"vs", b"ps"], "state");
+        assert_ne!(at, base, "without places");
+        {
+            let _other = with_static_samplers(true, Some(&[1, 3]));
+            assert_ne!(name("graphics", b"root", &[b"vs", b"ps"], "state"), at, "other places, another name");
+        }
+        assert_eq!(name("graphics", b"root", &[b"vs", b"ps"], "state"), at);
+        {
+            let _none = with_static_samplers(false, None);
+            assert_eq!(name("graphics", b"root", &[b"vs", b"ps"], "state"), base);
+        }
+        assert_eq!(name("graphics", b"root", &[b"vs", b"ps"], "state"), at);
     }
 
     #[test]

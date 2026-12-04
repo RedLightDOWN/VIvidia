@@ -631,6 +631,24 @@ pub(crate) fn family(format: u32) -> u32 {
     }
 }
 
+/// Whether the driver refuses a copy between two formats (its message 0x36A,
+/// "formats are incompatible"): false if they are of one family (typed and
+/// typeless alike) or one of the pairs it approves for casting (four-channel
+/// 32-bit float with BC2, BC3, BC5, BC6H or BC7; 16-bit four-channel or
+/// two-channel 32-bit with BC1 or BC4; one 32-bit channel with shared
+/// exponent colour). A mirror of what the runtime's validation checks, and
+/// the one rule the region and whole-resource copies (`crate::list`) share.
+pub(crate) fn copy_formats_refused(a: u32, b: u32) -> bool {
+    let (fa, fb) = (family(a), family(b));
+    if fa == fb {
+        return false;
+    }
+    // (typeless family, the families it may be cast to or from)
+    const APPROVED: [(u32, &[u32]); 4] = [(1, &[73, 76, 82, 94, 97]), (9, &[70, 79]), (15, &[70, 79]), (39, &[67])];
+    let approved = |x: u32, y: u32| APPROVED.iter().any(|&(wide, narrow)| x == wide && narrow.contains(&y));
+    !(approved(fa, fb) || approved(fb, fa))
+}
+
 /// sRGB formats and their linear twins.
 pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 
@@ -1447,12 +1465,18 @@ pub(crate) fn want_level(this: This, first: u32) {
         return;
     }
     r.host.wanted.store(first, Relaxed);
-    // Under the lock, as in `let_go_idle`.
-    crate::texture::unstage(this);
+    // Under the lock, as in `let_go_idle`: retire the staging buffer behind
+    // running submissions so any in-flight upload finishes reading it.
+    let staged = crate::texture::unstage(this);
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
-    if let Some(old) = made.take() {
+    let old = made.take();
+    drop(made);
+    if let Some(old) = old {
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+    }
+    if let Some(staged) = staged {
+        crate::host::retire(staged);
     }
 }
 
@@ -2401,7 +2425,7 @@ pub(crate) fn let_go_idle() {
             if idle {
                 // Under the lock: the next use must not find the staging
                 // state of the texture let go (it says "uploaded").
-                crate::texture::unstage(at as This);
+                let staged = crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
                 // Not used since: the looks pass it by (`used == 0`) until
                 // a use makes its copy again. Kept, it stayed idle and every
@@ -2409,12 +2433,12 @@ pub(crate) fn let_go_idle() {
                 // to let go: a look cost 3 ms after a minute and 14 ms after
                 // 30 (issue #12). The next use stamps it under this lock.
                 r.host.used.store(0, Relaxed);
-                made.take()
+                made.take().map(|made| (made, staged))
             } else {
                 None
             }
         };
-        if let Some((host, _)) = gone {
+        if let Some(((host, _), staged)) = gone {
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
@@ -2424,6 +2448,9 @@ pub(crate) fn let_go_idle() {
                 first = Some(at);
             }
             crate::host::retire(host);
+            if let Some(staged) = staged {
+                crate::host::retire(staged);
+            }
         }
     }
     // The table of textures is let go first: `slot_evict` takes it itself,
@@ -2624,11 +2651,13 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
         let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((host, _)) = made.as_ref()
             && std::sync::Arc::strong_count(host) == 1
+            && crate::host::references(&host.texture) == 1
         {
             copies.push((at, stamp & 0xffff_ffff, host.bytes));
             raws.insert(windows::core::Interface::as_raw(&host.texture) as usize, at);
         }
     }
+    drop(all);
     if copies.is_empty() {
         return;
     }
@@ -2639,29 +2668,45 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     copies.retain(|&(at, ..)| slots.contains_key(&at));
     let (mut n, mut bytes) = (0u64, 0u64);
     for at in oldest_covering(copies, need) {
-        // SAFETY: as above (the table is held).
-        let r = unsafe { &*(at as *const Resource) };
-        let reset = crate::descriptor::evict_slots(at, &slots[&at]);
+        // (A slot another thread was making is not waited for: the texture is
+        // in use then, and stays.)
+        let (reset, busy) = crate::descriptor::evict_slots(at, &slots[&at]);
         SLOT_EVICT[2].fetch_add(reset, Relaxed);
-        let gone = {
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, frames) && std::sync::Arc::strong_count(host) == 1
-            });
-            if idle {
-                // As the sweep lets a copy go (`let_go_idle`).
-                crate::texture::unstage(at as This);
-                r.host.wanted.store(u32::MAX, Relaxed);
-                r.host.used.store(0, Relaxed);
-                r.host.slot_evicted.store(crate::host::moment().max(1), Relaxed);
-                made.take()
-            } else {
+        let outcome = if busy {
+            Some(None)
+        } else {
+            let all = textures();
+            if !all.contains(&at) {
                 None
+            } else {
+                // SAFETY: `at` is still in `TEXTURES` under the held lock.
+                let r = unsafe { &*(at as *const Resource) };
+                let gone = {
+                    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                    let idle = made.as_ref().is_some_and(|(host, _)| {
+                        crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, frames)
+                            && std::sync::Arc::strong_count(host) == 1
+                            && crate::host::references(&host.texture) == 1
+                    });
+                    if idle {
+                        // As the sweep lets a copy go (`let_go_idle`).
+                        let staged = crate::texture::unstage(at as This);
+                        r.host.wanted.store(u32::MAX, Relaxed);
+                        r.host.used.store(0, Relaxed);
+                        r.host.slot_evicted.store(crate::host::moment().max(1), Relaxed);
+                        made.take().map(|made| (made, staged))
+                    } else {
+                        None
+                    }
+                };
+                if gone.is_some() {
+                    r.host.gone.store(true, Relaxed);
+                }
+                Some(gone)
             }
         };
-        match gone {
-            Some((host, _)) => {
-                r.host.gone.store(true, Relaxed);
+        match outcome {
+            Some(Some(((host, _), staged))) => {
                 KINDS[2].fetch_add(1, Relaxed);
                 KINDS[3].fetch_add(host.bytes, Relaxed);
                 SLOT_EVICT[0].fetch_add(1, Relaxed);
@@ -2669,16 +2714,19 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
                 n += 1;
                 bytes += host.bytes;
                 crate::host::retire(host);
+                if let Some(staged) = staged {
+                    crate::host::retire(staged);
+                }
             }
-            None => {
+            Some(None) => {
                 // Used meanwhile: its slots are made again before the next
                 // submission.
                 SLOT_EVICT[6].fetch_add(1, Relaxed);
                 crate::descriptor::texture_made(at);
             }
+            None => {}
         }
     }
-    drop(all);
     if n > 0 {
         crate::host::trail(|| format!("sweep: {n} host copies let go with their slots under pressure ({} KiB)", bytes >> 10));
     }
@@ -3587,6 +3635,50 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
     *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether views placed over a title texture the host copied into read
+/// that texture, and copies into it reach the views placed there before
+/// (`VICTORY_PLACED_COPIED=0`: no, as before). Ported from ScarlettPort.
+#[cfg(windows)]
+pub(crate) fn placed_copied() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_COPIED").is_none_or(|v| v != "0"))
+}
+
+/// The resources [`texture_at`] made for views placed where title texture
+/// `this` lies, before the host copied into `this`, laid out alike: the same
+/// width, height and layers, the same bytes per element or block, and no
+/// more levels than `this` (each with its levels). They were filled from
+/// title memory, and a copy into `this` is made into them too, level by
+/// level. The title copies compressed blocks through a texture of another
+/// block format (a BC3 texture of 11 levels the make-up is copied into, a
+/// BC7 view of 9 levels over the same memory that the face samples): on the
+/// console those are the same bytes.
+#[cfg(windows)]
+pub(crate) fn placed_twins(this: This) -> Vec<(This, u32)> {
+    if this.is_null() || !placed_copied() {
+        return Vec::new();
+    }
+    let Some((at, d)) = texture_memory(this) else {
+        return Vec::new();
+    };
+    // SAFETY: 56 bytes in the description's layout.
+    let words = unsafe { std::ptr::from_ref(&d).cast::<[u32; 14]>().read_unaligned() };
+    let address = at as u64;
+    let block = |f: u32| element(pc_format(f));
+    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    map.range((address, [0; 14])..=(address, [u32::MAX; 14]))
+        .filter(|&((_, k), &r)| {
+            r != this as usize
+                && (k[4], k[5], k[6]) == (words[4], words[5], words[6])
+                && k[7] & 0xFFFF == words[7] & 0xFFFF
+                && (1..=words[7] >> 16).contains(&(k[7] >> 16))
+                && block(k[8]).is_some()
+                && block(k[8]) == block(words[8])
+        })
+        .map(|((_, k), &r)| (r as This, k[7] >> 16))
+        .collect()
+}
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
@@ -3608,6 +3700,14 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[13] = 0;
     }
     let desc = &key;
+    // A title texture at that address that the host copied into, laid out
+    // alike, is what the view reads: on the console the copy wrote this very
+    // memory.
+    if placed_copied()
+        && let Some(written) = crate::texture::host_written_like(address, desc)
+    {
+        return Some(written);
+    }
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`). Diagnostics builds only: without
@@ -3651,6 +3751,15 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     map.insert((address, *desc), out as usize);
+    // (The table's lock goes before anything below takes it again.)
+    drop(map);
+    // Over a texture the host copied into, of another block format: its
+    // levels from that texture, not from title memory.
+    if placed_copied()
+        && let Some(source) = crate::texture::host_written_block_like(address, desc)
+    {
+        crate::texture::seed_later(out as This, source);
+    }
     crate::texture::placed_in_host_written(address, desc);
     placed_inside_target(address, out);
     resource(out)
@@ -3914,6 +4023,28 @@ mod tests {
         assert_eq!(oldest_covering(copies.clone(), 10), vec![0x100]);
         assert_eq!(oldest_covering(copies.clone(), 0), Vec::<usize>::new());
         assert_eq!(oldest_covering(copies, 1000), vec![0x100, 0x200, 0x300, 0x400]);
+    }
+
+    #[test]
+    fn copy_formats_refused_by_family_and_approved_pairs() {
+        // BC3 sRGB against BC7 sRGB and UNORM, BC5, BC6H and BC2.
+        for other in [98, 99, 83, 95, 74] {
+            assert!(copy_formats_refused(78, other), "{other}");
+            assert!(copy_formats_refused(other, 78), "{other}");
+        }
+        // The same family (UNORM and sRGB, itself) is copied.
+        for other in [77, 76, 78] {
+            assert!(!copy_formats_refused(78, other), "{other}");
+        }
+        assert!(!copy_formats_refused(98, 99));
+        // The approved casts: float RGBA with BC3, 16-bit RGBA with BC1, one
+        // 32-bit channel with shared exponent colour (41 against 67).
+        assert!(!copy_formats_refused(2, 78));
+        assert!(!copy_formats_refused(10, 71));
+        assert!(!copy_formats_refused(41, 67));
+        assert!(!copy_formats_refused(67, 41));
+        // BC1 against BC4 is not one.
+        assert!(copy_formats_refused(71, 80));
     }
 
     /// A slot's table stamp is the frame plus one in 31 bits: "seen since

@@ -698,10 +698,11 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let keep = no_reset();
+        let find_only = !keep && crate::askfast::find_only();
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
             GetWriteWatch(
-                if keep { 0 } else { WRITE_WATCH_FLAG_RESET },
+                if keep || find_only { 0 } else { WRITE_WATCH_FLAG_RESET },
                 (first * PAGE) as *const _,
                 (last - first) * PAGE,
                 found.as_mut_ptr().cast(),
@@ -718,6 +719,9 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             // (On the timeline: how many askings the kernel refuses.)
             crate::timeline::span("asking refused").end();
             return None;
+        }
+        if find_only && count > 0 {
+            crate::askfast::found_at(found[0] / PAGE, found[count - 1] / PAGE + 1);
         }
         if keep {
             reset_found(&found[..count]);
@@ -812,13 +816,19 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         runs.push(i..k);
         i = k;
     }
-    for (a, w) in spread_each(runs.len(), |r| {
-        let (mut a, mut w) = (Vec::new(), Vec::new());
-        ask_run(&pieces[runs[r].clone()], &mut a, &mut w);
-        (a, w)
-    }) {
-        asked.extend(a);
-        written.extend(w);
+    if crate::askfast::find_only() {
+        for r in 0..runs.len() {
+            ask_run(&pieces[runs[r].clone()], &mut asked, &mut written);
+        }
+    } else {
+        for (a, w) in spread_each(runs.len(), |r| {
+            let (mut a, mut w) = (Vec::new(), Vec::new());
+            ask_run(&pieces[runs[r].clone()], &mut a, &mut w);
+            (a, w)
+        }) {
+            asked.extend(a);
+            written.extend(w);
+        }
     }
     note_hot(&written);
     if port_journal() {
@@ -1065,14 +1075,64 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     let mut spent = crate::timeline::span("asking: ahead");
     ask_once_end();
-    // Both parts under one hold of everything: a second hold waited for the
-    // other threads' askings again (0.5 ms a time, run fills-ab3), and no
-    // other asking comes between the two parts.
+    let fast = crate::askfast::Scope::begin();
     let _all = Asking::hold_all();
     ask_ahead_held(ranges, true);
     spent.next("asking: the rest");
     ask_rest(ranges, true);
+    drop(_all);
+    reset_behind(fast.found());
     spent.end();
+}
+
+fn reset_behind(found: Vec<(usize, usize)>) {
+    if found.is_empty() {
+        return;
+    }
+    if let Err(found) = crate::askfast::queue(found, reset_now) {
+        crate::askfast::INLINE_FALLBACKS.fetch_add(found.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        reset_now(found);
+    }
+}
+
+fn reset_now(ranges: Vec<(usize, usize)>) {
+    for (first, last, parts) in crate::askfast::group(ranges, crate::askfast::gap()) {
+        let held = Asking::hold(first, last);
+        let mut written = Vec::new();
+        match kernel_written(first, last) {
+            Some(pages) => written = pages,
+            None if parts.len() > 1 => {
+                for (a, b) in parts {
+                    if let Some(pages) = kernel_written(a, b) {
+                        written.extend(pages);
+                    }
+                }
+                written.sort_unstable_by_key(|&(page, _)| page);
+                written.dedup_by(|b, a| {
+                    if a.0 == b.0 {
+                        a.1 |= b.1;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+            None => {}
+        }
+        if !written.is_empty() {
+            note_hot(&written);
+            if port_journal() {
+                let _ = note_shared(&written);
+            } else {
+                let mut j = journal_mut();
+                let now = next_asking();
+                for (page, parts) in written {
+                    j.notes.note(page, parts, now);
+                }
+            }
+        }
+        drop(held);
+    }
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
@@ -1103,19 +1163,33 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
         }
     }
     let mut ahead = held_ahead.take();
-    let answers = spread_each(alone_ranges.len(), |r| {
-        let (first, last) = alone_ranges[r];
-        #[cfg(feature = "diagnostics")]
-        let asking = std::time::Instant::now();
-        let found = kernel_written(first, last);
-        #[cfg(feature = "diagnostics")]
-        alone(first * PAGE, last * PAGE, found.as_ref().map_or(0, Vec::len), asking.elapsed());
-        found
-    });
-    for (&(first, last), found) in alone_ranges.iter().zip(answers) {
-        if let Some(pages) = found {
-            written.extend(pages);
-            ahead.push((first, last));
+    if crate::askfast::find_only() {
+        for &(first, last) in &alone_ranges {
+            #[cfg(feature = "diagnostics")]
+            let asking = std::time::Instant::now();
+            let found = kernel_written(first, last);
+            #[cfg(feature = "diagnostics")]
+            alone(first * PAGE, last * PAGE, found.as_ref().map_or(0, Vec::len), asking.elapsed());
+            if let Some(pages) = found {
+                written.extend(pages);
+                ahead.push((first, last));
+            }
+        }
+    } else {
+        let answers = spread_each(alone_ranges.len(), |r| {
+            let (first, last) = alone_ranges[r];
+            #[cfg(feature = "diagnostics")]
+            let asking = std::time::Instant::now();
+            let found = kernel_written(first, last);
+            #[cfg(feature = "diagnostics")]
+            alone(first * PAGE, last * PAGE, found.as_ref().map_or(0, Vec::len), asking.elapsed());
+            found
+        });
+        for (&(first, last), found) in alone_ranges.iter().zip(answers) {
+            if let Some(pages) = found {
+                written.extend(pages);
+                ahead.push((first, last));
+            }
         }
     }
     note_hot(&written);
@@ -3818,12 +3892,20 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    let ro_len = if len != 0 {
+        len
+    } else if crate::shadow::has_gpu_readonly_from(at) {
+        allocation_end(at, at).saturating_sub(at)
+    } else {
+        0
+    };
     if len != 0 {
         crate::gpu_owned::forget_range(at, len);
     } else if crate::gpu_owned::any_owned() {
         crate::gpu_owned::forget_range(at, allocation_end(at, at).saturating_sub(at));
     }
     crate::shadow::write_combined_freed(at, len);
+    crate::shadow::gpu_readonly_freed(at, ro_len);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {

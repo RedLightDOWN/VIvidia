@@ -109,6 +109,15 @@ impl Made {
         self.locks[index as usize % Self::LOCKS].lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// [`Made::lock`] if no other thread holds it now; `None` if one does.
+    fn try_lock(&self, index: u32) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.locks[index as usize % Self::LOCKS].try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     fn get(&self, index: u32) -> Option<u64> {
         Some(self.keys.get(index as usize)?.load(std::sync::atomic::Ordering::Acquire))
     }
@@ -1202,6 +1211,11 @@ fn host_texture_left_out() {
 #[derive(Default)]
 pub(crate) struct TextureQueue {
     slots: std::collections::BTreeMap<u32, Waiting>,
+    /// Secondary index of queued slots by their `due` frame (`VICTORY_DUE_INDEX`),
+    /// so `due_and_census` only visits due entries instead of scanning 30,000+ slots.
+    by_due: std::collections::BTreeMap<u64, Vec<u32>>,
+    /// O(1)-maintained global census counters: `[looks>0, mapped>0, checked!=0]`.
+    counts: [u64; 3],
     writes: u64,
     /// Slots held back because the card had no room for the host copy
     /// they need ([`TextureQueue::hold`]), each with the write it was
@@ -1212,25 +1226,73 @@ pub(crate) struct TextureQueue {
     marks: std::sync::Arc<QueueMarks>,
 }
 
+#[inline]
+fn waiting_census_kind(w: &Waiting) -> Option<usize> {
+    if w.mapped > 0 {
+        Some(1)
+    } else if w.checked.2 != 0 {
+        Some(2)
+    } else if w.looks > 0 {
+        Some(0)
+    } else {
+        None
+    }
+}
+
 impl TextureQueue {
     /// An empty queue whose marks are `marks`.
     fn with_marks(marks: std::sync::Arc<QueueMarks>) -> Self {
         TextureQueue { marks, ..Default::default() }
     }
 
+    fn sub_count(&mut self, w: &Waiting) {
+        if let Some(k) = waiting_census_kind(w) {
+            self.counts[k] -= 1;
+        }
+    }
+
+    fn add_count(&mut self, w: &Waiting) {
+        if let Some(k) = waiting_census_kind(w) {
+            self.counts[k] += 1;
+        }
+    }
+
+    fn remove_from_due(&mut self, due: u64, index: u32) {
+        if let Some(bucket) = self.by_due.get_mut(&due) {
+            if let Some(pos) = bucket.iter().position(|&x| x == index) {
+                bucket.swap_remove(pos);
+            }
+            if bucket.is_empty() {
+                self.by_due.remove(&due);
+            }
+        }
+    }
+
     /// Slot `index` holds `waiting` now.
     fn put(&mut self, index: u32, waiting: Waiting) {
         self.marks.set(index, waiting.write);
-        self.slots.insert(index, waiting);
+        self.add_count(&waiting);
+        let new_due = waiting.due;
+        if let Some(old) = self.slots.insert(index, waiting) {
+            self.sub_count(&old);
+            if old.due != new_due {
+                self.remove_from_due(old.due, index);
+                self.by_due.entry(new_due).or_default().push(index);
+            }
+        } else {
+            self.by_due.entry(new_due).or_default().push(index);
+        }
     }
 
     /// Slot `index` leaves the queue; whether it was there.
     fn take_out(&mut self, index: u32) -> bool {
-        let was = self.slots.remove(&index).is_some();
-        if was {
-            self.marks.set(index, 0);
-        }
-        was
+        let Some(old) = self.slots.remove(&index) else {
+            return false;
+        };
+        self.sub_count(&old);
+        self.remove_from_due(old.due, index);
+        self.marks.set(index, 0);
+        true
     }
 
     /// A texture view was written into slot `index` in `frame`, due from
@@ -1275,24 +1337,16 @@ impl TextureQueue {
     /// here, waited that long behind it (run timeline, 2026-11-26).
     fn due_and_census(&self, frame: u64) -> (Due, [u64; 6]) {
         let mut due = Due::default();
-        let mut c = [self.slots.len() as u64, 0, 0, 0, 0, 0];
-        for (&index, w) in &self.slots {
-            let again = w.checked.2 != 0;
-            if w.mapped > 0 {
-                c[3] += 1;
-            } else if again {
-                c[5] += 1;
-            } else if w.looks > 0 {
-                c[2] += 1;
-            }
-            if w.due <= frame {
+        let mut c = [self.slots.len() as u64, 0, self.counts[0], self.counts[1], 0, self.counts[2]];
+        for (_, indices) in self.by_due.range(..=frame) {
+            for &index in indices {
+                let Some(w) = self.slots.get(&index) else { continue };
+                let again = w.checked.2 != 0;
                 c[1] += 1;
                 if !again {
                     c[4] = c[4].max(frame.saturating_sub(w.written));
                 }
                 if w.looks > 0 || w.mapped > 0 {
-                    // (Only these can wait for a look again: `recheck`
-                    // leaves a look, `partly` some bytes mapped.)
                     due.again.push((w.written, index, w.write, Some(w.checked).filter(|c| c.2 != 0)));
                 } else {
                     due.fresh.push((w.written, index, w.write));
@@ -1365,14 +1419,33 @@ impl Due {
 }
 
 impl TextureQueue {
-    /// The entry of `index` if it is still the write the pass was handed.
-    fn same(&mut self, index: u32, write: u64) -> Option<&mut Waiting> {
-        self.slots.get_mut(&index).filter(|w| w.write == write)
+    fn update_same(&mut self, index: u32, write: u64, f: impl FnOnce(&mut Waiting)) -> bool {
+        let Some(w) = self.slots.get_mut(&index).filter(|w| w.write == write) else {
+            return false;
+        };
+        let old_kind = waiting_census_kind(w);
+        let old_due = w.due;
+        f(w);
+        let new_kind = waiting_census_kind(w);
+        let new_due = w.due;
+        if old_kind != new_kind {
+            if let Some(k) = old_kind {
+                self.counts[k] -= 1;
+            }
+            if let Some(k) = new_kind {
+                self.counts[k] += 1;
+            }
+        }
+        if new_due != old_due {
+            self.remove_from_due(old_due, index);
+            self.by_due.entry(new_due).or_default().push(index);
+        }
+        true
     }
 
     /// Slot `index` is up to date: out of the queue until written again.
     fn done(&mut self, index: u32, write: u64) {
-        if self.same(index, write).is_some() {
+        if self.slots.get(&index).is_some_and(|w| w.write == write) {
             self.take_out(index);
         }
     }
@@ -1380,25 +1453,14 @@ impl TextureQueue {
     /// Nothing to upload at slot `index` now: looked at again after 1, 2,
     /// 4, ... frames, at most `most`.
     fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
-        if let Some(w) = self.same(index, write) {
+        self.update_same(index, write, |w| {
             w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
             w.looks = w.looks.saturating_add(1);
-        }
+        });
     }
 
-    /// The card has no room for the host copy slot `index` needs: it is
-    /// not handed out again before frame `due`, or before the card has
-    /// room again ([`TextureQueue::room`]). Nothing else of it changes: it
-    /// is not a slot "waiting for its memory", and when it is due it has
-    /// its old place among the slots never looked at. (It stayed due, so
-    /// every pass on a full card looked at the same few hundred slots
-    /// again and stopped there, and the slots behind them were never
-    /// reached: the ones whose host copy exists and only wants bringing up
-    /// to date, and the ones whose memory went, which is what lets host
-    /// copies go and makes room.)
     fn hold(&mut self, index: u32, write: u64, due: u64) {
-        if let Some(w) = self.same(index, write) {
-            w.due = w.due.max(due);
+        if self.update_same(index, write, |w| w.due = w.due.max(due)) {
             self.held.insert(index, write);
         }
     }
@@ -1409,8 +1471,7 @@ impl TextureQueue {
         let held = std::mem::take(&mut self.held);
         let mut back = 0;
         for (index, write) in held {
-            if let Some(w) = self.same(index, write) {
-                w.due = w.due.min(frame);
+            if self.update_same(index, write, |w| w.due = w.due.min(frame)) {
                 back += 1;
             }
         }
@@ -1420,21 +1481,17 @@ impl TextureQueue {
     /// Slot `index` was uploaded with `mapped` bytes of its memory there,
     /// not all of it: looked at again from frame `due`.
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
-        if let Some(w) = self.same(index, write) {
+        self.update_same(index, write, |w| {
             (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
-        }
+        });
     }
 
-    /// Slot `index` was uploaded whole from memory `at` (address, bytes)
-    /// with fingerprint `print`: looked at again from frame `due`, for a
-    /// title that fills a texture's memory after it wrote the view (the
-    /// `looks`-th such look; `uploaded` is the upload's frame).
     #[allow(clippy::too_many_arguments)]
     fn recheck(&mut self, index: u32, write: u64, due: u64, at: (u64, u64), print: u64, looks: u8, uploaded: u64) {
-        if let Some(w) = self.same(index, write) {
+        self.update_same(index, write, |w| {
             (w.due, w.looks, w.mapped) = (due, 1, 0);
             w.checked = (at.0, at.1, print, looks, uploaded);
-        }
+        });
     }
 
     /// What [`TextureQueue::recheck`] noted of slot `index`, if it is
@@ -3192,16 +3249,21 @@ impl HostHeap {
     /// be let go by `crate::resource::slot_evict` (memory stack by skornuta,
     /// skornuta/victory-memory-stack 57fb136, GPL-3.0): as
     /// [`HostHeap::texture_slot_gone`] without its wait, for the copy is
-    /// there and goes now. True if the slot was made.
-    pub(crate) fn texture_slot_evicted(&self, index: u32) -> bool {
-        let _made = self.made.lock(index);
+    /// there and goes now. True if the slot was made; `None` if another
+    /// thread holds the slot's lock, and nothing was done.
+    ///
+    /// Not waited for: a thread making a slot may take the texture table under
+    /// the slot's lock (`mirror_inner` -> `texture_at` -> `hand_out_resource`),
+    /// and a slot being made is in use, so it is not one to let go.
+    pub(crate) fn texture_slot_evicted(&self, index: u32) -> Option<bool> {
+        let _made = self.made.try_lock(index)?;
         if self.made.get(index).is_none_or(|key| key == 0) {
-            return false;
+            return Some(false);
         }
         // (A wait of `texture_slot_gone` begun for this slot is over.)
         self.texture_slot_here(index);
         self.unmake(index);
-        true
+        Some(true)
     }
 
     /// The memory of the texture title slot `index` views is there (again):
@@ -3851,12 +3913,17 @@ impl HostHeap {
             BufferLocation: gpu,
             SizeInBytes: constant_bytes(size),
         };
-        // SAFETY: a slot of our heap; the memory is the caller's.
+        let direct = crate::toggled!("VICTORY_DIRECT_DYNAMIC_CBV") && index >= self.count;
+        let dst = if direct { self.cpu(index) } else { self.at(index) };
+        // SAFETY: a slot of our heap; the memory is the caller's. Dynamic slots
+        // (`index >= self.count`) belong exclusively to this unsubmitted list so
+        // creating in place cannot tear under a concurrent GPU reader.
         unsafe {
-            host.device
-                .CreateConstantBufferView(Some(&desc), self.at(index))
+            host.device.CreateConstantBufferView(Some(&desc), dst)
         };
-        self.put(index);
+        if !direct {
+            self.put(index);
+        }
         // A program that reads it as raw bytes reads its twin.
         let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
         if let Some(twin) = twin {

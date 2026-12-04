@@ -593,12 +593,18 @@ pub(crate) fn let_go_idle() {
 /// the host, not in title memory, which stays as it was.
 static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 
+/// Marks `resource` as written by the host; whether it was not marked before.
+fn mark_written(resource: This) -> bool {
+    HOST_WRITTEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(resource as usize)
+}
+
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
-    let new = {
-        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-        set.get_or_insert_with(Default::default).insert(resource as usize)
-    };
+    let new = mark_written(resource);
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
     if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
@@ -614,11 +620,204 @@ pub(crate) fn host_written(resource: This) {
     }
 }
 
+/// A host copy writes `view`, a resource of a view placed over a title
+/// texture ([`crate::resource::placed_twins`]) that the copy was made into
+/// too. It lies at that texture's address, so [`HOST_WRITTEN_AT`] keeps naming
+/// the texture the title copied into: an entry of the view's own (another
+/// format) would replace it, and a view placed later in the texture's format
+/// would be filled from title memory, or seeded from a view whose own seed
+/// is still pending.
+pub(crate) fn host_written_view(view: This) {
+    mark_written(view);
+}
+
 /// The title memory of textures the host copied into, by address: bytes
 /// and description words 4, 6, 7 and 8 (width, height, layers and levels,
 /// format).
 static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>> =
     Mutex::new(std::collections::BTreeMap::new());
+
+/// The title texture the host copied into whose memory starts at `address`
+/// and that is laid out as description words `desc` say (width, height,
+/// layers and levels, a format of the same family): a view the title
+/// places there reads what the copy wrote ([`crate::resource::texture_at`]).
+pub(crate) fn host_written_like(address: u64, desc: &[u32; 14]) -> Option<This> {
+    let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let &(_, width, height, layers_levels, format, resource) = map.get(&address)?;
+    let family = |f: u32| crate::resource::family(crate::resource::pc_format(f));
+    (desc[5] == 0
+        && (desc[4], desc[6], desc[7]) == (width, height, layers_levels)
+        && family(desc[8]) == family(format))
+        .then_some(resource as This)
+}
+
+/// Views made after the host copied into the texture at their memory, of
+/// another block format (`crate::resource::texture_at`): by view, the
+/// texture their levels are taken from at their first use ([`seed_pending`]).
+static SEEDS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+
+/// A title texture the host copied into at `address` whose levels a view
+/// with description words `desc` can take: the same width, height and
+/// layers, the same bytes per element or block, no fewer levels.
+pub(crate) fn host_written_block_like(address: u64, desc: &[u32; 14]) -> Option<This> {
+    let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let &(_, width, height, layers_levels, format, resource) = map.get(&address)?;
+    let block = |f: u32| crate::resource::element(crate::resource::pc_format(f));
+    (desc[5] == 0
+        && (desc[4], desc[6]) == (width, height)
+        && desc[7] & 0xFFFF == layers_levels & 0xFFFF
+        && (1..=layers_levels >> 16).contains(&(desc[7] >> 16))
+        && block(desc[8]).is_some()
+        && block(desc[8]) == block(format))
+    .then_some(resource as This)
+}
+
+/// View resource `view` takes its levels from `source` at its first use, and
+/// never from title memory (which the host's copies into `source` did not
+/// reach). Later copies into `source` reach it too (`crate::resource::placed_twins`).
+pub(crate) fn seed_later(view: This, source: This) {
+    let first = SEEDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(view as usize, source as usize)
+        .is_none();
+    // (The view lies at the source's address: only the set is marked, so the
+    // address entry keeps naming the source.)
+    host_written_view(view);
+    // One line per view, not one per copy into its source.
+    if !first {
+        return;
+    }
+    tracing::info!(
+        view = ?view,
+        source = ?source,
+        "a view over a texture the host copied into takes its levels from it"
+    );
+}
+
+/// If `view` is waiting for its levels ([`seed_later`]): they are copied
+/// now, through a buffer (the formats differ: a BC3 texture's blocks read as
+/// BC7). Whether something was recorded.
+pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
+    let source = {
+        let mut seeds = SEEDS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(seeds) = seeds.as_mut() else {
+            return false;
+        };
+        if seeds.is_empty() {
+            return false;
+        }
+        match seeds.remove(&(view as usize)) {
+            Some(s) => s as This,
+            None => return false,
+        }
+    };
+    const COPY_DEST: u32 = 0x400;
+    const COPY_SOURCE: u32 = 0x800;
+    // The entry is gone: a return from here on leaves the view marked written
+    // and never filled, so each says why.
+    let gave_up = |why: &str| {
+        let address = crate::resource::texture_memory(view).map_or(std::ptr::null(), |(at, _)| at);
+        tracing::warn!(
+            ?view,
+            ?source,
+            ?address,
+            why,
+            "a view over a texture the host copied into could not take its levels from it: it keeps what it holds"
+        );
+        false
+    };
+    crate::resource::want_level(view, 0);
+    let (Some(to), Some(from), Some(host)) = (
+        crate::resource::host_resource(view),
+        crate::resource::host_resource(source),
+        host(),
+    ) else {
+        return gave_up("no host copy of the view or the source, or no host");
+    };
+    // SAFETY: live textures.
+    let (of_to, of_from) = unsafe { (to.GetDesc(), from.GetDesc()) };
+    let layers = u32::from(of_to.DepthOrArraySize.max(1));
+    let (levels_to, levels_from) = (u32::from(of_to.MipLevels.max(1)), u32::from(of_from.MipLevels.max(1)));
+    if levels_to > levels_from || layers != u32::from(of_from.DepthOrArraySize.max(1)) {
+        return gave_up("the view has more levels or other layers than the source");
+    }
+    let mut parts = Vec::new();
+    let mut at = 0u64;
+    for layer in 0..layers {
+        for level in 0..levels_to {
+            let (mut a, mut b) = (
+                D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(),
+                D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(),
+            );
+            let (mut rows, mut total) = (0u32, 0u64);
+            let (sf, st) = (level + layer * levels_from, level + layer * levels_to);
+            // SAFETY: plain queries of one subresource each.
+            unsafe {
+                host.device
+                    .GetCopyableFootprints(&of_from, sf, 1, 0, Some(&mut a), Some(&mut rows), None, Some(&mut total));
+                host.device
+                    .GetCopyableFootprints(&of_to, st, 1, 0, Some(&mut b), None, None, None);
+            }
+            let (fa, fb) = (a.Footprint, b.Footprint);
+            if (fa.Width, fa.Height, fa.Depth, fa.RowPitch) != (fb.Width, fb.Height, fb.Depth, fb.RowPitch) {
+                return gave_up("a level has another footprint in the view");
+            }
+            at = at.next_multiple_of(512);
+            a.Offset = at;
+            b.Offset = at;
+            parts.push((sf, st, a, b));
+            at += u64::from(fa.RowPitch) * u64::from(rows) * u64::from(fa.Depth.max(1));
+        }
+    }
+    let Some(buffer) = host.uav_buffer(at.max(512)) else {
+        return gave_up("no buffer to copy through");
+    };
+    list.keep(&buffer);
+    crate::list::ensure_state(list, source, COPY_SOURCE);
+    crate::list::ensure_state(list, view, COPY_DEST);
+    let location =
+        |r: &ID3D12Resource, kind: D3D12_TEXTURE_COPY_TYPE, any: D3D12_TEXTURE_COPY_LOCATION_0| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer the location never releases.
+            pResource: unsafe { std::mem::transmute_copy(r) },
+            Type: kind,
+            Anonymous: any,
+        };
+    // SAFETY: an open list; live resources in the states set above; the
+    // buffer (common, promoted to a copy destination) holds every part.
+    unsafe {
+        for &(sf, _, a, _) in &parts {
+            let into = location(
+                &buffer,
+                D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: a },
+            );
+            let out = location(
+                from,
+                D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sf },
+            );
+            list.list.CopyTextureRegion(&into, 0, 0, 0, &out, None);
+        }
+        let barrier = crate::host::transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list.list.ResourceBarrier(&[barrier]);
+        for &(_, st, _, b) in &parts {
+            let into = location(
+                to,
+                D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: st },
+            );
+            let out = location(
+                &buffer,
+                D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: b },
+            );
+            list.list.CopyTextureRegion(&into, 0, 0, 0, &out, None);
+        }
+    }
+    true
+}
 
 /// A texture the title placed at `address` (description words `desc`) was
 /// made: says so once if it lies in the memory of a texture the host
@@ -680,6 +879,9 @@ pub(crate) fn forget(resource: usize) {
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
     HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
+    if let Some(seeds) = SEEDS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        seeds.retain(|&view, source| view != resource && *source != resource);
+    }
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
@@ -1860,12 +2062,11 @@ impl Staging {
 
 /// Lets go of a title texture's staging buffer (lists that recorded an
 /// upload from it hold it until they have run); the next upload makes one
-/// anew.
-pub(crate) fn unstage(resource: This) {
+/// anew. Returns the removed staging buffer so callers releasing under a
+/// host-copy eviction can retire it behind active GPU submissions.
+pub(crate) fn unstage(resource: This) -> Option<Arc<Staging>> {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
-        map.remove(&(resource as usize));
-    }
+    map.as_mut()?.remove(&(resource as usize))
 }
 
 /// Where a staged title texture's memory is: address and bytes.
