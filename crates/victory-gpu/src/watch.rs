@@ -199,6 +199,18 @@ impl Notes {
         out
     }
 
+    /// The notes of pages `[first, last)` with asking `> after`, in page order.
+    fn range_after(&self, first: usize, last: usize, after: u64) -> Vec<(usize, u64)> {
+        let mut out = Vec::new();
+        self.each(first, last, |p, w| {
+            if w > after {
+                out.push((p, w));
+            }
+            true
+        });
+        out
+    }
+
     /// The parts `shards` (a bit each), held until dropped: for writing
     /// (`write`) or reading. Taken in order: whoever waits for a part holds
     /// only lower ones, so no two holders wait for each other.
@@ -282,6 +294,41 @@ impl Held<'_> {
                     self.write.iter().flat_map(|s| s.written.range(first..last)).map(|(&p, &w)| (p, w)).collect::<Vec<_>>()
                 };
                 let mut all = all;
+                all.sort_unstable();
+                all
+            }
+        }
+    }
+
+    /// The notes of pages `[first, last)` with asking `> after`, in page order.
+    fn range_after(&self, first: usize, last: usize, after: u64) -> Vec<(usize, u64)> {
+        match pieces(first, last) {
+            Some(pieces) => pieces
+                .into_iter()
+                .flat_map(|(from, to)| {
+                    self.shard(from)
+                        .written
+                        .range(from..to)
+                        .filter(|&(_, &w)| w > after)
+                        .map(|(&p, &w)| (p, w))
+                })
+                .collect(),
+            None => {
+                let mut all = if self.write.is_empty() {
+                    self.read
+                        .iter()
+                        .flat_map(|s| s.written.range(first..last))
+                        .filter(|&(_, &w)| w > after)
+                        .map(|(&p, &w)| (p, w))
+                        .collect::<Vec<_>>()
+                } else {
+                    self.write
+                        .iter()
+                        .flat_map(|s| s.written.range(first..last))
+                        .filter(|&(_, &w)| w > after)
+                        .map(|(&p, &w)| (p, w))
+                        .collect::<Vec<_>>()
+                };
                 all.sort_unstable();
                 all
             }
@@ -1347,6 +1394,34 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_with(start, end, guarded, |n, a, b| n.range(a, b), |h, a, b| h.range(a, b))
+}
+
+/// [`writes`], only the pages written after asking `after` (the graphics
+/// heap's twin, `crate::heap_twin`).
+pub(crate) fn writes_after(start: usize, end: usize, guarded: bool, after: u64) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_with(
+        start,
+        end,
+        guarded,
+        |n, a, b| n.range_after(a, b, after),
+        |h, a, b| h.range_after(a, b, after),
+    )
+}
+
+/// Whether the kernel watches the writes of `[start, end)` (or, `guarded`,
+/// they can be tracked by guards).
+pub(crate) fn can_track(start: usize, end: usize, guarded: bool) -> bool {
+    writes_with(start, end, guarded, |_, _, _| (), |_, _, _| ()).is_some()
+}
+
+fn writes_with<T>(
+    start: usize,
+    end: usize,
+    guarded: bool,
+    from_notes: impl Fn(&Notes, usize, usize) -> T,
+    from_held: impl Fn(&Held<'_>, usize, usize) -> T,
+) -> Option<(u64, T)> {
     // Guarding asks Windows about the pages and protects them: a lazy view
     // is none to it yet. (Not so a view in the books alone, which is
     // guarded there: [`use_soft_views`].)
@@ -1357,14 +1432,14 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     // Asked ahead with the submission's other ranges: the journal has it.
     // (The standing number changes only with the journal held alone, so its
     // notes are all in: a part at a time will do.)
-    let ahead = |j: &Journal| j.ahead.holds(first, last).then(|| (j.ahead_asked, j.notes.range(first, last)));
+    let ahead = |j: &Journal| j.ahead.holds(first, last).then(|| (j.ahead_asked, from_notes(&j.notes, first, last)));
     // A fresh number and the notes of the range, its parts held meanwhile
     // (renderer port #7, switch or not: who notes shared takes its number
     // holding the parts it notes in).
     let fresh = || {
         let j = journal();
         let held = j.notes.hold(shards_of(first, last), false);
-        (next_asking(), held.range(first, last))
+        (next_asking(), from_held(&held, first, last))
     };
     if let Some(known) = ahead(&journal()) {
         return Some(known);
@@ -1446,14 +1521,14 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             held.note(page, parts, now);
         }
         port7_count(P7_SHARED_NOTES, 1);
-        (now, held.range(first, last))
+        (now, from_held(&held, first, last))
     } else {
         let mut j = journal_mut();
         let now = next_asking();
         for &(page, parts) in &pages {
             j.notes.note(page, parts, now);
         }
-        (now, j.notes.range(first, last))
+        (now, from_notes(&j.notes, first, last))
     };
     // Noted: what the guards made clean of it is known by its bits from
     // now on. (The range is still held: no other asking of any of it came

@@ -40,6 +40,8 @@ pub mod dxgi;
 mod external;
 pub mod fence;
 pub mod frame;
+#[cfg(windows)]
+mod heap_twin;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
@@ -144,6 +146,20 @@ pub fn frame_phase() -> u32 {
 /// Frames the title has begun (its frame waits that ended), for logs.
 pub fn frames_begun() -> u64 {
     frame::current()
+}
+
+/// With `VICTORY_HEAP_TWIN` enabled: `(kind, size)` of the title's graphics
+/// heap to reserve as private write-watched memory.
+#[cfg(windows)]
+pub fn heap_twin_wanted() -> Option<(u32, usize)> {
+    heap_twin::wanted().map(|l| (l.kind, l.total))
+}
+
+/// Tells `victory_gpu` that `xmem` reserved the title's graphics heap as
+/// private write-watched memory at `[at, at + len)`.
+#[cfg(windows)]
+pub fn title_heap_private(at: usize, len: usize) {
+    heap_twin::heap_private(at, len);
 }
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};

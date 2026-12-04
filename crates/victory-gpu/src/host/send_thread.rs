@@ -38,6 +38,7 @@ pub(super) struct Job {
     cuts: Vec<usize>,
     fence: u64,
     sent_as: u64,
+    twin_needed: u64,
     signalled: bool,
     #[cfg(feature = "diagnostics")]
     timeline: Option<(u64, Option<usize>, bool)>,
@@ -52,12 +53,14 @@ impl Job {
         cuts: Vec<usize>,
         fence: u64,
         sent_as: u64,
+        twin_needed: u64,
     ) -> Job {
         Job {
             lists,
             cuts,
             fence,
             sent_as,
+            twin_needed,
             signalled: false,
             #[cfg(feature = "diagnostics")]
             timeline: None,
@@ -72,6 +75,7 @@ impl Job {
 
     /// Executes the closed lists in `cuts` order and signals `self.fence`.
     pub(super) fn run(&mut self, host: &Host) -> windows::core::Result<()> {
+        crate::heap_twin::sync(self.twin_needed);
         // SAFETY: closed lists; `self.fence` was reserved for this submission.
         let signal = unsafe {
             let mut from = 0;

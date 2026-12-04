@@ -185,6 +185,8 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// When the title submitted the list (`crate::heap_twin::stamp`; 0 if inactive).
+    pub(crate) twin_seq: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
@@ -208,6 +210,7 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            twin_seq: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -251,6 +254,12 @@ impl Recording {
             if closed {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
+                let seq = self.twin_seq.load(Acquire);
+                if seq != 0
+                    && let Some(host) = crate::list::host_list(back)
+                {
+                    host.twin_seq.store(seq, std::sync::atomic::Ordering::SeqCst);
+                }
                 self.done.store(true, Release);
                 self.moved.notify_all();
                 drop(inner);
@@ -330,6 +339,7 @@ fn start() {
 /// The recordings of submitted lists, in order (one that was not begun is left
 /// out).
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
+    let seq = crate::heap_twin::stamp();
     lists
         .iter()
         .filter(|l| !l.is_null())
@@ -338,7 +348,13 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
             front.close();
             front.submitted = true;
-            front.recording.clone()
+            let recording = front.recording.clone();
+            if seq != 0
+                && let Some(r) = &recording
+            {
+                r.twin_seq.store(seq, std::sync::atomic::Ordering::SeqCst);
+            }
+            recording
         })
         .collect()
 }
