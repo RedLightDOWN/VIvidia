@@ -409,15 +409,24 @@ pub(crate) fn sync(need: u64) {
         }
         return;
     }
-    let mut watch_us = 0u64;
-    let mut askings = Vec::with_capacity(spans.len());
-    for &(a, b) in &spans {
-        let lo = (t.start + a as u64 * CHUNK) as usize;
-        let hi = (t.start + b as u64 * CHUNK).min(t.end) as usize;
+    let watch_us = AtomicU64::new(0);
+    let askings: Vec<AtomicU64> = (0..spans.len()).map(|_| AtomicU64::new(0)).collect();
+    #[derive(Clone, Copy)]
+    struct SyncPtr(usize);
+    // SAFETY: Each span `[lo, hi)` is disjoint, so worker threads write to disjoint offsets of `t.data`.
+    unsafe impl Send for SyncPtr {}
+    unsafe impl Sync for SyncPtr {}
+    let data_ptr = SyncPtr(t.data as usize);
+    let t_start = t.start;
+    let t_end = t.end;
+    let sync_span = |i: usize| {
+        let (a, b) = spans[i];
+        let lo = (t_start + a as u64 * CHUNK) as usize;
+        let hi = (t_start + b as u64 * CHUNK).min(t_end) as usize;
         let since = after[a..b].iter().copied().min().unwrap_or(0);
         let w_began = Instant::now();
         let res = crate::watch::writes_after(lo, hi, false, since);
-        watch_us += w_began.elapsed().as_micros() as u64;
+        watch_us.fetch_add(w_began.elapsed().as_micros() as u64, Relaxed);
         match res {
             Some((asked, pages)) => {
                 if !pages.is_empty() {
@@ -427,23 +436,30 @@ pub(crate) fn sync(need: u64) {
                     let runs = copy_runs(&page_nums, &parts, lo, hi);
                     for (r_lo, r_hi) in runs {
                         let len = r_hi - r_lo;
-                        let off = r_lo as u64 - t.start;
-                        // SAFETY: `[r_lo, r_hi)` is inside `[t.start, t.end)` and written pages are committed.
+                        let off = r_lo as u64 - t_start;
+                        // SAFETY: `[r_lo, r_hi)` is inside `[t_start, t_end)` and written pages are committed.
                         unsafe {
-                            std::ptr::copy_nonoverlapping(r_lo as *const u8, t.data.add(off as usize), len);
+                            std::ptr::copy_nonoverlapping(r_lo as *const u8, (data_ptr.0 as *mut u8).add(off as usize), len);
                         }
                         STATS[2].fetch_add(len.div_ceil(crate::watch::PAGE / 16) as u64, Relaxed);
                         STATS[3].fetch_add(len as u64, Relaxed);
                     }
                 }
-                askings.push(asked);
+                askings[i].store(asked, Relaxed);
             }
             None => {
                 STATS[6].fetch_add(1, Relaxed);
-                askings.push(0);
+                askings[i].store(0, Relaxed);
             }
         }
+    };
+    if spans.len() > 1 {
+        crate::land::each_view(false, spans.len(), &sync_span);
+    } else {
+        sync_span(0);
     }
+    let watch_us = watch_us.load(Relaxed);
+    let askings: Vec<u64> = askings.into_iter().map(|a| a.load(Relaxed)).collect();
     if advance(&mut after, &spans, &askings) {
         t.dirty.store(false, Release);
         if seq > synced {
@@ -517,12 +533,23 @@ pub(crate) fn cbv_direct() -> bool {
     cbv_align_level() >= 1 && active()
 }
 
-/// If `[at, at + bytes)` is inside the active twin, returns `(cpu_ptr, gpu_addr)`.
+/// If `[at, at + bytes)` is inside the active twin, ensures its chunks are marked used and returns `(cpu_ptr, gpu_addr)`.
 pub(crate) fn constants_at(at: u64, bytes: u64) -> Option<(*const u8, u64)> {
     let guard = state().read().unwrap_or_else(|e| e.into_inner());
     let t = guard.as_ref()?;
     if !inside(t.start, t.end, at, bytes) {
         return None;
+    }
+    let (first, last) = chunk_span(t.start, t.used.len(), at, bytes);
+    let mut newly = false;
+    for c in first..=last {
+        if !t.used[c].load(Relaxed) {
+            t.used[c].store(true, Relaxed);
+            newly = true;
+        }
+    }
+    if newly {
+        t.dirty.store(true, Release);
     }
     let off = at - t.start;
     // SAFETY: `inside` guarantees `off` is within `t.buffer`.

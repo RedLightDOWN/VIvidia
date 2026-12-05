@@ -1162,6 +1162,16 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     let len = shadow
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
+    if !srv
+        && address % 256 == 0
+        && crate::heap_twin::cbv_direct()
+        && let Some((_, twin_gpu)) = crate::heap_twin::constants_at(address, len)
+        && twin_gpu % 256 == 0
+    {
+        #[cfg(feature = "diagnostics")]
+        crate::book::root(twin_gpu, len);
+        return Some(twin_gpu);
+    }
     let gpu = shadow.gpu(address);
     if srv || gpu % 256 == 0 {
         shadow.refresh(list, address, len);
