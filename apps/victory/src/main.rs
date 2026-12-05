@@ -308,10 +308,9 @@ enum Command {
         #[arg(long)]
         jobs: Option<usize>,
     },
-    /// Play: the title with this fork's settings, as a start with no
-    /// command at all does (a double click on the program beside the
-    /// title's `game_scarlett_master.exe`). F1 in the game is the settings
-    /// menu, F3 the stats panel.
+    /// Play: launch the target title with tuned RTX compatibility settings
+    /// (also runs on double-click beside a target console executable). F1 opens
+    /// the overlay settings menu, F3 toggles the stats panel.
     #[cfg(windows)]
     Play(play::Play),
     /// Fetch NVIDIA's DLSS and frame generation files from NVIDIA's GitHub

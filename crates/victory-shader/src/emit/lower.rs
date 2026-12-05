@@ -113,9 +113,8 @@ fn counted_in_threads(parts: &Parts) -> bool {
         && !parts.p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier")
 }
 
-/// [`lower`]; `counted`: the lanes past a dispatch's count of threads leave
-/// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
-/// bc3cd4b0, which does so for two of the programs by their digests).
+/// [`lower`]; `counted`: lanes past a dispatch's thread count exit immediately
+/// (`shader.rs` `USER_DISPATCH_THREADS_X`, adapted from GPL-3.0-or-later thread-dimension work).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
@@ -368,7 +367,7 @@ struct Lower<'a> {
     /// A program with console lanes in a group of several host waves (not `halves`): the LDS
     /// dword of `wave_base`'s counter. A host need not give a host wave a wave-aligned run of
     /// flat thread ids (NVIDIA fills 2-D groups from 16 x 2 tiles), so the waves take their
-    /// console threads from a counter as with `halves` (fxceless issue #1243, Vice-Tay c125c0c).
+    /// console threads from a counter as with `halves`.
     ticket: Option<u32>,
     wave_base: Option<V>,
     /// With `wave_base`: this thread's place among the active lanes of its host wave.
@@ -1067,9 +1066,8 @@ pub(super) struct LdsOrder {
     /// (`crate::structure::structure_wide_host`, or lane by lane): one that makes fewer rounds
     /// stands at the barrier behind the loop while the others stand at the one inside it, the
     /// host lets them all go on, and the first reads what the others have not written yet.
-    /// Seen in `CS_SortRayTiles` (the cloud pass, 256 threads, the game, build 1.0.2.1; captures
-    /// cloud3 and cloud4, RTX 4070 SUPER): its counting and its scattering loop take 15
-    /// entries a thread, the last threads none; the host waves of those read the bins' counts
+    /// Seen in `CS_SortRayTiles` (256 threads): its counting and scattering loops take 15 entries
+    /// per thread, leaving trailing threads idle; asynchronous host waves read the bin counts
     /// while the others still counted, the places they worked out overlapped, and of the 1,068
     /// tiles of the sorted class 971 were left (644: 605), the others written over or never
     /// moved. A tile that is not in the list gets no ray: a square of clear sky in a cloud,
@@ -5727,13 +5725,12 @@ impl<'a> Lower<'a> {
     /// The console runs it only if the first thread's lane still runs there: a group whose
     /// first thread has left (its pixel is not water, say) starts from what the group before
     /// it left in LDS, which on the console is the neighbouring tile's sane values and on a
-    /// PC card is anything. Seen in `water_shading:CS_TransmissionVolumetrics_Tiled`
-    /// (the game, build 1.0.2.1, capture water3, RTX 4070 SUPER): it keeps the tile's least and
-    /// greatest depth in LDS, set to "none yet" by thread (0,0) after the lanes off the water
-    /// have left; of 124 tiles whose first pixel was not water 71 wrote nothing (dark slabs
-    /// on the water along the horizon and beside rocks, plants and hulls), of 3,250 others
-    /// none. Here the first thread always sets it up (`VICTORY_LDS_FIRST_INIT=0`: as the
-    /// console, only if its lane runs): the tile then works from its own depths alone.
+    /// PC card is anything. Seen in `water_shading:CS_TransmissionVolumetrics_Tiled`:
+    /// it keeps the tile's least and greatest depth in LDS, set to "none yet" by
+    /// thread (0,0) after lanes off water have exited; of 124 tiles whose first
+    /// pixel exited early, 71 wrote nothing (dark slabs along horizons/edges), of
+    /// 3,250 others none. Here thread 0 always initializes LDS (`VICTORY_LDS_FIRST_INIT=0`:
+    /// only if its lane runs): each tile then works from its own depths alone.
     fn first_thread_init(
         &mut self,
         b: usize,
@@ -6353,7 +6350,7 @@ impl<'a> Lower<'a> {
         // built from its leaves up): what one wrote before its atomic is
         // seen by the thread that comes after it. The console's program
         // waits for its writes there, and those waits are not in the code
-        // here (after beloooo's 72e748ea, VIctory-Belobug-AMD).
+        // here (optional atomics fence matching earlier RDNA2-on-PC findings).
         let ordered = (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
             && crate::spill::is_spilled(self.x.native)
             && super::builder_fences();
@@ -12359,8 +12356,7 @@ impl<'a> Lower<'a> {
                     let texels = self.s.m.bin(c, Bin::Mul, longer, width);
                     // DXIL's logarithm is the one to base 2 (it was taken for
                     // the natural one: every level came out 1.44 times too
-                    // high; DexNom/VIctory 921d8d3b). A length of 0 gives
-                    // minus infinity, which the sampler clamps to level 0.
+                    // high). A length of 0 gives minus infinity, which the sampler clamps to level 0.
                     // SampleLevel takes no clamp: the instruction's least
                     // level is applied here.
                     let lod = self.unary(23, texels);

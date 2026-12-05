@@ -18,8 +18,7 @@
 //! their own ([`screen_budget`]): the title fills its lighting tables with
 //! such draws once, at the world's first frame, and behind a world's worth of
 //! pipelines they were dropped; that run had no lamps and no diffuse light to
-//! its end (run textures-d2, the first after a new translation; Belobug
-//! 18e57db8 found the same).
+//! their end (run textures-d2, the first after a new translation).
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -75,17 +74,12 @@ fn leave_out() -> &'static [String] {
     })
 }
 
-/// The light in the water's volume, in tiles (`water_shading:CS_TransmissionVolumetrics_Tiled`
-/// and `_Tiled_LocalLights`, GTA VI 1.0.2.1): programs of one 64-lane wave a group, which a
-/// host of 32-lane waves gets in the wave-wide form only (`victory_shader::emit`, 4 and 7
-/// branches taken wave-wide). In that form they leave whole tiles of open water dark, around
-/// boats, along shores and under bridges, and take about 15 ms of the card a frame (RTX 5070,
-/// runs r_water1 and r_water3 of 2026-11-26: 25 fps with them, 30 without, the blocks gone;
-/// fxceless/victory-fork's README of 2026-11-27 names the same two programs and form). Left
-/// out there, the water has no light of its own depth (darker, bluer) and no blocks.
-/// foxhound 0.2.0-pre.3 fixed the blocks (64-lane programs on 32-lane waves:
-/// `VICTORY_LOOPS_WAVE`, `VICTORY_LDS_FIRST_INIT`), so they run now unless
-/// `VICTORY_WATER_LIGHT=0` (an empty value, an earlier version's saved OFF, runs them too).
+/// Volumetric water-lighting passes (`water_shading:CS_TransmissionVolumetrics_Tiled`
+/// and `_Tiled_LocalLights`): programs of one 64-lane wave per group, which a
+/// 32-lane host runs via wave-wide branch lowering (`victory_shader::emit`). Without
+/// Wave32 lowering fixes they left dark tiles on open water and took ~15 ms on
+/// reference hardware; once `VICTORY_LOOPS_WAVE` and `VICTORY_LDS_FIRST_INIT` landed,
+/// tiles render cleanly so they stay enabled unless `VICTORY_WATER_LIGHT=0`.
 const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
 
 fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {

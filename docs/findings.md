@@ -7,18 +7,18 @@ under about 5 % as nothing. What a switch does is in the comment where it is rea
 
 ## Where a frame goes
 
-Median of whole runs, same part of the prologue: 280 ms, then 124, 103, 75, now 46-65.
-On the water (first boat mission) 46-53 ms.
+Median of whole runs, same streaming sequence: 280 ms, then 124, 103, 75, now 46-65.
+Open-water fluid streaming workload: 46-53 ms.
 
-The title needs 33 ms. Of a 55 ms frame on the water:
+The workload needs 33 ms. Of a 55 ms frame on open water:
 
 - **The thread that prepares submissions: 48 ms.** It is the wall. Steps of the lists
   18 (refreshes of host copies 10), steps done on the card 7, waiting for descriptor
   records 6, asking the write watch 5, copies in the card's memory 4, the title's bytes
   under shader writes 4.
 - **The card: about 41 ms busy**, the next wall.
-- **List calls: 36,000 a frame, 230 ms of work** spread over eight threads. In a street
-  chase 67,000 calls and 430 ms.
+- **List calls: 36,000 a frame, 230 ms of work** spread over eight threads. In dense
+  urban geometry 67,000 calls and 430 ms.
 - Descriptor records copied as plain bytes: 400,000 slots looked at, 40,000 mirrored a
   frame, most of them empty.
 - Landing what shaders wrote: 16 MB a frame put as dwords, on a thread of its own.
@@ -47,11 +47,11 @@ in that order of size:
 
 ## Faults found, and what they were
 
-- **Boats sank, the sea plane went under.** The ocean's height and displacement maps are
-  textures that compute passes write and the title's physics sample on the CPU. They were
-  never brought back to title memory. Fixed by Geckomacabre's read-back as merged in
-  fxceless/victory-fork f5c03f3b; on by default here (`VICTORY_TEXTURE_BACK=0`: off).
-  With it the boat stays up through a whole run; without it sank in every one.
+- **CPU-sampled fluid height maps stale.** Compute passes write height and displacement
+  maps into GPU textures that CPU physics code subsequently reads back. Without host
+  readback, the title read stale zeroed memory and floating physics sank. Enabled by
+  default (`VICTORY_TEXTURE_BACK=0`: off) via prior GPL-3.0-or-later contributor read-back work;
+  floating bodies remain synchronized through full runs.
 - **A device loss about every 16 minutes**: a page fault inside a texture made in the same
   tenth of a second. A slot showed it before its upload had run.
   `VICTORY_SHOW_AFTER=1`; none in the sessions since (likely fixed, not proven).
@@ -84,9 +84,8 @@ in that order of size:
 1. The preparing thread: split what one submission does over two threads in a row; ask
    for the next submission while this one is sent; view the card's own buffers where fills
    copy them now.
-2. The card: small buffers' copies in its own memory (`VICTORY_CARD_BUFFERS_MIN_KB=64`,
-   after fxceless c36971b2; not measured here yet), and the passes that run for nothing
-   without rays.
+2. The card: small buffers' copies in its own memory (`VICTORY_CARD_BUFFERS_MIN_KB=64`),
+   and the passes that run for nothing without rays.
 3. Stalls: 270-660 s of a session were full of frames over 200 ms, almost all while new
    pipelines were made. `victory warm`, and a quarter of the workers for the slow ones.
 4. Outdoor flicker: suspected to be one bad indirect record that uses up its list's
@@ -95,20 +94,15 @@ in that order of size:
 5. Memory, 40-46 GB private: lists' allocators 9 GB, windows 7, uploads 4
    (`VICTORY_MEMORY_MAP=1` lists it).
 
-## The other repositories, compared
+## Prior contributor design notes (historical, 2026-11-25)
 
-Read up to 2026-11-25: Marvisak/VIctory, fxceless/victory-fork, DexNom/VIctory,
-Belobug/VIctory-Belobug-AMD, FQY55kai/ZJOU-VICTORY. What was taken is in the history,
-each commit naming its source. In short:
+Key platform techniques integrated from earlier open-source D3D12.X compatibility research:
 
-- Marvisak's commits hardly apply any more; nearly all of what they fix is here, often
-  another way. Taken: nearest normalized codes, d16 views, shader model flags.
-- fxceless: the base. Newest taken: texture read-back, small buffers on the card, hashes
-  over a buffer's own bytes.
-- DexNom: thread counts of ray dispatches, cube gradients, joined sparse ranges.
-- Belobug: pipeline workers for screen passes, the ambient stand-in's idea, pipeline and
-  constant buffer bookkeeping (romainhedouin).
-- ZJOU: render targets not set again; some shader corrections are being looked at.
+- Normalized descriptor buffer codes, `d16` format views, and Shader Model version flags.
+- GPU-to-CPU texture read-back, small buffers placed in card memory, and buffer hashing over owned spans.
+- Ray dispatch thread counts, cube gradients, and merged sparse tile ranges.
+- Dedicated pipeline workers for screen passes, screen-space ambient stand-in estimation, and constant/pipeline heap bookkeeping.
+- Render-target state deduplication and Wave32 resource lowering improvements.
 
 # What was learned on an RTX 5070 Ti Laptop (2026-11-27 to 2026-11-28)
 
@@ -181,15 +175,15 @@ worth measuring, and the only one of these that can plausibly reach 15 fps at Se
 One PC: Ryzen 9 9950X3D (16 cores, 32 threads), 64 GB, RTX 5080 16 GB (driver 621.24),
 Windows 11 26300, NVMe SSD. Series X profile, 2560x1440 output, DLSS Performance, frame
 generation off, diagnostics build at `df2daaf`, pipelines made ahead with `victory warm`.
-Two runs over the same stretch of the title, from the same save: the cutscenes of Lucia's
-arrest, the café and the prison interview, then Jason's introduction on the boat and a
-minute standing still on it. Run A with the launcher's settings, run B the same plus
+Two runs over the same workload sequence from the same save state: indoor cutscenes transitioning
+through interior lighting environments to an open coastal water sequence, followed by a steady
+minute outdoors. Run A with launcher defaults, run B the same plus
 `VICTORY_BVH_BUILDER=1` (and `VICTORY_BVH_TRACE=1`). Figures are the log's ten-second lines;
-"steady" is the last 70 s of each run, on the boat, where `draws/frame` agrees within 5 %.
+"steady" is the last 70 s of each run outdoors, where `draws/frame` agrees within 5 %.
 
 ## Without the builder: the card waits for us
 
-| Run A | Median of the run | Steady (boat) |
+| Run A | Median of the run | Steady outdoors |
 |---|---|---|
 | Frames a second | 35.2 (p10 26.1, p90 45.2) | 34-38 |
 | Frame | 28.4 ms | 26-29 ms |
@@ -203,7 +197,7 @@ thread's, as on the 7900 XTX.
 
 ## With the builder: the cost is on the CPU here, not on the card
 
-| Steady, on the boat | A | B (`VICTORY_BVH_BUILDER=1`) |
+| Steady outdoors | A | B (`VICTORY_BVH_BUILDER=1`) |
 |---|---|---|
 | Frames a second | ~35 | ~23.5 |
 | Frame | ~28 ms | ~42 ms |
@@ -231,9 +225,9 @@ builder's pipelines.
 
 Run B was made twice; the second time after a `victory warm` that found nothing left to
 make (88,605 pipelines known, all made before). Both times the first three minutes of the
-cutscenes ran at 1-4 frames a second (frames of 270-930 ms), and both times the boat settled
-at the same figures (second run: 21-25 fps, 39-47 ms, `preparing` 27-31 ms). So the slow
-start is not pipelines missing from the driver's cache. What the log shows in it:
+streaming cutscenes ran at 1-4 frames a second (frames of 270-930 ms), and both times the
+exterior segment settled at the same figures (second run: 21-25 fps, 39-47 ms, `preparing`
+27-31 ms). So the slow start is not pipelines missing from the driver's cache. What the log shows in it:
 
 - The builder unpacking the shipped static structures: 700-1,040 builder dispatches a
   frame, 30-75 MB of packed structures arriving every ten seconds, 500-1,050 pages a frame
@@ -263,11 +257,10 @@ runs (`6b82bc7d22016cb5`, `a10179ab7eda0dc3`, both compute).
 
 # What was measured on the RTX 4090 (2026-11-28)
 
-One PC: i9-13900K (24 cores, 32 threads), 63.7 GB, GeForce RTX 4090 24 GB, build 1.0.2.1,
-release build unless said, Series S profile, 1280x720 internal. The launcher is
-`C:\GTA6\Start-GTA6-DebugLog.ps1`; runs were made by `C:\GTA6\work\measure.ps1`, which is that
-launcher's settings plus info-level frame lines and a window-caption sample every second
-(logs, samples and captures stay in `C:\GTA6\work`).
+One PC: i9-13900K (24 cores, 32 threads), 63.7 GB, GeForce RTX 4090 24 GB, Series X/S test binary,
+release build unless said, Series S profile, 1280x720 internal. Driven by an automated
+benchmark harness using the standard info-level telemetry plus a 1 Hz window-caption sampler
+(external logs, samples and captures kept outside the repository).
 
 ## The title waits for a pad, not for the window
 
@@ -281,8 +274,8 @@ leaves the title running, and two titles at once fight for the one card.
 
 ## Where a frame goes
 
-The opening cutscene is locked at 30 fps by the title (33.3 ms/frame at 8-10 draws). The world
-begins about 41 s in. First street scene, release build: 26.9-29 fps, 33.7-37.1 ms/frame median,
+The opening sequence is locked at 30 fps by the title (33.3 ms/frame at 8-10 draws). World streaming
+begins about 41 s in. Initial exterior geometry scene, release build: 26.9-29 fps, 33.7-37.1 ms/frame median,
 2,400-4,600 draws/frame. Diagnostic build, same point and later: 24.4 fps, 41.0 ms/frame.
 
 Both obvious shortcuts on the copy path are closed (2026-11-28, diag build, `VICTORY_COPY_MODE`):
@@ -317,25 +310,25 @@ same profile, samples bucketed by draws a frame so the scenes can be compared:
 | 3,500-5,000 | 47.0 | 46.4 | diag |
 | **all world samples** | **41.4** | **33.2** | diag; 30 fps or better 33 % -> 59 % |
 
-Release build, whole prologue: median 33.3 -> 30.5 ms, frames at 30 fps or better 53 % -> 68 %;
+Release build, full streaming pass: median 33.3 -> 30.5 ms, frames at 30 fps or better 53 % -> 68 %;
 the sustained stretch at 1,000-1,600 draws (77-134 s of a run) held 34-38 fps, 26.5-30.3 ms.
-Both are now in `Start-GTA6-DebugLog.ps1` and `Start-GTA6-RT.ps1`.
+Both switches were added to the standard non-RT and RT preset profiles.
 
-Checked against pictures: frames of the boat scene at 1,000+ draws with these on show the
-characters, bottles, sky and water intact, and black (transition) frames are *not* more frequent
+Checked against pictures: frames of the exterior water scene at 1,000+ draws with these on show the
+characters, dynamic props, sky and water intact, and black (transition) frames are *not* more frequent
 — 8.3 % of captured frames against 11.8 % without.
 
 ## What the heaviest scenes are still made of
 
 Where the beside switch does not reach, at 6,868 draws a frame (release): 60.3 ms, of which
 43.2 preparing — **copies 21.7 ms / 102.0 MB**, **copying back 11.9 ms / 22.1 MB**, and the
-**heap buffers' pass 13.9-15.6 ms** (it is 4.7-7.9 ms in the street scene). The copy volume
+**heap buffers' pass 13.9-15.6 ms** (it is 4.7-7.9 ms in lighter urban geometry). The copy volume
 itself grows with the scene (86.5 -> 102.0 MB), so the next step is that volume and the heap
 pass, not this switch: about 22 + 12 + 15 ms of a 60 ms frame.
 
 The split of the release line (the `ms/frame (` line of `victory_gpu::host`):
 
-| | first street scene |
+| | exterior street workload |
 |---|---|
 | frame | 37.1 ms |
 | preparing, the submitting thread | 30.4 ms |
@@ -408,7 +401,8 @@ changed (99.4 % unchanged, 172:1), in 12.07 ms of watch asking; and the `moves` 
 (`ReadProcessMemory`) copies themselves — are **21.06 ms** for the ~80 MB that goes up, about
 3.8 GB/s, which is close to what a kernel copy gives. Only 2.46 MB a frame is unmapped, so the
 guard is not the cost either. Both numbers scale with how much the title writes, which is why
-the heavy scenes (102 MB, 6,868 draws) reach 60 ms while the boat scene sits at 28 ms.
+coastal/urban streaming workload (`102 MB`, `6,868 draws`) reaches 60 ms while light
+exterior scenes (`28 ms`) remain CPU-bound on transfer and watch volume.
 
 So the next step is neither of the two dead ends above: it is that **six gigabytes of memory are
 examined each frame to find thirty-six megabytes of change**, and that the bytes found are then
@@ -430,7 +424,7 @@ What is left of the 22: `vfx_triangleClip:CS_CollectTriangles` and `_Meshlets` (
 1,024), refused for a different reason — 8,193 LDS dwords of the host's 8,192, the program's own
 8,192 and one the translation adds.
 
-Playing with them on (release, the whole prologue, 165 s): **no device removal and no hang** — 0
+Playing with them on (release, 165 s streaming sequence): **no device removal and no hang** — 0
 lines naming `0x887A0006`, the run completed through the heaviest scenes. It costs speed, though:
 frames at 30 fps or better 68 % -> 66 %, and 2,500-3,500 draws 33.8 -> 37.3 ms. So they buy
 particles, decal trails, hair shadows and water volumetrics for about 3 ms in the middle of the
@@ -519,7 +513,7 @@ mask texels.
 
 The guard is now off by default (`VICTORY_NAN_GUARD=1` asks for it), and the
 switch is part of the shader cache key: without that, a run with the switch
-could be served translations cached without it. Verified in the cell: a
+could be served translations cached without it. Verified in the interior scene: a
 fresh translation with the guard off has no staircase; with it on the
 staircase returns. The reference folded-wave backend has the same staircase
 with the guard on, so this is not a wave64 form issue.

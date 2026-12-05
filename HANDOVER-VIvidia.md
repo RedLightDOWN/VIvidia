@@ -1,178 +1,57 @@
-# VIvidia 项目交接与技术路线文档
+# VIvidia 项目状态与技术说明（2026-12-05）
 
-> **项目名称**：`VIvidia`（基于 `VIctory` / `VIctory-NVIDIA` / `foxhound` 洁净最新基线整理）  
-> **当前仓库路径**：`D:\VIvidia`（已从 C 盘迁移至此）  
-> **目标平台**：Windows + NVIDIA GeForce RTX 4090（Wave32 / SM 6.8）+ Intel Core i9-13900K + 64 GB RAM  
-> **核心目标**：
-> 1. 将目标游戏的所有可用着色器完整翻译并适配到本机 RTX 4090 显卡（Wave32）。  
-> 2. 解决原版光追（`VICTORY_BVH_BUILDER=1`）下的动态 BVH 显存踩踏与性能瓶颈，冲击全场景稳定 30 FPS（单帧总耗时 <= 33.3 ms）。
+> **定位**：`VIvidia` 是一个面向 **Windows x86-64 / Direct3D 12 (SM 6.6+, NVIDIA RTX Wave32 优化)** 的清洁室（clean-room）Xbox Series (Scarlett) 用户态兼容运行时、D3D12.X 转换层与 RDNA2/GFX10-to-DXIL 着色器重编译器研究项目。  
+> **合规说明**：本仓库不包含任何第三方可执行文件、专有游戏资源、密钥、SDK 二进制或提取的数据；受严格静态策略 `cargo xtask policy` 约束（见 [docs/asset-policy.md](docs/asset-policy.md)）。
 
 ---
 
-## 一、项目目录与环境现状
+## 一、核心架构与仓库结构
 
-### 1. 代码库结构（`D:\VIvidia`）
-当前代码已完全同步至新版 `VIctory-NVIDIA-main (1).zip` 纯净基线（未保留此前实验性的手工着色器修改与 `VICTORY_BVH_STATIC` 测试代码，以便从干净基线重新验证并推进光追）：
-
-| 目录/文件 | 作用 |
+| 路径 | 职责说明 |
 |---|---|
-| `apps/victory` | 主命令行前端（`run`、`play`、`shaders`、`translate`、`warm`、`replay`、`census`、`inspect`、`upscaler-check`、`get-dlss`、`get-fsr`、`get-d3d12`、`get-mfg`） |
-| `crates/victory-shader` | Xbox Series GCN/RDNA2 (Wave64) / DXIL / ACCC -> 宿主 DXIL 6.6+（Wave32/64）转译器 |
-| `crates/victory-gpu` | D3D12.X 命令列表、内存镜像、纹理池、描述符堆、`ambient` 替代光照、Streamline DLSS/FSR 桥接 |
-| `crates/victory-hle` | 主机运行时 HLE 模块（`gameinput/playstation.rs` 原生支持 PS5 DualSense/Edge & PS4 DualShock 4 有线+蓝牙及蓝牙震动、`dstorage`、`d3d12x`、`xgameruntime`） |
-| `crates/victory-formats` | 主机纹理布局/反平铺（detiling）、BCPack、音频编码 |
-| `crates/victory-core` / `victory-loader` / `victory-pe` / `victory-pipeline` / `victory-game` | 配置、资产安全策略（禁止游戏文件入仓）、PE 装载与重定位、缓存框架 |
-| `docs/` | 技术文档：`architecture.md`、`fork-ray-tracing.md`、`findings.md`、`bug-journal.md`、`windows-memory.md`、`dlss.md`、`replay.md`、`asset-policy.md` |
-| `Get-NVIDIA-DLSS.cmd` / `Get-AMD-FSR.cmd` | 一键下载 NVIDIA Streamline DLSS/帧生成 DLL 与 AMD FSR DLL |
-| `scripts/play-foxhound.ps1` | 上游完整参考启动脚本 |
-
-### 2. 外部游戏目录与启动脚本（`C:\GTA6`）
-游戏主程序与外置启动器已整理至超短 ASCII 路径 `C:\GTA6\`（仍在 C 盘，未移至 D 盘），且 `$RepoDir` 均已指向 `D:\VIvidia`、`$GameDir` 指向 `C:\GTA6\Game`：
-- 游戏目录：`C:\GTA6\Game\game_scarlett_master.exe`
-- 日志与抓帧目录：`C:\GTA6\logs\`
-- `C:\GTA6\Start-GTA6-DebugLog.ps1` / `C:\GTA6\Start-GTA6-DebugLog.cmd`：
-  - 默认以 `release` + `series-s`（`1280x720`）+ `VICTORY_HOST_WAVE='32'` + 原版 `VICTORY_AMBIENT='0.8'` + 全套 `foxhound` / `skornuta` 内存纹理开关启动。
-  - 传入 `-Build diag -Capture` 可输出完整日志与帧/OPS/世界抓包。
-- `C:\GTA6\Start-GTA6-RT.ps1` / `C:\GTA6\Start-GTA6-RT.cmd`：
-  - 独立光追测试脚本，默认开启 `VICTORY_BVH_BUILDER='1'`。
-
-### 3. 本机实测硬件、编译与缓存状态
-- **GPU**：NVIDIA GeForce RTX 4090（`24138 MiB` 独立显存，Wave32，驱动 `32.0.16.1714`，系统 D3D12 Shader Model `6.8`，主机视图堆 `1,000,000`）
-- **CPU**：Intel Core i9-13900K（24 核 32 线程）
-- **内存**：`63.7 GB`
-- **Rust 工具链**：`rustc 1.98.1` / `cargo 1.98.1`
-- **在 `D:\VIvidia` 已验证的构建与单测**：
-  - `cargo test -p victory-shader --features host -- wave64_tests`：13 passed, 0 failed（285 filtered out）
-  - `cargo test -p victory-shader --features host -- resource::`：38 passed, 0 failed（260 filtered out）
-  - `cargo test -p victory-shader --features host -- filter3d`：2 passed, 0 failed（296 filtered out）
-  - `cargo build --release`：`D:\VIvidia\target\release\victory.exe` 编译通过（42.49s）
-  - `cargo build --profile diag --features diagnostics,victory-gpu/diagnostics`：`D:\VIvidia\target\diag\victory.exe` 编译通过（55.76s）
-- **着色器预翻译缓存（`%LOCALAPPDATA%\VIctory\cache-pareto\shaders`）**：已使用 `VICTORY_HOST_WAVE=32`、`VICTORY_EARLY_DEPTH=1` 预翻译完成。
-- **尚未拉取**：NVIDIA Streamline DLSS 运行库（`nvidia-sdk\Streamline\bin\x64\sl.interposer.dll` 当前未下载，需运行一次 `D:\VIvidia\Get-NVIDIA-DLSS.cmd`；RTX 4090 原生支持 DLSS 超分 + DLSS 帧生成）。
-- **注意驱动 PSO 缓存路径绑定**：NVIDIA 驱动与 `victory warm` 均按 `.exe` 完整路径（`D:\VIvidia\target\<build>\victory.exe`）隔离管线缓存；迁移到 `D:\VIvidia` 后需跑一次带 `VICTORY_PIPELINE_BOOK=1` 的游玩记录管线，再执行 `victory.exe warm` 进行驱动层管线预热。
+| `apps/victory` | CLI 前端（`inspect`、`census`、`translate`、`shaders`、`warm`、`preload`、`play`、`run`、`config`、`upscaler-check`、`replay`） |
+| `crates/victory-pe` / `victory-loader` | 只读 PE32+ 解析、镜像加载、TLS 槽重定向、Zen 2 指令兼容与崩溃栈回溯 |
+| `crates/victory-hle` | 控制台运行时服务 HLE（`xgameruntime`、虚拟存储路径映射到 `VICTORY_DATA_DIR`、离线化网络存根、Opus 音频、XInput 与可选 USB/蓝牙 HID 手柄、FidelityFX 上采样拦截接口） |
+| `crates/victory-gpu` | D3D12.X 命令与离散显存一致性引擎（`write-watch`、软页表 `VICTORY_SOFT_VIEWS`、Class 2 `gpu_owned`、`GPU_UPLOAD` `heap_twin`、GPU 计算解码 `gpudetile`、`root_args`、UAV 池、`indirect` 宽派发、离线帧回放 `replay`） |
+| `crates/victory-shader` | RDNA2/GFX10 -> SSA IR -> 结构化控制流 -> Wave64-to-Wave32 DXIL SM 6.6 代码生成 |
+| `crates/victory-simd` | 运行期 CPU 特性分发与 AVX2 / 标量内存页差分对比内核 |
+| `crates/victory-formats` / `victory-pipeline` / `victory-game` | 控制台纹理块布局转换、BCPack 解码、内容寻址磁盘缓存及通用 `SGD5` 容器读取 |
+| `xtask` | 仓库静态策略校验（`.githooks/pre-commit`） |
+| `tests/fixtures/hle-probe` | 自包含合成测试固件，用于不依赖任何外部商业文件的加载器与 HLE 测试 |
 
 ---
 
-## 二、当前着色器翻译普查（RTX 4090 / Wave32）
+## 二、近期主线工程进度（截至 `28dfc5b`）
 
-在 `D:\VIvidia` 使用 `victory.exe shaders`（`VICTORY_HOST_WAVE=32`、`VICTORY_EARLY_DEPTH=1`）对完整游戏目录扫描的结果：
-- **成功翻译并写入缓存**：**`25,760` 个着色器**（耗时 `73 s`）
-- **尚未翻译通过**：**`225` 个**，精确分布为以下 3 类：
+按实际提交记录梳理当前基线状态：
 
-| 数量 | 错误信息 | 代码位置 | 典型 Hash 示例 | 说明 |
-|---:|---|---|---|---|
-| **198** | `a container without a vertex, pixel, compute or mesh program is not supported` | `crates/victory-shader/src/emit/mod.rs:495-503` | `4c5fc5c67358e92c` | 非 VS/PS/CS/MS 容器（需排查是否包含 GS/HS/DS 阶段，或空/元数据容器） |
-| **22** | `no wave32 lowering for this wave64 program is not supported` | `crates/victory-shader/src/emit/mod.rs:793-798` | `407eca669212d400` | 游戏内含 Wave64 指令/掩码依赖的 Compute Shader，当前仍无合法 Wave32 降级路径（可用 `VICTORY_WAVE_WHY=1` 排查） |
-| **5** | `a descriptor read only as data is not supported` | `crates/victory-shader/src/emit/lower.rs:7295` | `002e93a6cc2aa355`（`0x1d70`）<br>`0e64f14fae060d04`（`0x1e18`）<br>`dbdbf36298727135`（`0x1e48`）<br>`96ccb14ef981fd85`（`0x1e70`）<br>`07c93bfb77fecebb`（`0x2070`） | **即 `docs/fork-ray-tracing.md` 记录的 5 个阴影遮罩（shadow-mask）光追 trace 程序**：通过运行时计算索引从描述符堆读取加速结构地址（可用 `VICTORY_DESC_WHY=1` 排查） |
-
----
-
-## 三、已知问题汇总
-
-### 1. 原版光追问题（`VICTORY_BVH_BUILDER=1`）
-详见 `docs/fork-ray-tracing.md` 与此前实测：
-- **动态 BVH 显存踩踏（画面破坏根因）**：
-  - 游戏每帧调用单线程 BVH builder 程序（`asks_size`）把动态结构压缩后的大小写入小缓冲，1~2 帧后在 CPU 直接读取并分配显存、再调用 `CopyForBVHUpdate` 拷贝。
-  - 转译层异步提交队列存在最多 2 帧延迟，导致游戏读到上一结构的过期尺寸，`CopyForBVHUpdate` 越界写坏相邻 BVH 结构（上游实测 `48 / 275` 个动态结构完整）。
-  - 强行开启 `VICTORY_BVH_SIZES_WAIT=1` 会令每帧额外增加约 `20 ms` 等待，且仍未能根治过期读。
-- **光追性能墙**：
-  - 主机游戏不使用 DXR，而是 Compute Shader 遍历原生 64/128 字节节点 + 硬件指令 `image_bvh64_intersect_ray` / `image_bvh_intersect_ray`，转译层用 DXIL 软件数学模拟该指令。
-  - 在 RX 7900 XTX（1440p）上开启 `VICTORY_BVH_BUILDER=1` 会增加约 **`40 ms/帧`** GPU 开销（其中 `CopyForBVHUpdate` 13.3 ms、trace passes 24 ms）。
-
-### 2. CPU 提交准备线程瓶颈（`queue::behind`）
-- 上游在 i9-12900K 上测得 `victory_gpu::queue::behind` 单帧准备提交耗时达 `40~48 ms`（我们在未开启堆快速同步开关的 `diag` 调试日志中也观测到 `~40.8 ms/帧`）。
-- 要在**所有场景**稳住 **30 FPS（<= 33.3 ms/帧）**，除了 GPU 耗时，还必须把 CPU 端 `queue::behind` 稳定压进 `33 ms` 以内（越低越好）。
-
-### 3. 待在纯净新版基线重测的画面历史现象
-此前 11/27 截图中曾观察到以下现象，但因当时 `Start-GTA6-DebugLog.ps1` 缺少纹理池/快速堆开关且合入了自定义调整，需用当前纯净 `VIvidia` 基线确认是否仍复现：
-- `frame-1393` **过场手机黑屏**：`frame-1393-ops.txt` 显示 `512x1024 f29`（`0x2474d656160`）渲染目标在帧末有 28 次绘制，但手机屏幕呈现黑色。若新版纯净基线仍黑屏，优先排查 `VICTORY_EARLY_DEPTH=1` 与 `VICTORY_SOFT_VIEWS=copies`。
-- `frame-2353` / `frame-2873` **个别 NPC 皮肤花屏**：此前运行时未开 `VICTORY_TEXTURE_POOL='1'`、`VICTORY_PRELUDE_UPLOADS='1'`、`VICTORY_SHOW_NEW_LATER='1'`、`VICTORY_TABLED_REREAD='1'` 及新版 `skornuta` 开关，需确认补齐开关后是否消失。
-- `frame-1319` **过场人物面部透明**：确认是由 `90 DROPPED being made` 管线未预热导致，需使用 `VICTORY_PIPELINE_BOOK=1` + `victory.exe warm` 解决。
-- 咖啡厅室内光线（`frame-1649`）：已实机验证主机原版即昏暗，已恢复原版 `VICTORY_AMBIENT='0.8'`，**不再人工提亮**。
+1. **基础一致性与着色器稳定性（`17303ca`, `ca92822`）**
+   - `17303ca`：默认关闭 `VICTORY_NAN_GUARD`（解决阴影遮罩 `Inf` 值被钳位导致的阶梯状锯齿边界，并将该开关纳入着色器缓存键）。
+   - `ca92822`：后台释放退役对象（`victory-bury`）、单层 R8 平面去重（`VICTORY_PLANE_SAME`）、`fast` 前置刷新分发及编码池解码调度。
+2. **渲染正确性修复（`b67c405`, `cb0fb7c`, `89e9f54`）**
+   - `b67c405` / `cb0fb7c`：在 `shadow.rs` 与 `shadow/par_refresh.rs` 增加 `64 KiB` 页级 `gpu_written_pages` 保护机制，防止 CPU 刷新覆盖已被 GPU 写入的动态表面与缓冲；在 `ambient.rs` / `draw.rs` 补充 `Role::LightMixer`（`CS_LightMixer_SampleIrradianceCache`）与 `Role::LightMixEmitters`（`LightMixOutputCS_Scene_Emitters` Pair A/B）屏幕辐射率自动曝光回退路径，解决关闭 BVH 光追时室内自发光屏幕过暗及角色表面斑块问题（详见 [docs/lightmixer-emissive-fix.md](docs/lightmixer-emissive-fix.md)）。
+   - `89e9f54`：修复 `crates/victory-gpu/src/indirect.rs` 的 `wide_card` 判断，在 NVIDIA GPU（`0x10de`）与 AMD GPU（`0x1002`）上共同放开 `>65,535` X 组间接计算派发上限（消除 2560x1440 分辨率下屏幕底部/尾端 8x8 分块缺失问题）；`victory-gpu --lib` 验证 `493 passed, 0 failed, 36 ignored`。
+3. **非光追 CPU 提交路径与显存优化（`0c14ae5`, `3a048d6`, `afcc82a`, `d8745a6`, `28dfc5b`）**
+   - **`0c14ae5` (`VICTORY_GPU_RESIDENT`)**：实现实验性 Class 2 显存块驻留管理（`64 KiB` 粒度、`PAGE_NOACCESS` VEH 按需回读与熔断降级），默认关闭以便同二进制 A/B 对比。
+   - **`3a048d6` & `afcc82a`（P0/P1 优化）**：合入 `VICTORY_ROOT_ARG_SKIP` 图形根参数去重、`VICTORY_ASK_FAST` 异步写监视重置、`TextureQueue::by_due` O(1) 到期索引、`VICTORY_UAV_POOL` 暂存缓冲池化、P 核亲和绑定、`victory-simd` AVX2 页对比、`VICTORY_GPU_DETILE` GPU 计算解块及 `VICTORY_LAZY_BACK` 延迟重晋升。
+   - **`d8745a6` & `28dfc5b`（`VICTORY_HEAP_TWIN` + `VICTORY_CBV_ALIGN`）**：通过 `D3D12_HEAP_TYPE_GPU_UPLOAD` 映射镜像标题图形堆，在 `28dfc5b` 中将 `heap_twin::sync` 通过 `land::each_view` 并行化，并把 256 字节对齐的根 CBV 接入 `constants_at` 快速路径。
+   - **Release 基准对比（`89e9f54` -> `28dfc5b`，75 秒 Series X 1440p 流式负载）**：提交准备耗时 `preparing` 从 `51.1 ms` 降至 `39.2 ms`，上传拷贝 `copies` 从 `23.4 ms / 115.1 MB` 降至 `18.7 ms / 104.4 MB`，吞吐从 `7.9 fps` 提升至 `8.8 fps`（`victory-gpu --lib` 与 workspace 测试全部通过）。
 
 ---
 
-## 四、下一阶段技术路线（全着色器翻译 + 原版光追稳 30 FPS）
+## 三、当前瓶颈与后续方向
 
-### 阶段 A：实现 RTX 4090 全着色器翻译（清理剩余 225 项）
-1. **拉取 DLSS 与建全管线预热**：
-   - 运行 `D:\VIvidia\Get-NVIDIA-DLSS.cmd` 安装 Streamline SDK，开启 RTX 4090 的 DLSS 超分与 2x 帧生成。
-   - 在 `D:\VIvidia` 下设置 `VICTORY_HOST_WAVE=32` 跑一轮开场（含 `VICTORY_PIPELINE_BOOK=1`），随后运行 `victory.exe warm` 为新路径编译驱动缓存。
-2. **排查并清零 22 个 Wave64 -> Wave32 失败**：
-   - 用 `victory.exe translate` 配合 `VICTORY_WAVE_WHY=1` 打印所有 22 个失败 hash 的卡点（是 `MAX_MEET` 预算、`widen()` 屏障、还是跨 lane 掩码依赖）。
-   - 注意经验教训：**严禁无验证强行放宽 `VICTORY_WAVE_WIDE`**（上游和本机实测均会导致粒子/体积光着色器引发 GPU 挂起 `0x887A0006`）；每个修复必须在 `crates/victory-shader` 编写对应单元测试并通过。
-3. **打通 5 个光追 Shadow-Mask Shader（`"a descriptor read only as data"`）**：
-   - 使用 `VICTORY_DESC_WHY=1` 检查 `002e93a6cc2aa355` 等 5 个着色器在 `crates/victory-shader/src/emit/lower.rs:7295` 的具体描述符加载方式。
-   - 在宿主描述符堆旁维护一张「slot -> 加速结构 40-bit 标题地址」映射表并在 shader lowering 阶段查表解析，使 64/64 个光追 trace 程序全部编译通过。
-4. **分类核实 198 个非 VS/PS/CS/MS 容器**：
-   - 检查它们具体属于哪些 `HwStage`（例如 Hull/Domain/Geometry 或非运行辅助块），确认游戏中是否真实调度；若属运行时必需阶段再补齐对应支持。
-
-### 阶段 B：攻克原版光追与全场景 30 FPS 门槛（总耗时 <= 33.3 ms）
-1. **建立 RTX 4090 + i9-13900K 光追诊断基线**：
-   - 用 `diag` + `VICTORY_BVH_BUILDER=1` + `VICTORY_BVH_TRACE=1` + `VICTORY_BVH_FENCES=0` 实测当前 RTX 4090 在重负载室外街道、室内房间、过场切换下的 `queue::behind`（CPU 墙）与各光追 pass 耗时（GPU 墙）。
-2. **根治动态 BVH 压缩尺寸竞态（不拖垮帧率的前提下修好画面）**：
-   - 方向一：**微粒度局部同步**——把写 compacted size 的 builder dispatch 与其余几万条图形/计算命令解耦，针对小缓冲地址记录轻量级 fence 值，仅当游戏读取对应地址且未完成时按单次 fence 精确等待，取代整批队列 `VICTORY_BVH_SIZES_WAIT=1`。
-   - 方向二：**主机侧动态尺寸/实例保护**——基于 `CopyForBVHUpdate` 目标分配边界与 BVH Header 校验，隔离异常/过期的动态实例拷贝，确保不踩踏静态世界与有效邻居 BVH。
-3. **压低 CPU 墙（目标：i9-13900K 下 `queue::behind` <= 25 ms）**：
-   - 分析 `findings.md` 中指出的瓶颈分布：列表刷新、写监视（write watch）、主机拷贝哈希、描述符记录镜像。
-   - 推进双线程 submission 流水线化与冗余无写入页/空描述符遍历裁剪，确保在街区高速移动与复杂过场（60k+ list calls）下 CPU 不成为 30 FPS 的瓶颈。
-4. **压低 GPU 墙（目标：RTX 4090 光追态 <= 28 ms）**：
-   - 先验证 **Series S（720p 内部分辨率）或 1080p + DLSS 超分 + DLSS 帧生成** + `VICTORY_BVH_FENCES=0` 下 RTX 4090 的实际光线追踪开销。
-   - 若部分复杂场景中 DXIL 软件模拟 BVH 遍历仍超 30 ms，可评估两级优化：优化 `bvh.rs` 发射的 DXIL slab/求交代码指令密度与波内寄存器占用；长期则评估将高频静态/TLAS 求交路径桥接至 D3D12 DXR 硬件 RT Core。
-
----
-
-## 五、2026-11-29 CPU 提交线程优化实测（原生渲染、Series S）
-
-### 1. 当前成绩（release，无 DLSS / FrameGen）
-
-| 场景 draws/frame | 中位帧 | FPS | preparing | copying back |
-| ---: | ---: | ---: | ---: | ---: |
-| 1,507（轻） | 32.6 ms | 30.7 | 27.6 ms | 8.9 ms |
-| 3,133（重街道） | 38.1 ms | 26.2 | 30.4 ms | 13.5 ms |
-| 3,230（重街道） | 39.8 ms | 25.2 | 30.3 ms | 13.4 ms |
-| 4,187（采样最重） | 42.1 ms | 23.7 | 30.1 ms | 12.5 ms |
-
-**结论：轻场景已过 30 FPS，重场景仍差约 5–9 ms，尚未达到“全程稳 30”。** 不以降低分辨率、DLSS、FrameGen 或已知会闪烁的开关换数字。
-
-### 2. 重场景 preparing 的实测拆分（3,133 draws）
-
-- 刷新 host copies：**9.5 ms**（8,915 次 refresh 合并成 48 次 flush，8,325 次已知无需拷贝；583 个并行，215 个单副本 2.4 ms）。
-- 卡内副本 `card_before`：**6.4 ms**，其中收集脏区间 0.6、声明/取数 2.7、录同步命令 1.9、比较规划 0.2、比较命令 0.7。
-- 写监视 `ask_once`：**4.3 ms**。
-- 卡上步骤规划（`VICTORY_CARD_STEPS=2`，约 4,000 fills）：**3.2 ms**。
-- 把 title 字节放到 flight 写之下：**2.7 ms**。
-- 发送列表：1.9 ms。
-- 回拷线程（relay）：约 13 ms，其中 landing 合并 3.9 ms、等卡约 9–16 ms；与 preparing 重叠，但仍有尾巴。
-
-### 3. 本轮保留的改动
-
-1. **Neptune 工作线程绑 P-core + 助手优先级**：`crates/victory-gpu/src/turbo.rs` 的 worker 现在调用 `keep_helper_on_fast_cores` 和 `Priority::keep`。可比窗口内刷新 10.8 → 9.4 ms。
-2. **`VICTORY_JOIN_PARTS=16`**：小幅降低每帧固定开销；`Start-GTA6-DebugLog.ps1` 仍保留 8 作为保守值，实测可用 16。
-3. **地址键快速查找**：`card_before` 的 declared/whole/dirty 判定和 relay 回拷按 copy 合并改用 `FastSet`/`FastMap`，去掉嵌套 `Arc::ptr_eq`。
-4. **分层计时**：帧线新增 `copies in the card's memory`、`refreshes in front of the steps` 等拆分，下一轮无需 profiler 即可定位。
-
-### 4. 已实测否决（不要重开）
-
-- **延迟 `shadow.writing` 快照做合批**：即使只合并不重叠副本，仍会改变跨副本别名的刷新/快照顺序；第一次实现直接把重场景打到 8–12 FPS，已完整回退。快照必须紧跟该副本的 refresh。
-- `VICTORY_TURBO_THREADS=10`：与标题线程抢核，preparing 105 ms。
-- `VICTORY_LAND_THREADS=8`：landing 合并 3.9 → 5.8 ms。
-- `VICTORY_ASK_EARLY=2`：ask 仍 4.2 ms，无收益。
-- `VICTORY_AHEAD_GAP_MB=32`：ask 4.1 → 5.7 ms。
-- `VICTORY_CARD_STEPS=1`：规划省 2.4 ms，但多出 8.8 ms 等 flight，净亏。
-
-### 5. 下一步（按收益排序）
-
-1. **刷新 9.5 ms**：只对真正需要读取的页做 `ReadProcessMemory`；当前 583 个 span 并行后仍受内核调用与页表遍历限制。若要再降，需要在不破坏 write-watch/journal 语义的前提下把单副本大 span 的页级拷贝并行化。
-2. **`card_before` 6.4 ms**：2.7 ms 的 `send::take` 与 1.9 ms 的 204 个 hash pass 是主要部分；可研究把 `send::take` 的内存搬运与同步命令录制重叠，或减少 hash pass 数。
-3. **relay 尾巴**：合并 3.9 ms，且 relay 线程等卡可达 9–16 ms；需要减少每帧 26 个 submission 的固定等待，而不是继续加线程。
-4. 任何改动都必须用实机肉眼确认；`VICTORY_CAPTURE_WORLD` 只抓偶数帧，不能发现隔帧黑屏。
-
-### 2026-11-29 卡内副本页读批量化
-
-- `Shadow::take` 原来每 4 KiB 调一次 `copy_mapped`（`ReadProcessMemory`），约 70 MB/帧 → 17,000 次内核读取，刷新 14.5–15.5 ms。
-- 改为每次 64 KiB 读取，再在块内按页做原有的 `dword_runs`/`changed`/`card_changed_runs`；整页比较走 `word_runs` 的 AVX2 路径，未对齐时自动回退。
-- 同存档约 6,000 draws：刷新 14.5–15.5 → 12.9–13.3 ms，preparing ~40 → ~36–37 ms。帧仍 44–45 ms，剩余大头是 `card_before` 6.0–6.3、ask 4.2–4.5、fills/copies 4.4–5.0。
-- 256 KiB 块未继续收益（13–14 ms），说明剩余是内核拷贝带宽而非调用次数。
-- `victory-gpu --lib`：457 passed / 36 ignored。
-- 启动/测帧脚本统一为 `JOIN_PARTS=32`、`JOIN_LISTS=96`、`TURBO_THREADS=8`；测帧结束自动调用 `unmute-game.ps1`。
+- **主要瓶颈**：在密集流式场景下，帧时间依然由 CPU 提交线程与 PCIe 一致性开销主导——尤其是 `copying back` 同步回读、主机镜像页比对刷新与 `waiting for flights`。
+- **光追状态**：基于计算着色的动态 BVH 构建与遍历（`VICTORY_BVH_BUILDER=1`）仍处于实验阶段且默认关闭；正常使用推荐保持默认的屏幕空间辐射率估算与辐射照度缓存回退路径（`VICTORY_AMBIENT`）。
+- **验证与构建命令**：
+  ```powershell
+  cargo xtask policy
+  cargo test -p victory-formats -p victory -p victory-shader --locked
+  cargo test -p victory-gpu --lib --locked -- --test-threads=1
+  cargo build --release --locked -p victory
+  ```
+- 运行外部用户自有可执行文件：
+  ```powershell
+  .\scripts\play-rtx.ps1 -Exe <外部目录\title.exe>
+  ```
+  或通过根目录 `victory.toml` 配置仓库外部的 `game_dir` / `cache_dir` / `data_dir`。

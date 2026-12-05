@@ -10,13 +10,22 @@
 //! in the common state, and never asked for an upload before
 //! ([`crate::resource::HostTexture::ahead`]). It stays in the common state
 //! (a copy queue's copies leave it there), from which the card's shaders read
-//! it as any texture.
+//! it as any texture. A texture the card detiles itself
+//! (`crate::gpudetile`) is not taken: its bytes come from a linear buffer a
+//! compute pass fills, which a copy queue cannot run.
+//!
+//! A copy that does not run (the driver refusing it, a lost device) gives its
+//! textures back to the lists rather than counting them as uploaded
+//! ([`abandon`]): the slot that waited for one keeps its stand-in until a
+//! list brings the texture, as it would have with the feature off.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+use windows::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::core::Interface;
 
 use super::Staging;
@@ -132,6 +141,51 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         copy.ahead.store(LISTED, Relaxed);
         return turned_down();
     };
+    // A texture the card detiles itself (`crate::gpudetile`) has its bytes in a
+    // linear buffer that a compute pass fills first: a copy queue cannot run
+    // that pass, and the footprints name the linear buffer, not this one. The
+    // lists upload those, as they did before this path existed.
+    if staging.gpu.is_some() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!(
+                first = staging.first,
+                mips = staging.mips,
+                "a texture the card detiles itself is left to the lists (the copy queue cannot run its detile)"
+            );
+        });
+        copy.ahead.store(LISTED, Relaxed);
+        return turned_down();
+    }
+    // What the footprints name must fit in this staging's piece of the buffer:
+    // a mip chain whose last levels reach past it is refused by the card
+    // (`E_INVALIDARG` at the list's `Close`), and one such copy leaves the
+    // worker's list unusable for every upload after it.
+    // SAFETY: the staging buffer is alive for the job.
+    let buffer = unsafe { staging.upload_source().GetDesc() }.Width;
+    let base = staging.upload_base();
+    // The piece must lie inside the buffer it was cut from. (The footprints
+    // within it are not checked by their `Height` and `RowPitch`: for the
+    // small levels of a block-compressed chain those overstate the bytes —
+    // a 4x4 BC7 level is 16 bytes where `Height * RowPitch` says 1024 — and
+    // `GetCopyableFootprints`'s total, which sized the piece, is the truth.)
+    if base + staging.bytes > buffer {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                base,
+                bytes = staging.bytes,
+                buffer,
+                first = staging.first,
+                mips = staging.mips,
+                footprints = staging.footprints.len(),
+                read = staging.read,
+                "a texture's footprints reach past its staging buffer: the lists upload it"
+            );
+        });
+        copy.ahead.store(LISTED, Relaxed);
+        return turned_down();
+    }
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
@@ -220,10 +274,22 @@ struct Worker {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     fence: ID3D12Fence,
+    /// Waited on after each submission: the allocator and the list are only
+    /// reset once the card has run what they hold.
+    event: HANDLE,
 }
 
 // SAFETY: a worker's objects are its thread's own; the queue is free-threaded.
 unsafe impl Send for Worker {}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // SAFETY: this worker made the event, and nothing else waits on it.
+        unsafe {
+            let _ = CloseHandle(self.event);
+        }
+    }
+}
 
 impl Worker {
     fn new(device: &ID3D12Device, queue: ID3D12CommandQueue) -> windows::core::Result<Worker> {
@@ -233,11 +299,17 @@ impl Worker {
             let list: ID3D12GraphicsCommandList =
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
             list.Close()?;
-            Ok(Worker { queue, allocator, list, fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? })
+            Ok(Worker {
+                queue,
+                allocator,
+                list,
+                fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                event: CreateEventW(None, false, false, None)?,
+            })
         }
     }
 
-    fn work(self) {
+    fn work(mut self) {
         let mut value = 0;
         loop {
             let mut jobs = Vec::new();
@@ -254,37 +326,123 @@ impl Worker {
                     jobs.push(job);
                 }
             }
-            value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
+            // A host copy that grew or was replaced since its footprints were
+            // made would be copied with the wrong pitches: it goes back to the
+            // lists, which make the staging it needs.
+            let (usable, stale): (Vec<Arc<Job>>, Vec<Arc<Job>>) =
+                jobs.into_iter().partition(|job| job.same_texture());
+            if !stale.is_empty() {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(
+                        textures = stale.len(),
+                        "a texture changed since its upload was planned ahead: the lists upload it"
+                    );
+                });
+                abandon(stale);
             }
-            finish(jobs);
+            if usable.is_empty() {
+                continue;
+            }
+            value += 1;
+            if let Err(e) = self.copy(&usable, value) {
+                tracing::warn!(
+                    error = %e,
+                    textures = usable.len(),
+                    mb = usable.iter().map(|job| job.staging.read as u64).sum::<u64>() >> 20,
+                    "uploads ahead did not run: the textures go back to the lists"
+                );
+                detail(&usable);
+                abandon(usable);
+                // A list whose `Close` was refused answers `E_INVALIDARG` at
+                // every `Reset` after it: one bad copy cost 3,000 failed
+                // submissions in a run before this.
+                self.recover();
+                continue;
+            }
+            finish(usable);
         }
     }
 
+    /// Makes a new allocator and list for the next batch: the ones of a
+    /// submission the card refused are not usable again.
+    fn recover(&mut self) -> bool {
+        let Some(host) = crate::host::host() else { return false };
+        // SAFETY: plain creation of this worker thread's own objects.
+        unsafe {
+            let allocator: ID3D12CommandAllocator = match host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY) {
+                Ok(allocator) => allocator,
+                Err(_) => return false,
+            };
+            let list: ID3D12GraphicsCommandList =
+                match host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None) {
+                    Ok(list) => list,
+                    Err(_) => return false,
+                };
+            if list.Close().is_err() {
+                return false;
+            }
+            self.allocator = allocator;
+            self.list = list;
+        }
+        true
+    }
+
     fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
+        /// Says which step the card refused, then passes the error on.
+        fn at(step: &'static str) -> impl Fn(windows::core::Error) -> windows::core::Error {
+            move |e| {
+                tracing::warn!(error = %e, step, "a step of the uploads ahead failed");
+                e
+            }
+        }
         for job in jobs {
             job.staging.refresh();
         }
         // SAFETY: this worker's allocator and list, whose last submission has
         // run; the jobs hold what the list names until after the wait.
         unsafe {
-            self.allocator.Reset()?;
-            self.list.Reset(&self.allocator, None)?;
+            self.allocator.Reset().map_err(at("allocator.Reset"))?;
+            self.list.Reset(&self.allocator, None).map_err(at("list.Reset"))?;
             for job in jobs {
                 job.record(&self.list);
             }
-            self.list.Close()?;
-            self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
-            self.queue.Signal(&self.fence, value)?;
-            // (Without an event: this waits.)
-            self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
+            self.list.Close().map_err(at("list.Close"))?;
+            let list = self.list.cast().map_err(at("list.cast"))?;
+            self.queue.ExecuteCommandLists(&[Some(list)]);
+            self.queue.Signal(&self.fence, value).map_err(at("queue.Signal"))?;
+            self.fence.SetEventOnCompletion(value, self.event).map_err(at("fence.SetEventOnCompletion"))?;
+            // Waited on a real event: a null handle need not block, and the next
+            // `Reset` would then run while this submission still holds them
+            // (`E_INVALIDARG` from the list, and copies that never ran).
+            let waited = WaitForSingleObject(self.event, INFINITE);
+            if waited != WAIT_OBJECT_0 {
+                return Err(at("WaitForSingleObject")(windows::core::Error::from_hresult(E_FAIL)));
+            }
         }
         Ok(())
     }
 }
 
+/// Whether a texture still has the description its footprints were made for:
+/// a host copy that grew or was replaced leaves the two disagreeing, and the
+/// card refuses a copy whose pitches came from another description.
+fn same_desc(was: &D3D12_RESOURCE_DESC, now: &D3D12_RESOURCE_DESC) -> bool {
+    was.Dimension == now.Dimension
+        && was.Width == now.Width
+        && was.Height == now.Height
+        && was.DepthOrArraySize == now.DepthOrArraySize
+        && was.MipLevels == now.MipLevels
+        && was.Format == now.Format
+}
+
 impl Job {
+    /// [`same_desc`] of the texture this job copies into.
+    fn same_texture(&self) -> bool {
+        // SAFETY: a live resource the job holds.
+        same_desc(&self.staging.desc, &unsafe { self.copy.texture.GetDesc() })
+    }
+
     /// # Safety
     /// `list` is an open copy list, and the job lives until it has run.
     unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
@@ -298,10 +456,10 @@ impl Job {
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above.
-                pResource: unsafe { std::mem::transmute_copy(&s.buffer) },
+                pResource: unsafe { std::mem::transmute_copy(s.upload_source()) },
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: s.base + footprint.Offset, ..*footprint },
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: s.upload_base() + footprint.Offset, ..*footprint },
                 },
             };
             // SAFETY: the caller's.
@@ -351,6 +509,63 @@ fn finish(jobs: Vec<Arc<Job>>) {
     crate::descriptor::host::flip_now();
 }
 
+/// Says once, in full, what the first batch the card refused was made of: every
+/// texture in it, the description its footprints were made from beside the
+/// one the texture has now, and where its bytes lie in the staging buffer.
+/// (`abandon` gives the rest back without a word per texture.)
+fn detail(jobs: &[Arc<Job>]) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::warn!(textures = jobs.len(), "the copy the card refused");
+        for (n, job) in jobs.iter().take(16).enumerate() {
+            // SAFETY: live resources the job holds.
+            let now = unsafe { job.copy.texture.GetDesc() };
+            let buffer = unsafe { job.staging.upload_source().GetDesc() }.Width;
+            tracing::warn!(
+                n,
+                width = now.Width,
+                height = now.Height,
+                depth = now.DepthOrArraySize,
+                mips = now.MipLevels,
+                format = now.Format.0,
+                was_width = job.staging.desc.Width,
+                was_mips = job.staging.desc.MipLevels,
+                was_format = job.staging.desc.Format.0,
+                first = job.staging.first,
+                level0 = job.staging.level0,
+                footprints = job.staging.footprints.len(),
+                bytes = job.staging.bytes,
+                base = job.staging.upload_base(),
+                buffer,
+                same = job.same_texture(),
+                "a texture of the refused copy"
+            );
+        }
+    });
+}
+
+/// The copies did not run: the textures go back to the lists, which upload them
+/// as they would have with the feature off, and the slots that waited for them
+/// stay at their stand-in (`texture_slot_show_ahead` puts it there), never on
+/// bytes that were not copied.
+fn abandon(jobs: Vec<Arc<Job>>) {
+    for job in &jobs {
+        // `LISTED`: nothing is on its way here any more, and no new job is taken
+        // for it, so the list's own upload brings it — the state [`claim`] leaves
+        // a texture the lists already have.
+        let _ = job.copy.ahead.compare_exchange(PENDING, LISTED, Relaxed, Relaxed);
+        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+    }
+    {
+        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
+        IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
+        LANDED.notify_all();
+    }
+    // The jobs' `then` callbacks (a slot's flip) go with them: a flip queued for
+    // a copy that never ran would show texels that were never written.
+}
+
 /// Whether `resource`'s host copy was filled here: no list still brings what
 /// it shows.
 pub(crate) fn there(resource: This) -> bool {
@@ -366,11 +581,16 @@ pub(crate) fn fresh() -> AtomicU8 {
 mod tests {
     use super::*;
 
+    /// These tests share the module's statics (`BYTES`, `ON_THEIR_WAY`); one at
+    /// a time keeps their counts their own.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// The texels of a placed texture arrive by the copy queue, all levels of
     /// them, and what waits for them is called then; a second asking finds the
     /// first on its way, and a later one is the list's.
     #[test]
     fn a_placed_texture_is_filled_ahead_of_the_lists() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         let Some(host) = crate::host::host() else { return };
         // 256x256 BC7, nine levels.
@@ -448,6 +668,7 @@ mod tests {
 
     #[test]
     fn drain_waits_until_then_callbacks_have_run() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         use std::sync::atomic::AtomicBool;
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         let Some(_host) = crate::host::host() else { return };
@@ -471,5 +692,86 @@ mod tests {
         assert!(drain() >= 1);
         assert!(ran.load(std::sync::atomic::Ordering::Acquire), "job.then callback must run before drain() returns");
         assert_eq!(drain(), 0);
+    }
+
+    /// A copy the driver refuses does not count as an upload: the texture goes
+    /// back to the lists, its bytes are given back, and the slot is never told
+    /// to show it.
+    #[test]
+    fn a_copy_that_does_not_run_is_given_back_to_the_lists() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        use std::sync::atomic::AtomicBool;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let Some(_host) = crate::host::host() else { return };
+        let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: memory of our own that stays for the test.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        // SAFETY: as above.
+        unsafe { std::ptr::write_bytes(at, 0x5a, whole) };
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        crate::resource::want_level(texture, 0);
+        let copy = crate::resource::host_copy(texture).unwrap();
+        if !crate::pool::fresh(&copy.texture) {
+            return;
+        }
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
+        let reserved = job.staging.read as u64;
+        let bytes = BYTES.load(Relaxed);
+        assert!(bytes >= reserved, "the job's bytes are on their way");
+        let shown = Arc::new(AtomicBool::new(false));
+        let flag = shown.clone();
+        job.then(move || flag.store(true, std::sync::atomic::Ordering::Release));
+        abandon(vec![job.clone()]);
+        // Not uploaded, so no list may be told it is there; the slot's flip never runs.
+        assert!(!shown.load(std::sync::atomic::Ordering::Acquire), "a flip must not run for a copy that did not");
+        assert!(!there(texture), "bytes that were not copied are not there");
+        assert_eq!(copy.ahead.load(Relaxed), LISTED, "the lists bring it, as with the feature off");
+        assert_eq!(BYTES.load(Relaxed), bytes - reserved, "the reservation is given back");
+        assert_eq!(IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire), 0, "no list waits for it");
+        // And it is not taken again: the list's upload shows it in its own time.
+        assert!(claim(texture, 0, u64::MAX).is_none());
+        assert_eq!(drain(), 0);
+    }
+
+    /// A texture that grew or was replaced under its staging buffer is not the
+    /// one the footprints were made for: the pitches would be those of another
+    /// description, which the card refuses.
+    #[test]
+    fn a_texture_that_changed_is_not_the_one_the_footprints_were_made_for() {
+        let was = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 9,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(71),
+            ..Default::default()
+        };
+        assert!(same_desc(&was, &was), "the same texture");
+        // Grown to more levels.
+        assert!(!same_desc(&was, &D3D12_RESOURCE_DESC { MipLevels: 10, ..was }));
+        // Replaced by one of another size, another format, another shape.
+        assert!(!same_desc(&was, &D3D12_RESOURCE_DESC { Width: 128, ..was }));
+        assert!(!same_desc(&was, &D3D12_RESOURCE_DESC { Height: 128, ..was }));
+        assert!(!same_desc(&was, &D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..was }));
+        assert!(
+            !same_desc(&was, &D3D12_RESOURCE_DESC { Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(80), ..was }),
+            "BC5 where the pitches came from BC1"
+        );
+        assert!(!same_desc(&was, &D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..was }));
+    }
+
+    /// A worker whose submission the card refused is given new objects: those
+    /// of a refused submission answer `E_INVALIDARG` at every reset after it,
+    /// which cost thousands of failed submissions in one run.
+    #[test]
+    fn a_worker_that_refused_a_submission_gets_new_objects() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(host) = crate::host::host() else { return };
+        let Some(queue) = workers() else { return };
+        let mut worker = Worker::new(&host.device, queue.clone()).expect("a worker");
+        assert!(worker.recover(), "new objects for the next batch");
+        assert!(worker.copy(&[], 1).is_ok(), "the new list runs an empty submission");
     }
 }

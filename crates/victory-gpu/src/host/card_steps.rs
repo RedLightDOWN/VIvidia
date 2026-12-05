@@ -107,7 +107,7 @@ fn placed_order() -> bool {
 /// done on the card out of the bytes the copy reads (`VICTORY_PLACED_READS=1`; off: the
 /// submission is refused for it, [`BEHIND_PLACED`], and waits until the flights have landed).
 ///
-/// In the boat cutscene of the opening this was the one reason submissions were refused for:
+/// In exterior water streaming runs this was the primary reason submissions were refused:
 /// 0.2 to 0.5 of them a frame, each a wait of about 30 ms for the card, 9 to 14 ms of every
 /// frame of the submitting thread (runs v2q and cloud4, 2026-11-27, RTX 4070 SUPER: 37.9 ms a
 /// frame where the title asks for 33.3).

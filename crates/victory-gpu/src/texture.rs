@@ -60,6 +60,9 @@ pub(crate) struct Staging {
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     layout: victory_formats::texture::Layout,
+    /// The texture these footprints were made from: a copy into a texture that
+    /// no longer matches it (grown, replaced) is refused by the card.
+    desc: D3D12_RESOURCE_DESC,
     /// Mips per array slice, of the title's texture.
     mips: u32,
     /// The first of them that is read and uploaded
@@ -139,7 +142,7 @@ struct Last {
 ///
 /// Every single-level linear R8 texture counts as such a plane (a video's
 /// frames are), and each list that used one filled an upload buffer with all
-/// of it when it was submitted, changed or not: in foxhound's profile of run
+/// of it when it was submitted, changed or not: in RTX profiling of run
 /// opt3-prof2 a fifth of the submitting thread's samples were `fill_plane`,
 /// and the frame line had 19 ms and 25 MB of textures a frame.
 fn plane_same() -> bool {
@@ -1189,17 +1192,8 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
 /// staging buffer was changed then, as before; bakes and movie planes keep
 /// that either way).
 ///
-/// Ported from Belobug/VIctory-Belobug-AMD 5d6bd84 ("Upload title textures
-/// in submission prelude to fix frame-order & flickering"), where it is the
-/// only way. Recorded when the list samples a texture, an upload is left out
-/// if the staging buffer held what the host copy holds at that moment; the
-/// check at submission may then find the memory changed and detile it, and
-/// only the next list that samples the texture uploads that: a frame late
-/// when every list of the frame was recorded before the check (a ring of
-/// video buffers then shows an old picture, a texture streamed in shows the
-/// last one for a frame). Decided at submission, the copy takes what the
-/// check found, in the submission that samples it. A candidate of the
-/// flicker at scene loads (analysis 6.12).
+/// Uploads changed title textures during submission prelude so that the
+/// upload agrees with the frame that samples it (reducing scene-load flicker).
 pub(crate) fn prelude_uploads() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_UPLOADS").is_some_and(|v| v == "1"))
@@ -1209,7 +1203,7 @@ pub(crate) fn prelude_uploads() -> bool {
 /// a host texture ([`PreludeUpload::finish_refresh`]): `Some(first upload)`
 /// when it was never uploaded or its staging buffer was detiled since the
 /// last upload; `None` when the host texture holds what the staging buffer
-/// holds. (Ported from Belobug/VIctory-Belobug-AMD 5d6bd84.)
+/// holds.
 fn claim_upload(uploaded: &std::sync::atomic::AtomicBool, dirty: &std::sync::atomic::AtomicBool) -> Option<bool> {
     use std::sync::atomic::Ordering::AcqRel;
     let was_uploaded = uploaded.swap(true, AcqRel);
@@ -1219,9 +1213,7 @@ fn claim_upload(uploaded: &std::sync::atomic::AtomicBool, dirty: &std::sync::ato
 
 /// A title texture a list samples, its upload decided at the list's
 /// submission ([`prelude_uploads`]): its staging buffer, its host copy (both
-/// held by the list until it is reset), and its levels on demand. (Ported
-/// from Belobug/VIctory-Belobug-AMD 5d6bd84, without its texture store's
-/// prefill, which this tree does not have.)
+/// held by the list until it is reset), and its levels on demand.
 #[derive(Clone)]
 pub(crate) struct PreludeUpload {
     staging: Arc<Staging>,
@@ -2582,6 +2574,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         footprints,
         rows,
         layout,
+        desc: d,
         mips,
         first,
         level0,
@@ -2743,7 +2736,7 @@ mod title_memory_tests {
     }
 }
 
-/// [`claim_upload`] (ported from Belobug/VIctory-Belobug-AMD 5d6bd84).
+/// [`claim_upload`] regression tests.
 #[cfg(test)]
 mod prelude_upload_tests {
     use super::claim_upload;

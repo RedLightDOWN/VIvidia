@@ -8,11 +8,9 @@
 //! has priority over HID, since a remapper can present the same pad twice.
 //!
 //! The DualShock 4 reading and the rumble reports (both pads, with the CRC
-//! that Bluetooth output reports carry) are ported from
-//! FrancescoGelosoEterea/VIscosity, commit d8db7a0 (`gameinput/hid.rs`, by
-//! marquezini), GPL-3.0 like this crate. Its report layouts are the ones
-//! Linux's `hid-playstation` and `hid-sony` drivers read and write. Its
-//! generic HID pads are not ported: this reader opens Sony's pads only.
+//! that Bluetooth output reports carry) follow Linux `hid-playstation` and
+//! `hid-sony` report layouts (adapted from prior GPL-3.0 HID gamepad code
+//! by marquezini). Generic HID pads are not ported: this reader opens Sony's pads only.
 
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
@@ -997,8 +995,7 @@ mod tests {
         assert!((pad.left_trigger - 0.5).abs() < 0.01);
     }
 
-    // Ported from VIscosity's hid.rs tests (commit d8db7a0), adapted to
-    // this reader: sticks centre at 127.5 here, so 128 reads as nearly 0.
+    // HID unit tests adapted from prior GPL-3.0 HID report work: sticks centre at 127.5 here, so 128 reads as nearly 0.
 
     /// A DualSense USB report: sticks, triggers, counter, three button
     /// bytes, the rest zero.

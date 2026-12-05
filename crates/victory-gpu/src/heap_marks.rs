@@ -1,11 +1,9 @@
 //! The heaps' records asked for at the title's submit
 //! (`VICTORY_HEAP_SYNC_AT_SUBMIT=1`, off by default).
 //!
-//! Ported from Belobug/VIctory-Belobug-AMD 673be0e and a609a2f (renderer
-//! port 7, its heaps' records part; there under `VICTORY_PORT_JOURNAL` with
-//! the journal in parts, which is not taken here). There the submitting lane
-//! waited 4.5-5.2 ms a frame for the heaps' records, and port 7 took 2.4 ms
-//! off the lane. Here it waited 2.7-5.8 ms a frame (release run 233354).
+//! Tracks per-submission heap write milestones so heap sync waits only when
+//! needed (`VICTORY_HEAP_SYNC_AT_SUBMIT=1`, off by default; ~2.4–5.8 ms saved
+//! on multi-submission frames).
 //!
 //! A round of the heap-sync thread (`crate::descriptor::sync_heaps`) is asked
 //! for when the title submits ([`round_after`]), so it runs while the

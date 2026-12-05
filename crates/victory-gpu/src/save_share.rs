@@ -35,10 +35,17 @@ fn is_settings(name: &str) -> bool {
 }
 
 /// Inside `saves`: the folder of the one player (`{:016X}` of the HLE's XUID), then the
-/// title's (`<scid>`), then the save containers (`<name>~<16 hex digits>`). Zips shared by
-/// hand often start at one of these instead of at `saves` (one did, 2026-11-28).
+/// title's SCID (`<scid>` UUID), then the save containers (`<name>~<16 hex digits>`). Zips shared
+/// by hand often start at one of these instead of at `saves`.
 const USER: &str = "0009000000000001";
-const SCID: &str = "00000000-0000-0000-0000-00007952987a";
+const DEFAULT_SCID: &str = "00000000-0000-0000-0000-000000000000";
+
+fn is_scid(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() == 36
+        && [8, 13, 18, 23].iter().all(|&i| b[i] == b'-')
+        && b.iter().enumerate().all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
 
 fn is_container(name: &str) -> bool {
     name.split_once('~').is_some_and(|(kind, id)| {
@@ -46,19 +53,31 @@ fn is_container(name: &str) -> bool {
     })
 }
 
+fn detected_scid(data: &Path) -> Option<String> {
+    let mut dirs: Vec<String> = std::fs::read_dir(data.join(NEEDED).join(USER))
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| is_scid(name))
+        .collect();
+    dirs.sort();
+    dirs.into_iter().next()
+}
+
 /// Where a zip that starts inside `saves` puts the entry `parts`, if it does.
-fn inside_saves(parts: &[&str]) -> Option<PathBuf> {
+fn inside_saves(parts: &[&str], fallback_scid: &str) -> Option<PathBuf> {
     let found = |is: &dyn Fn(&str) -> bool| parts.iter().take(3).position(|p| is(p));
     let mut to = PathBuf::from(NEEDED);
     let at = if let Some(at) = found(&|p| p.eq_ignore_ascii_case(USER)) {
         at
-    } else if let Some(at) = found(&|p| p.eq_ignore_ascii_case(SCID)) {
+    } else if let Some(at) = found(&is_scid) {
         to.push(USER);
         at
     } else {
         let at = found(&is_container)?;
         to.push(USER);
-        to.push(SCID);
+        to.push(fallback_scid);
         at
     };
     Some(to.join(parts[at..].iter().collect::<PathBuf>()))
@@ -271,7 +290,7 @@ fn gather(dir: &Path, prefix: &str, out: &mut Vec<zip::Entry>) -> io::Result<()>
 /// Where an entry of a zip goes in `<data>\<title id>`: `saves/...` or
 /// `storage/...`, with at most one folder around them. `None`: not part of
 /// a save (a readme, say). A name that could reach out of the folder is refused.
-fn place(name: &str) -> io::Result<Option<PathBuf>> {
+fn place(name: &str, fallback_scid: &str) -> io::Result<Option<PathBuf>> {
     let parts: Vec<&str> = name.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
     for p in &parts {
         if *p == ".." || p.chars().any(|c| c.is_control() || r#"<>:"|?*"#.contains(c)) || p.ends_with([' ', '.']) {
@@ -284,7 +303,7 @@ fn place(name: &str) -> io::Result<Option<PathBuf>> {
     }
     match parts.iter().take(2).position(|p| PARTS.iter().any(|k| p.eq_ignore_ascii_case(k))) {
         Some(at) => Ok(Some(parts[at..].iter().collect::<PathBuf>())),
-        None => Ok(inside_saves(&parts)),
+        None => Ok(inside_saves(&parts, fallback_scid)),
     }
 }
 
@@ -356,10 +375,10 @@ fn copy_dir(from: &Path, to: &Path, settings: bool) -> io::Result<()> {
 }
 
 /// Unpacks the save in the zip `bytes` into `to`. Nothing is written unless the whole zip reads.
-fn unzip(bytes: &[u8], to: &Path) -> io::Result<()> {
+fn unzip(bytes: &[u8], to: &Path, fallback_scid: &str) -> io::Result<()> {
     let mut placed = Vec::new();
     for (name, data) in zip::read(bytes)? {
-        if let Some(at) = place(&name)? {
+        if let Some(at) = place(&name, fallback_scid)? {
             placed.push((name.ends_with('/'), at, data));
         }
     }
@@ -388,8 +407,9 @@ pub fn stage(data: &Path, share: &Path, name: &str) -> io::Result<()> {
     if pending.exists() {
         std::fs::remove_dir_all(&pending)?;
     }
+    let fallback_scid = detected_scid(data).unwrap_or_else(|| DEFAULT_SCID.to_owned());
     let done = if from.is_file() {
-        std::fs::read(&from).and_then(|bytes| unzip(&bytes, &pending))
+        std::fs::read(&from).and_then(|bytes| unzip(&bytes, &pending, &fallback_scid))
     } else if from.join(NEEDED).is_dir() {
         PARTS.iter().filter(|p| from.join(p).is_dir()).try_for_each(|p| copy_dir(&from.join(p), &pending.join(p), false))
     } else {
@@ -511,7 +531,7 @@ mod tests {
         std::fs::read_to_string(path).unwrap_or_default()
     }
 
-    const SLOT: &str = "saves/0009000000000001/00000000-0000-0000-0000-00007952987a/Player~333dc56ddffd8ea0/v34/0";
+    const SLOT: &str = "saves/0009000000000001/00000000-0000-0000-0000-000011112222/Player~333dc56ddffd8ea0/v34/0";
 
     #[test]
     fn an_exported_zip_imports_on_another_pc_and_the_old_save_is_kept() {
@@ -595,7 +615,7 @@ mod tests {
         let t = (0, 0);
         let slot = SLOT.strip_prefix("saves/").unwrap();
         let from_scid = slot.strip_prefix("0009000000000001/").unwrap();
-        let from_container = from_scid.strip_prefix("00000000-0000-0000-0000-00007952987a/").unwrap();
+        let from_container = from_scid.strip_prefix("00000000-0000-0000-0000-000011112222/").unwrap();
         // Zipped from the player's folder (as one shared save was), from the title's, from the
         // containers themselves, and inside another folder of the zip's own.
         for (n, name) in [slot.to_owned(), from_scid.to_owned(), from_container.to_owned(), format!("mine/{slot}")].iter().enumerate() {
@@ -622,7 +642,7 @@ mod tests {
     #[test]
     fn the_game_settings_are_never_shared_and_the_players_own_are_kept() {
         let (mine, theirs, share) = (folder("set-mine"), folder("set-theirs"), folder("set-share"));
-        let user = "saves/0009000000000001/00000000-0000-0000-0000-00007952987a";
+        let user = "saves/0009000000000001/00000000-0000-0000-0000-000011112222";
         let settings = format!("{user}/SettingsProfileSettings~0b4e25fca06268d0/v5/0");
         put(&mine.join(SLOT), "my progress");
         put(&mine.join(&settings), "my settings");

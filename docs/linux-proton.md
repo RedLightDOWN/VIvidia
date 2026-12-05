@@ -32,14 +32,14 @@ The program is then at
 
 ## Running
 
-Use your own dump. Change the three paths to yours:
+Point to a user-supplied executable located outside this repository. Change the three paths to yours:
 
 ```sh
 env GAMEID=umu-default \
     WINEPREFIX="$HOME/Games/victory-prefix" \
     PROTONPATH="$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" \
     umu-run /path/to/victory.exe \
-    play /path/to/dump/game_scarlett_master.exe --dlss off --no-framegen-ready
+    play /path/to/external/title.exe --dlss off --no-framegen-ready
 ```
 
 Logs are in the prefix, under

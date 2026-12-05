@@ -1,6 +1,6 @@
 [package]
 name = "victory-game"
-description = "Everything specific to the title: its containers, build identities, patches."
+description = "Optional container readers (e.g. SGD5 shader bundles) and build-hash registry."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1500,8 +1500,7 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 }
 
 /// A title texture held alive by an owned reference ([`alias_of`]); the
-/// reference is let go when this is dropped. Fork PR #1336 (CwWwWwW,
-/// f8fab6fb), as carried in CuteBooty/victory-8gb.
+/// reference is released when dropped.
 #[cfg(windows)]
 pub(crate) struct Held(This);
 

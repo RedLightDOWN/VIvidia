@@ -1291,14 +1291,11 @@ extern "system" fn copy_texture_region(
         // The first copy into a texture of the title's: what it does not
         // write is zeros, as in a texture that was an allocation of its own
         // (`VICTORY_COPY_OVER_TITLE=title`: what title memory holds, which
-        // may be another texture's: specks on the waitress's forehead were
-        // left in run n04). (The host
-        // copy is cut from a block and held whatever lay there, and no
-        // upload is made once a copy wrote it: the atlas the title copies
-        // its baked decorations into, a 2048x2048 BC3 texture of which a
-        // bake writes 256x256 at most, was drawn over a character's face
-        // with other textures' bytes wherever nothing was baked, runs n01 and
-        // textures-1.)
+        // may be another texture's: stale texture specks were left on
+        // decorated meshes in run n04). (The host copy is cut from a block
+        // and held whatever lay there, and no upload is made once a copy wrote it:
+        // a 2048x2048 BC3 decoration atlas of which a bake writes 256x256 at most
+        // sampled stale unbaked bytes over character meshes, runs n01 and textures-1.)
         static OVER: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
         let over = *OVER.get_or_init(|| match std::env::var("VICTORY_COPY_OVER_TITLE").as_deref() {
             Ok("0") => 0,

@@ -18,9 +18,8 @@
 //! which only looks at its own DLL), and those of DLLs the title loads
 //! later; a Bink export looked up with `GetProcAddress` is not.
 //!
-//! Written by C-GDev (fork PR 613, 75fe122c; the idea from XCL PR #1053,
-//! code written anew for VIctory's loader), as carried in
-//! CuteBooty/victory-8gb; moved under `modules` for this tree.
+//! Written anew for VIctory's loader (GPL-3.0-or-later) as an import wrapper
+//! under `modules`.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;

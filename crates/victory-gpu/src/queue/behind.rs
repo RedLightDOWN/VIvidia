@@ -1,13 +1,9 @@
 //! Submissions prepared and sent by a thread of ours, in order, instead of by
 //! the thread of the title that submits them (`VICTORY_ASYNC_SUBMIT=1`).
 //!
-//! The idea and the argument are fxceless/victory-fork's, commit f85101b6
-//! (GPL-3.0-or-later, as this): a profile had the title's render thread inside
-//! `queue::execute` for 202 of 292 ms of a frame while its recording threads
-//! and the card stood idle, and the title does nothing with the result of that
-//! work: it only has to be done before the lists run, in order. (Here, at
-//! 77-79 ms a frame: 58 ms of it in the submit calls, the card idle for 37 ms
-//! behind them.) What differs from that commit: one line for all queues, kept
+//! Adapted from prior GPL-3.0-or-later async queue submission design:
+//! a profile showed the title render thread waiting inside `queue::execute` for
+//! 202 of 292 ms while recording threads and the GPU sat idle. Here one ordered
 //! in the order of the title's calls; the present stands in it too; nobody but
 //! our thread runs what is in it.
 //!
@@ -1069,11 +1065,9 @@ mod tests {
         static MARKS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    /// (Ported from Belobug/VIctory-Belobug-AMD 673be0e.) A submission is
-    /// done with the mark taken when it was put in the line, or, behind a
-    /// wait of its queue, at least the one taken when that wait went (what
-    /// is behind a wait may be written only before it is met); one taken
-    /// along with others, the highest of all.
+    /// A submission is done with the mark taken when queued, or behind a queue
+    /// wait at least the mark taken when that wait elapsed; combined waits take
+    /// the highest mark.
     #[test]
     fn a_submission_needs_what_was_written_before_it_and_its_queues_waits() {
         let lane = Lane::new();

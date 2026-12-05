@@ -1,8 +1,7 @@
-//! The title's frame rate (`VICTORY_FRAME_INTERVAL_MS`, off without it): the
-//! rate the game asks for is a setting of its own, and two
-//! places in its code are changed at load to read another.
+//! Console frame-rate override (`VICTORY_FRAME_INTERVAL_MS`, off without it):
+//! patches the executable's internal frame-interval sites verified by hash before applying.
 //!
-//! What the title does (game_scarlett_master.exe 1.0.2.1, image offsets):
+//! Layout modeled on target Series X/S binary offsets:
 //!
 //! - Its graphics settings hold a frame rate (+0x210 of the settings object,
 //!   30 on Series X). Two functions that apply the settings, +0x1e0fb30 and
@@ -112,7 +111,7 @@ pub enum Kind {
     SimRate,
 }
 
-/// The three reads (game_scarlett_master.exe 1.0.2.1, image offsets).
+/// Verified patch target sites (BLAKE3 checked against original bytes at runtime).
 pub const SITES: [Site; 3] = [
     // +0x1e0fb30: mov eax, [rdi+210h] ... mov [+0x98f84ac], eax
     Site {

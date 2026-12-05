@@ -1,20 +1,15 @@
 //! The water light's tile lists on a host of 32-lane waves: one list slot a lane.
 //!
-//! `water_shading:CS_TransmissionVolumetrics_GenerateTiles` (the title, 1.0.2.1) puts every water
-//! tile into one of two lists: tiles without lamps from the front, tiles with lamps from the
-//! back. The console takes the slots for a whole 64-lane wave at once: the wave's first lane
-//! adds the wave's count to the list's counter, and every lane's slot is that lane's rank
-//! among the wave's lanes on top of what the counter held. Run as two host waves, the rank of
-//! a lane of the second half needs the first half's lane mask, exchanged through group memory.
-//! On 32-lane hosts the second half's tiles overwrote slots of the first half: those tiles got
-//! no light that frame and open water appeared black/dark in 16x16 blocks.
+//! Water light tile list emission on 32-lane hosts: one list slot per lane.
 //!
-//! Here every lane of the list takes its own slot: it adds 1 to the counter and its slot is
-//! what the counter held. Slots are still each given once and the counters end the same; only
-//! the order within a list differs, which nothing reads.
+//! `water_shading:CS_TransmissionVolumetrics_GenerateTiles` appends water tiles
+//! into front/back lists. On 64-lane console hardware, lane 0 adds the wave
+//! popcount once; split across two 32-lane waves on host GPUs without shared
+//! wave exchange, the second wave overwrote slots from the first wave and
+//! produced dark 16x16 blocks.
 //!
-//! Ported from HotScarlett (`088c2d3`) / fxceless (`cd93552`), after xss3009's fix.
-//! `VICTORY_WATER_TILE_SLOTS=0`: leave the program as it is.
+//! Adapted from prior GPL-3.0-or-later contributor slot serialization work.
+//! `VICTORY_WATER_TILE_SLOTS=0`: leave the program unpatched.
 
 use crate::native::{HwStage, NativeProgram};
 

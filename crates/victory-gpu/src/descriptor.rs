@@ -328,8 +328,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
 
 /// [`begin_sync_heaps`] for a submission that needs round `mark` (one that
 /// began after what it reads was written, `crate::heap_marks`): asked for if
-/// it has not been. 0: as [`begin_sync_heaps`]. Ported from
-/// Belobug/VIctory-Belobug-AMD 673be0e and a609a2f.
+/// it has not been. 0: as [`begin_sync_heaps`].
 #[cfg(windows)]
 pub(crate) fn begin_sync_heaps_after(mark: u64) -> SyncedHeaps {
     if mark == 0 || !sync_aside() {
@@ -646,10 +645,9 @@ static SYNC_SHORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// a time (`VICTORY_SYNC_IN_PLACE=1`; off by default: into a copy of the page
 /// first, through the kernel, then compared, as before).
 ///
-/// Ported from Belobug/VIctory-Belobug-AMD 15ab94e (measured there: the copy
-/// and the compare were each a pass over all of the page, 7.4 and 5.3 ms a
-/// frame of the six threads for 35 MB, run heapsync-ab1; on by default there
-/// since 8822ed4). Here the round's "reading and comparing" was 2.6-3.1 ms a
+/// Prior open-source measurement showed copying and comparing separately took
+/// 7.4 and 5.3 ms a frame across six threads for 35 MB (run heapsync-ab1). Here
+/// the round's "reading and comparing" was 2.6-3.1 ms a
 /// frame (release run 233354), and the submitting thread waits for the
 /// round. A page the title unmaps meanwhile fails where the copy failed; the
 /// records before the place are taken as they were read.
@@ -704,10 +702,8 @@ const SYNC_AT_A_TIME_FINE: usize = 64;
 /// (`VICTORY_SYNC_FINE=1`: [`SYNC_PAGES_FINE`] and [`SYNC_AT_A_TIME_FINE`];
 /// off by default: [`SYNC_PAGES`] and [`SYNC_AT_A_TIME`], as before).
 ///
-/// Ported from Belobug/VIctory-Belobug-AMD a284ca7: a round for a submission
-/// finds a dozen pages or so; by eight a job that was two jobs, on two of the
-/// six threads, while the submission waited for the round (2 to 3.4 ms at a
-/// time, their run city4).
+/// Off by default: [`SYNC_PAGES`] and [`SYNC_AT_A_TIME`] chunk sizes batch
+/// dirty-heap sync across fewer worker jobs (measured 2 to 3.4 ms/submission).
 #[cfg(windows)]
 fn sync_jobs() -> (usize, usize) {
     #[cfg(feature = "diagnostics")]
@@ -1849,8 +1845,8 @@ fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) 
     }
     // A buffer view of a buffer: its first element into its address
     // (`VICTORY_PLACED_FOLD=1`; off by default). With it on, characters'
-    // clothing and caps changed to other variants of theirs for single frames
-    // in cutscenes (the boat ride, RTX 5070, 2026-11-27): views the title
+    // meshes swapped variants briefly during streaming transitions (RTX 5070):
+    // disjoint views were folded together. `VICTORY_PLACED_NORMAL=0` (no
     // keeps apart were taken for one. `VICTORY_PLACED_NORMAL=0` (no
     // clearing either) had it gone too; the clearing above alone was our
     // own before this merge, and keeps the shapes from leaking.

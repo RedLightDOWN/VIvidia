@@ -189,9 +189,8 @@ fn early_budgets() -> (u64, u64) {
 /// written or mapped a frame or two later, by when the rest of it has
 /// landed, and at one uploaded whole a few frames later again, for a title
 /// that fills memory unnoticed: a bake in between took the bytes from before
-/// (another texture's), and what it bakes stays: coloured specks all over
-/// the waitress's face for the whole diner scene (run n01), none in other
-/// runs. So the pass ahead of a bake takes those slots too, and its uploads
+/// (another texture's), leaving permanent coloured specks over baked skin
+/// regions (run n01), none otherwise. So the pass ahead of a bake takes those slots too, and its uploads
 /// wait for title memory that is being remapped (`crate::texture` `BAKING`).
 fn bake_exact() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3905,7 +3904,7 @@ impl State {
         // are of transparent surfaces (glass, foam, wakes on water) and the
         // depth read is the opaque one behind them; outdoors on water that is
         // the bottom, the reflected direction is wrong and the estimate dark
-        // (play session 2026-11-27: dark patches on the water around a boat).
+        // (dark patches on open water in early runs).
         // On again by default (2026-11-27): those dark patches were water tiles the tile
         // list had dropped (`VICTORY_LOOPS_WAVE`), not this; without it glass in a dark room
         // mirrors the bright sky (run fix2, spectacles 75 s into the opening). `=0`: off.
@@ -5113,8 +5112,7 @@ impl State {
     /// in output pixels, but some screens project it against the legacy
     /// 3840x2160 canvas; for that draw the viewport is the canvas, so that
     /// the projection lands on the 2560x1440 target. The scissor and target
-    /// stay 1440p. From DexNom's fork (`State::native_frontend_viewport`,
-    /// GPL-3.0-or-later).
+    /// stay 1440p (adapted from prior GPL-3.0-or-later `native_frontend_viewport` work).
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ENABLED.get_or_init(|| std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1"))
@@ -5666,10 +5664,9 @@ fn unsettle_indirect(list: &HostList) {
     }
 }
 
-/// `DispatchX`: the counts are threads (the console's dispatch initiator bit
-/// "use thread dimensions"; DexNom/VIctory bc3cd4b0). Taken for groups, a
-/// rehydration stage of the structure builder ran up to 64 times its threads
-/// and stored over the structures after its own (runs light-1 to light-9).
+/// `DispatchX`: counts represent threads ("use thread dimensions" initiator bit).
+/// Taken for groups, a BVH rehydration stage ran up to 64x its threads and
+/// overwrote adjacent structures (`runs light-1 to light-9`).
 const THREAD_DIMENSIONS: u32 = 0x20;
 
 /// `VICTORY_THREAD_DIMENSIONS=0`: such counts are taken for groups, as before.
@@ -6151,8 +6148,8 @@ static PASS_FRAME_NANOS: AtomicU64 = AtomicU64::new(0);
 /// world it took 2.2-2.7 s of each 5 seconds in the stretches with frames
 /// over 50 ms (3,000 uploads a second, every one through a staging buffer
 /// made for it and detiled whole), 0.6-0.9 s in calm ones. With 8 ms (RTX
-/// 4090, Ryzen 9 7950X3D, DLSS Quality, no frame cap, the walking route
-/// through the first boat mission) the mean went from 39.4 to 47.0 fps.
+/// 4090, Ryzen 9 7950X3D, DLSS Quality, no frame cap, exterior streaming benchmark)
+/// the mean went from 39.4 to 47.0 fps.
 /// What changes for the picture: a texture picked by index may show a frame
 /// or more later in such a burst (its slot shows what it showed until then,
 /// `VICTORY_SHOW_NEW_LATER`).

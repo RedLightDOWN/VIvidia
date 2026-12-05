@@ -250,9 +250,8 @@ fn card_limits() -> (u64, u64) {
             env_mb("VICTORY_CARD_BUFFERS_MIN_MB"),
             env_mb("VICTORY_CARD_BUFFERS_MB"),
         );
-        // `VICTORY_CARD_BUFFERS_MIN_KB` (after fxceless c36971b2) says the
-        // least size in KiB, so that it can go under 1 MiB: 64 is every title
-        // buffer. Copies under 1 MiB are nearly all there are and few bytes;
+        // `VICTORY_CARD_BUFFERS_MIN_KB` sets the minimum buffer size in KiB:
+        // 64 matches virtually all small allocations whose per-load PCIe traffic would stall.
         // in the PC's memory every load, store and atomic a shader does on
         // them crosses the bus.
         if let Some(kib) = std::env::var("VICTORY_CARD_BUFFERS_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok())
@@ -1594,7 +1593,7 @@ static HOT_US: AtomicU64 = AtomicU64::new(u64::MAX);
 ///
 /// Measured in the title with `1` (the helpers woken at each submission's
 /// start, back asleep soon after; RTX 4090, Ryzen 9 7950X3D, DLSS Quality,
-/// the walking route through the first boat mission at the 30 fps cap): the
+/// Measured on an exterior streaming route at the 30 fps cap): the
 /// longest frame walking went from 525 to 145 ms, 29.1 to 29.3 fps. Longer
 /// values keep cores spinning: in `wide_tests::pass_overhead` 2000 (with the
 /// submitting thread also waiting awake at the join) cut a pass's cost
@@ -3340,8 +3339,7 @@ mod piece_tests {
 /// at `written` alone, so a page of a range shaders may be writing that the
 /// copy never took, and the title had not written lately, was neither
 /// merged nor a reason to settle; the refresh leaves such ranges alone, and
-/// shaders read zeros there (fxceless/victory-fork#206: missing geometry
-/// with `VICTORY_LATE_WAIT`/`VICTORY_RELAY`).
+/// shaders read zeros there (missing geometry under `VICTORY_LATE_WAIT`/`VICTORY_RELAY`).
 fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
     (a / PAGE..e.div_ceil(PAGE))
         .filter(|&page| page >= base)
@@ -5467,8 +5465,8 @@ impl Shadow {
 
     /// The bytes of the copy the card's hashes cover: the title buffer's own,
     /// rounded up to the hash's 16-byte step. The card's buffer is the title
-    /// buffer rounded up to 64 KiB, of which a title buffer of 288 bytes can
-    /// give nothing back but those (after fxceless c36971b2).
+    /// buffer rounded up to 64 KiB, of which a title buffer of 288 bytes only
+    /// reports the title-visible byte span.
     /// `VICTORY_CARD_HASH_LEN=0`: the whole buffer.
     pub(crate) fn card_hash_size(&self) -> u64 {
         static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

@@ -700,7 +700,7 @@ fn emit_once(
         // Both archived kernels use one logical wave per group and have
         // validated wave32 PSOs on RTX. Explicit policy wins.
         // The volumetric light's two tiled programs (`CS_TransmissionVolumetrics_Tiled`
-        // and `_Tiled_LocalLights`, the game, build 1.0.2.1) are of that shape too: groups of 64,
+        // and `_Tiled_LocalLights`) are of that shape too: groups of 64,
         // an LDS read and write in one lane-branch region, so no other form translates
         // them on 32-lane hosts and their dispatches were dropped (no volumetric light
         // or fog on NVIDIA). Widened, they translate (4 and 7 branches taken wave-wide).
@@ -974,8 +974,8 @@ fn widen(
 /// The title's wave64 compute programs whose LDS use keeps them from a 32-lane host unless the
 /// per-lane branches around that use are taken wave-wide ([`widen`]).
 ///
-/// These are 20 of the 22 `victory shaders` refused for "no wave32 lowering" on a 32-lane host
-/// (build 1.0.2.1, 2026-11-28): GPU particles emitted from dynamic and skinned models
+/// These cover 20 of the 22 compute shaders previously rejected for "no wave32 lowering"
+/// on 32-lane hosts: GPU particles emitted from dynamic and skinned models
 /// (`GpuParticleEmit:CS_Emit*`), projected decal trails (`vfx_proj_decal_trail:CS_*`), the
 /// screen-space hair shadow masks (`shadowmask:CS_GenerateShadowMasks*`) and the water's
 /// transmission volumetrics (`water_shading:CS_TransmissionVolumetrics*`). Each stops in
@@ -1045,10 +1045,8 @@ fn loops_wave(native: &NativeProgram) -> bool {
 /// and takes the code behind a loop as code the whole wave runs together. On NVIDIA the lanes
 /// that left a loop early run on as a wave of their own, so a ballot, a first-lane read or an
 /// exchange between the halves of a console wave behind the loop saw a part of the wave.
-/// Seen in `water_shading:CS_TransmissionVolumetrics_GenerateTiles` (the game, build 1.0.2.1, capture
-/// water2): the tiles with local lights never counted themselves in (the lanes without one
-/// arrived later and wrote "no lane" over their ballot), their list stayed empty and those
-/// tiles of the water kept no light: dark rectangles beside lit objects.
+/// Seen in `water_shading:CS_TransmissionVolumetrics_GenerateTiles`:
+/// tiles with local lights were omitted from the narrowed ballot after early loop exits.
 fn emit_program(
     c: &Container,
     native: &NativeProgram,
@@ -1129,7 +1127,6 @@ fn emit_program_plain(
             _ => 0,
         };
     }
-    // (DexNom/VIctory 5f4c3df4.)
     if native.stage == HwStage::Vs
         && let Some(psv) = c.part(FourCC::PSV0)
     {

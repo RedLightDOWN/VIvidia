@@ -1,7 +1,6 @@
 //! `victory play`, and `victory` started with no command at all (a double
-//! click): the title with the settings this fork plays with, so that the
-//! program alone, put beside the title's `game_scarlett_master.exe`, is all
-//! there is to start. What `scripts\play-foxhound.ps1` does, built in.
+//! click): launches an external user-supplied console executable with tuned
+//! RTX runtime defaults (`scripts\play-rtx.ps1` parity, built in).
 //!
 //! Nothing is written beside the program or into the title's folder: the
 //! settings the F1 menu saves (`victory-settings.txt`), the logs and NVIDIA's
@@ -35,8 +34,58 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-/// The title's executable, looked for beside this program.
-const GAME: &str = "game_scarlett_master.exe";
+/// Discovers a user-supplied target executable when none was passed explicitly:
+/// inspects `VICTORY_GAME_EXE`, `VICTORY_GAME_DIR`, or non-launcher `.exe` files
+/// in the folder beside `program` / the current working directory.
+fn discover_exe(program: &Path, here: &Path) -> Result<PathBuf> {
+    if let Some(p) = std::env::var_os("VICTORY_GAME_EXE").filter(|v| !v.is_empty()).map(PathBuf::from)
+        && p.is_file()
+    {
+        return Ok(p);
+    }
+    let self_name = program.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase());
+    let find_in = |dir: &Path| -> Vec<PathBuf> {
+        let mut exes: Vec<PathBuf> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe"))
+                    && p.file_name()
+                        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                        .as_ref()
+                        != self_name.as_ref()
+            })
+            .collect();
+        exes.sort();
+        exes
+    };
+    if let Some(dir) = std::env::var_os("VICTORY_GAME_DIR").filter(|v| !v.is_empty()).map(PathBuf::from)
+        && let [one] = find_in(&dir).as_slice()
+    {
+        return Ok(one.clone());
+    }
+    for dir in [here, Path::new(".")] {
+        let exes = find_in(dir);
+        if let [one] = exes.as_slice() {
+            return Ok(one.clone());
+        }
+        let console: Vec<PathBuf> = exes
+            .into_iter()
+            .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("scarlett")))
+            .collect();
+        if let [one] = console.as_slice() {
+            return Ok(one.clone());
+        }
+    }
+    anyhow::bail!(
+        "no target executable found beside this program ({}) or via VICTORY_GAME_EXE / VICTORY_GAME_DIR: \
+         pass your external executable path (`victory play <path\\to\\title.exe>`)",
+        here.display()
+    )
+}
 
 /// `scripts\get-nvidia-sdks.ps1`, run by Windows PowerShell.
 const FETCH: &str = include_str!("../../../scripts/get-nvidia-sdks.ps1");
@@ -50,8 +99,7 @@ const FETCH_D3D12: &str = include_str!("../../../scripts/get-d3d12.ps1");
 /// The two AMD files FSR 3 frame generation loads.
 const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"];
 
-/// The settings the title is started with (`scripts\play-foxhound.ps1` has
-/// the same, with what each is for).
+/// Default preset settings (`scripts\play-rtx.ps1` uses the same table).
 const SETTINGS: &[(&str, &str)] = &[
     // Submission and copy machinery
     ("VICTORY_THIN", "1"),
@@ -70,10 +118,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SHOW_AFTER", "1"),
     ("VICTORY_MAP_THREADS", "1"),
     // A frame's texture passes within 8 ms together; helpers woken at each submission's start
-    // (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
     ("VICTORY_TEXSPK_PASS_MS", "8"),
     ("VICTORY_PASSES_HOT", "1"),
-    // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
+    // The layer's threads a frame waits for, above normal priority
     ("VICTORY_HELPER_PRIORITY", "1"),
     // Shader writes into big write-combined copies stay on the card
     ("VICTORY_WC_NO_BACK", "1"),
@@ -149,8 +196,7 @@ const S_SIZES: [(&str, &str); 4] = [("1080", "dlaa"), ("720", "quality"), ("626"
 
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct Play {
-    /// The title's executable. Without it: `game_scarlett_master.exe` beside
-    /// this program, else in the current folder.
+    /// Path to an external user-supplied executable (or set VICTORY_GAME_EXE / place beside this binary).
     exe: Option<PathBuf>,
     /// The Series S profile (1280x720 inside: faster, softer).
     #[arg(long)]
@@ -284,6 +330,18 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The worker threads a start gets, by the cores of the PC: the ones that
+/// translate a frame's list calls, the ones that land what shaders wrote, and
+/// the ones that put the title's bytes under flights' writes. The same table
+/// `scripts\play-framegen.ps1` uses.
+fn thread_counts(cpus: usize) -> (&'static str, &'static str, &'static str) {
+    match cpus {
+        24.. => ("12", "8", "8"),
+        16..=23 => ("12", "8", "6"),
+        _ => ("8", "6", "4"),
+    }
+}
+
 /// The settings of a start and whether it is the Series S profile: the
 /// options, what the menu saved over them (`menu`), `--set` over both.
 /// `streamline`: the folder with NVIDIA's files, if there is one.
@@ -370,6 +428,15 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
+    // The threads that prepare each frame, scaled by core count as the RTX
+    // launcher scales them (`scripts\play-framegen.ps1`). On the smaller
+    // defaults a busy scene's preparing spiked to 90-165 ms a frame against 50
+    // ms here, which is the stutter felt in those scenes: the list translation
+    // and the landing of what shaders wrote fall behind the title.
+    let (thin, under, land) = thread_counts(std::thread::available_parallelism().map_or(8, |n| n.get()));
+    set("VICTORY_THIN_THREADS", thin);
+    set("VICTORY_UNDER_THREADS", under);
+    set("VICTORY_LAND_THREADS", land);
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
         if v.is_empty() {
             s.remove(k);
@@ -429,9 +496,9 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
     Ok(logs.join(format!("{LOG_PREFIX}{}-{}.log", stamp(now), std::process::id())))
 }
 
-/// The start of the built-in launcher's log names (scripts\play-foxhound.ps1's
-/// are `victory-nvidia-<date>-<time>.log`, kept apart from these).
-const LOG_PREFIX: &str = "victory-nvidia-play-";
+/// Log filename prefix for the built-in launcher (`scripts\play-rtx.ps1` uses
+/// `victory-rtx-<date>-<time>.log`).
+const LOG_PREFIX: &str = "victory-play-";
 
 /// Runs the fetcher: NVIDIA's files from NVIDIA's GitHub into `to`.
 fn fetch(to: &Path) -> Result<()> {
@@ -832,13 +899,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let here = program.parent().map(Path::to_path_buf).unwrap_or_default();
     let exe = match &o.exe {
         Some(exe) => exe.clone(),
-        None => [here.join(GAME), PathBuf::from(GAME)].into_iter().find(|p| p.is_file()).with_context(|| {
-            format!(
-                "no {GAME} beside this program ({}): put the program into your own dump's folder, \
-                 or name the title's executable (`victory play <path to {GAME}>`)",
-                here.display()
-            )
-        })?,
+        None => discover_exe(&program, &here)?,
     };
     anyhow::ensure!(exe.is_file(), "no {}", exe.display());
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
@@ -1004,7 +1065,7 @@ mod tests {
             #[command(flatten)]
             play: Play,
         }
-        let exe = Path::new(r"C:\Games\GTA VI's\game_scarlett_master.exe");
+        let exe = Path::new(r"C:\Games\Sample's\title.exe");
         let first = [
             "x", "--series-s", "--dlss", "performance", "--framegen", "2", "--fg-type", "dlss", "--set", "VICTORY_MFG_UNLOCKER=1", "--set",
             "VICTORY_X=a b", "--preload",
@@ -1013,7 +1074,7 @@ mod tests {
         let args = restart_args(&o, exe);
         assert_eq!(
             args,
-            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --series-s --res '1440' --dlss 'performance' --framegen 2 --fg-type 'dlss' --fps 1000 --set 'VICTORY_MFG_UNLOCKER=1' --set 'VICTORY_X=a b'"
+            r"play 'C:\Games\Sample''s\title.exe' --series-s --res '1440' --dlss 'performance' --framegen 2 --fg-type 'dlss' --fps 1000 --set 'VICTORY_MFG_UNLOCKER=1' --set 'VICTORY_X=a b'"
         );
         // Read back as PowerShell reads it: the same options again, and no preload.
         let mut words: Vec<String> = Vec::new();
@@ -1037,7 +1098,7 @@ mod tests {
         let plain = Line::try_parse_from(["x"]).unwrap().play;
         assert_eq!(
             restart_args(&plain, exe),
-            r"play 'C:\Games\GTA VI''s\game_scarlett_master.exe' --res '1440' --dlss 'quality' --fg-type 'auto' --fps 1000"
+            r"play 'C:\Games\Sample''s\title.exe' --res '1440' --dlss 'quality' --fg-type 'auto' --fps 1000"
         );
     }
 
@@ -1166,6 +1227,25 @@ mod tests {
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_FRAMEGEN")), (None, None));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("33333"));
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_NEW")), (Some("0"), Some("2")));
+        // The threads the RTX launcher scales by core count, unless `--set` says.
+        let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let (thin, under, land) = thread_counts(cores);
+        assert_eq!(
+            (get("VICTORY_THIN_THREADS"), get("VICTORY_UNDER_THREADS"), get("VICTORY_LAND_THREADS")),
+            (Some(thin), Some(under), Some(land))
+        );
+    }
+
+    /// The thread table is the RTX launcher's (`scripts\play-framegen.ps1`): the
+    /// smaller defaults left a busy scene's preparing at 90-165 ms a frame.
+    #[test]
+    fn the_worker_threads_follow_the_core_count() {
+        assert_eq!(thread_counts(32), ("12", "8", "8"));
+        assert_eq!(thread_counts(24), ("12", "8", "8"));
+        assert_eq!(thread_counts(23), ("12", "8", "6"));
+        assert_eq!(thread_counts(16), ("12", "8", "6"));
+        assert_eq!(thread_counts(12), ("8", "6", "4"));
+        assert_eq!(thread_counts(4), ("8", "6", "4"));
     }
 
     /// AMD's files are offered only to cards without DLSS Frame Generation (or FSR 3 chosen).

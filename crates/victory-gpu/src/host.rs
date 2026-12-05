@@ -3724,14 +3724,12 @@ fn stale_of(
 /// host as one (`VICTORY_JOIN_PARTS=<n>`; off by default, 1; `VICTORY_JOIN_LISTS`,
 /// 48).
 ///
-/// The idea is fxceless/victory-fork's, commit 39731795 (GPL-3.0-or-later, as
-/// this): the title's lists wait for memory values, which cuts a frame into
-/// some 29 parts, each prepared on its own: the write watch asked, the heaps'
-/// records, the title's bytes under the flights' writes, a list that sends
-/// what changed and one that compares. (Run submit-1, the dorm, 12 of 28 parts
-/// joined, eight at most: the thread works 51.4 ms a frame instead of 54.8, the
-/// frame is 0.6 to 3 ms shorter.) What differs here: the parts are taken
-/// off one queue's entries of the line (`crate::queue`), still go to the queue
+/// Adapted from prior GPL-3.0-or-later async submission joining design: the
+/// title's lists wait for memory values, which cuts a frame into some 29
+/// parts, each prepared on its own: the write watch asked, the heaps' records,
+/// the title's bytes under the flights' writes, a list that sends what changed
+/// and one that compares (reducing submit-thread preparation time). What
+/// differs here: the parts are taken off one queue's entries of the line
 /// in calls of their own, and everything they refresh is brought up to date in
 /// front of the first ([`refresh_front`], without which a later part's title
 /// bytes under an earlier part's declared writes would go missing).
@@ -7646,8 +7644,7 @@ impl HostList {
     /// from the other, if a list submitted earlier left it behind. Title
     /// textures whose upload is decided at submission (`uploads`,
     /// `crate::texture::prelude_uploads`) are copied into their host copies
-    /// here, right before the list runs (Belobug/VIctory-Belobug-AMD
-    /// 5d6bd84).
+    /// here right before the list runs.
     fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)], submission: u64) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
@@ -8385,8 +8382,7 @@ impl HostList {
     /// At submission, after the list's steps: the textures whose upload its
     /// prelude records, each with whether it is the first upload into its
     /// host copy. Their staging buffers are refreshed first (those the
-    /// submission's steps left pending). Ported from
-    /// Belobug/VIctory-Belobug-AMD 5d6bd84.
+    /// submission's steps left pending).
     fn prelude_uploads(&self, batch: &mut Batch) -> Vec<(crate::texture::PreludeUpload, bool)> {
         let waiting = self.deferred().prelude_uploads.clone();
         if waiting.is_empty() {

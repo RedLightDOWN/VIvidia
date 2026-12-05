@@ -8,12 +8,10 @@
 //! memory held. Right after that program the light is raised to an estimate
 //! and bounded by a multiple of it.
 //!
-//! That a stand-in can be put there, and in which of the program's images,
-//! is beloooo's find (VIctory-Belobug-AMD, 06031237, 4f45ab88, cd9f78ce,
-//! GPL-3.0-or-later), which puts a constant there, shaded in creases from the
-//! scene's depth. The estimate here is worked out from the frame instead, so
-//! it follows the hour, the room and its lamps by itself: the light the
-//! visible surfaces send out (the title keeps it for its own screen traces:
+//! Prior GPL-3.0-or-later constant ambient fallback research established where
+//! the stand-in injects and how depth-based crease shading applies. The estimate
+//! here is worked out from the frame instead, so it follows time of day, room
+//! geometry, and local lights dynamically: the light visible surfaces send out (the title keeps it for its own screen traces:
 //! `CS_CacheScreenSpaceRadiance`, the frame before) is averaged in 64x36
 //! cells, and every point gets the mean of the cells weighted by the share of
 //! its surroundings they cover, as a directional value (first-order harmonics
@@ -26,7 +24,7 @@
 //! `VICTORY_AMBIENT`:
 //! - unset or `0`/`off`: the title's own output.
 //! - a number: that share of the estimate (1: all of it).
-//! - `constant:<level>`: the constant, as beloooo's fork has it.
+//! - `constant:<level>`: uniform constant fill level.
 //!
 //! `VICTORY_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //! `VICTORY_AMBIENT_ONCE=1`: one bounce of the title's own light, without the
@@ -71,8 +69,8 @@ pub(crate) enum Role {
     /// Samples the ray-traced irradiance cache into 56-byte L2 SH records for
     /// `LightMixOutputCS_Scene_Emitters` / `LightMixOutputCS_Scene_Lights`
     /// (`CS_LightMixer_SampleIrradianceCache`). Without a BVH the cache is
-    /// empty indoors, so auto-brightness emitters (such as Lucia's phone
-    /// screen) read 0 lux and clamp to their darkroom floor (~0.55 nits).
+    /// empty indoors, so auto-brightness emissive surfaces (such as interior
+    /// glowing panels/displays) read 0 lux and clamp to their darkroom floor (~0.55 nits).
     LightMixer,
     /// Evaluates auto-brightness curves for scene emitters whose `sample_idx`
     /// is `-1` (direct 8-tap IrradianceCache grid branch in
@@ -473,7 +471,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
     if (dot(n, c) > 0.0) n = -n;
-    // How open it is (as in beloooo's cd9f78ce).
+    // Ambient crease-occlusion factor.
     float open = 1.0;
     float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
@@ -520,9 +518,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     float3 was = unpack(light[p]);
     // Magenta/violet garbage the probes' memory held (green far under red and
-    // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
-    // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
-    // sheet of paper in the prison cell; not an AMD-only fault.
+    // blue): dropped cleanly. Observed on RTX 5080 as a purple-blue glow on a lit
+    // interior surface; not GPU-vendor specific.
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
     // And the bluer kind of it (blue over 2.5x green and over red): left as
     // a faint violet by the line above. The sky's light keeps green above

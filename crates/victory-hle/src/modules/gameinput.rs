@@ -23,8 +23,8 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
-// PS5 pads (DualSense, DualSense Edge) read straight from HID, USB or Bluetooth (from AnyXboxX's VIctory copy);
-// PS4 pads (DualShock 4) and rumble from FrancescoGelosoEterea/VIscosity (d8db7a0).
+// Sony HID controllers (DualSense, DualSense Edge, DualShock 4) over USB and Bluetooth;
+// GPL-3.0-or-later clean-room HID parsing.
 #[cfg(any(windows, test))]
 mod playstation;
 

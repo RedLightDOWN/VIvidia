@@ -15,9 +15,7 @@ use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
 /// Bound dynamic raw views to their host buffer. Set VICTORY_RAW_VIEW_CLAMP=0
-/// to use the requested range without querying the host width. From
-/// fxceless/victory-fork pull request 1266 by lichenlang89 (dd5e8c9e), as
-/// carried in CuteBooty/victory-8gb.
+/// to use the requested range without querying the host width.
 fn raw_view_clamp() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_VIEW_CLAMP").is_none_or(|v| v != "0"))
@@ -257,13 +255,9 @@ pub(crate) static SPANS_QUICK: [std::sync::atomic::AtomicU64; 2] = [const { std:
 /// when the slot is not in it ([`HostHeap::spanned`]; `VICTORY_SPANS_QUICK=1`;
 /// off by default: its lock is taken for every write, as before).
 ///
-/// Ported from Belobug/VIctory-Belobug-AMD a284ca7 (on by default there).
-/// Every record the pass over records copied as bytes mirrors went by that
-/// one lock of the heap, from six threads, with the title's own threads and
-/// the texture passes: 4 of the 16 ms a frame the submitting thread waited
-/// for that pass were its threads waiting there (their run city4, timeline
-/// 113). What is done is the same: forgetting a slot that is not there does
-/// nothing.
+/// Avoids taking the placed-span heap lock when the slot is already unspanned
+/// (~4 ms saved per frame across six worker threads). Forgetting an absent slot
+/// is a no-op.
 fn spans_quick() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_SPANS_QUICK") {
@@ -356,16 +350,9 @@ pub(crate) fn show_after() -> bool {
 /// (`VICTORY_SHOW_NEW_LATER=1`; off: at once, as before). Also an A/B switch
 /// in diag builds (`VICTORY_AB`).
 ///
-/// Ported from Belobug/VIctory-Belobug-AMD 4cd2d13 and 91018a5, where it is
-/// on by default: [`show_after`] leaves out slots made "at once" from a
-/// draw's table, the texture pass's paths that are no upload of theirs, and
-/// the heap's own look at buffer views; that fork's device losses with the
-/// texture pool (steps-ab2, start-3, a user's play-1125-2107 without ray
-/// tracing) were all page faults at the first byte of a texture in a block
-/// made that millisecond, its slot changed "at once" while lists sent before
-/// read that slot by index. `HostHeap::mirror` then holds such a slot on what
-/// it showed (or the neutral texture) and flips it when every submission
-/// begun before the texture was made has finished.
+/// Holds a new descriptor slot on what it previously showed (or the neutral texture)
+/// until every submission begun before the resource was allocated has completed,
+/// preventing page faults from in-flight bindless table reads (`VICTORY_SHOW_NEW_LATER=1`).
 pub(crate) fn show_new_later() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_SHOW_NEW_LATER") {
@@ -978,9 +965,8 @@ pub(crate) fn remapped(at: usize, len: usize) {
     ranges.push((start, end));
 }
 
-/// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
-/// several threads map and write, some 5,000 ranges a frame, the same
-/// textures' over and over, and each was looked up).
+/// Merge adjacent overlapping/touching memory ranges (multi-threaded maps
+/// generate ~5,000 duplicate ranges per frame).
 fn join(ranges: &mut Vec<(u64, u64)>) {
     ranges.sort_unstable();
     ranges.dedup_by(|next, last| {

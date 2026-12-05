@@ -9,7 +9,7 @@
 //!
 //! The settings are read once at start, so a change is saved at once (as well as by the save
 //! lines) to the file
-//! `VICTORY_MENU_FILE` names (`scripts\play-foxhound.ps1` sets it to
+//! `VICTORY_MENU_FILE` names (`scripts\play-rtx.ps1` sets it to
 //! `victory-settings.txt` in the repository's folder and applies it at every
 //! start) and takes effect at the next start; "SAVE AND RESTART" starts the
 //! launcher again (`VICTORY_MENU_PLAY`, with `VICTORY_MENU_ARGS`) and ends
@@ -56,13 +56,13 @@ const EXPORT: usize = 4;
 const IMPORT: usize = 5;
 const ABOUT_EXPORT: [&str; 3] = [
     "MAKES A ZIP OF YOUR SAVE IN SAVES, IN THE FOLDER OF",
-    "GAME_SCARLETT_MASTER.EXE. SEND THAT ZIP TO SHARE IT.",
+    "THE TITLE EXECUTABLE. SEND THAT ZIP TO SHARE IT.",
     "YOUR SAVE STAYS AS IT IS. GAME SETTINGS ARE LEFT OUT.",
 ];
 const ABOUT_IMPORT: [&str; 3] = [
-    "PUT A SAVE ZIP INTO SAVES, IN THE FOLDER OF",
-    "GAME_SCARLETT_MASTER.EXE, THEN PRESS ENTER HERE AND",
-    "PICK IT FROM THE LIST. YOUR GAME SETTINGS ARE KEPT.",
+    "PUT A SAVE ZIP INTO SAVES, IN THE FOLDER OF THE TITLE",
+    "EXECUTABLE, THEN PRESS ENTER HERE AND PICK IT FROM THE",
+    "LIST. YOUR TITLE SETTINGS ARE KEPT.",
 ];
 /// The list IMPORT SAVE opens: the saves in `Saves`, then a line back to the settings.
 const PICK_TITLE: &str = "IMPORT SAVE                       ESC GOES BACK";
@@ -126,8 +126,8 @@ const ABOUT_S_RES: [&str; 3] = [
 ];
 /// The note after the first Enter on it: the second one does it.
 const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
-/// The last line of the box: where this build comes from.
-const REPO: &str = "GITHUB.COM/TRUSTNO1-CODER/VICTORY-NVIDIA";
+/// Footer label in the overlay box.
+const REPO: &str = "VIVIDA - CLEAN-ROOM SCARLETT COMPATIBILITY LAYER";
 const RIM: u32 = 4;
 const UPLOADS: usize = 4;
 
@@ -1203,7 +1203,7 @@ mod tests {
 
     #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
-        let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "Jason's boat ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
+        let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "campaign slot ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
         let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {

@@ -1,10 +1,9 @@
-# Ray tracing in this fork: what the title does and what has been built
+# Ray tracing & irradiance estimation: design notes
 
-Status, 2026-11-25, midday: **with `VICTORY_BVH_BUILDER=1` rooms get their
-indirect light** (runs light-10, light-11, n19), for some 40 ms more of the
-card's time a frame (the dorm: 75 of 90 ms busy against 34 of 64). Off by
-default. **`VICTORY_AMBIENT=1`** puts an estimate of that light in its place
-for next to nothing (below).
+Status (historical experiment): **with `VICTORY_BVH_BUILDER=1` indoor scenes get dynamic
+indirect light** (test runs `light-10`, `light-11`, `n19`), at roughly ~40 ms additional GPU time
+per frame on RDNA3 (`75` of `90 ms` busy vs `34` of `64 ms` in interior test scenes). Off by
+default. **`VICTORY_AMBIENT=1`** substitutes a screen-space irradiance estimate at minimal cost (below).
 
 ## What the title does
 
@@ -32,10 +31,10 @@ The title does not use a ray-tracing API:
 So mapping this onto the host's own ray tracing (DXR) is not practical: the
 layer would have to know the geometry behind structures the title never
 describes to it, and the traversal loops live in 64 of the title's own
-programs. This fork runs the title's builder and traversal as translated
-shaders and emulates the one instruction.
+programs. layers and runs the title's builder and traversal as translated
+shaders, emulating the ray-intersection intrinsics in DXIL.
 
-## What this fork adds
+## What was implemented
 
 1. **The builder programs translate** (all 52, with host pipelines on the RX
    7900 XTX; the title creates 53 such pipelines). They pass buffer addresses in a spilled parameter table
@@ -92,7 +91,7 @@ after it was given them as an unordered access view.
 | variable | does |
 |---|---|
 | `VICTORY_BVH_BUILDER=1` | the builder's stages run |
-| `VICTORY_BVH_FENCES=0` | no fences around the builder's buffer atomics (beloooo's 72e748ea has them too) |
+| `VICTORY_BVH_FENCES=0` | no fences around the builder's buffer atomics |
 | `VICTORY_BVH_SIZES_WAIT=1` | submissions that ask for structures' sizes are waited for (off: no help, slow) |
 | `VICTORY_BVH_BOUNDS=0` | the builder's accesses are not bounded |
 | `VICTORY_BVH_TRACE=1` | logs what sizes are asked, when they came, and the copies (diagnostics) |
@@ -118,8 +117,8 @@ dispatches, faults and what came.
 - What a structure that was written over says of its size sent the builder's
   copy of it through gigabytes of other structures; bounded now
   (`VICTORY_BVH_BOUNDS`). Pages touched that are not there: 2,500 a frame
-  before, 90 after (the dorm).
-- The card's time in the dorm with the builder (timing run light-13, title's
+  before, 90 after (interior test workload).
+- The card's time in the interior test workload with the builder (timing run light-13, title's
   commands 84 ms): `CopyForBVHUpdate` 13.3 ms in 63 dispatches (before the
   bound), traces 24 ms (`RaytraceVBuffer` 7.9, screen probes 6.4, irradiance
   cache 3.5, primary probes 2.3, shadows 1.6).
@@ -149,9 +148,9 @@ directional value; each pixel takes it between the points by depth, with its
 normal and a shade in creases. So level and tint follow the hour, the room and
 its lamps. What the program left counts up to four times the estimate.
 
-Where it can be put, and the crease shade, are beloooo's (VIctory-Belobug-AMD
-06031237, 4f45ab88, cd9f78ce); `VICTORY_AMBIENT=constant:<level>` is that
-fork's constant.
+Where this injection applies and the crease occlusion model follow prior GPL-3.0-or-later
+research on constant ambient substitution; `VICTORY_AMBIENT=constant:<level>` selects
+a uniform constant fill.
 
 | variable | does |
 |---|---|

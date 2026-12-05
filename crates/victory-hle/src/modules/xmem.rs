@@ -1797,10 +1797,10 @@ const GROUP: usize = 64;
 /// mapping takes little of the time, [`WIDE`] while the title streams as fast
 /// as its pages are mapped, [`Busy`]).
 ///
-/// shortcut: `auto` is not the default. The intro's diner was there in time
-/// with it (one run, textures-d3), but in the dorm, where each call takes 0.3
-/// ms of something that only one at a time gets (until a step of the mission,
-/// after which it takes 0.01), 16 threads map no more pages than one, and the
+/// shortcut: `auto` is not the default. Early lightweight scenes were in time
+/// with it (one run, textures-d3), but in dense indoor scenes, where each call
+/// takes 0.3 ms of serialized OS mapping lock work (until a streaming boundary,
+/// after which it drops to 0.01), 16 threads map no more pages than one, and the
 /// groups hold the mapping lock: 260 ms a frame against 125 (textures-d4, -d2).
 ///
 /// Mapping and unmapping a view wait for a lock that every protection change
