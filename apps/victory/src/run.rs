@@ -374,6 +374,7 @@ pub fn run(
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
     // SAFETY: imports are bound; from here on we run title code.
+    victory_hle::modules::placement::start();
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
         .join()

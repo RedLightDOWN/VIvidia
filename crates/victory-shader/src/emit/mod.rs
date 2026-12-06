@@ -87,7 +87,9 @@ mod cube_lod_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
 #[cfg(all(test, windows))]
+#[cfg(all(test, windows))]
 mod filter3d_tests;
+pub(crate) mod code_patches;
 #[cfg(all(test, windows))]
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]

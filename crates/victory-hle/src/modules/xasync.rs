@@ -104,6 +104,7 @@ impl Port {
             // using the port is closed) and nothing is left to run.
             let worker = port.clone();
             std::thread::spawn(move || {
+                super::placement::title_thread();
                 loop {
                     match worker.take(1000, || false) {
                         Some(task) => task.run(false),
@@ -166,7 +167,10 @@ impl Pool {
         let mut state = lock(&self.state);
         state.0.push_back(task);
         if state.0.len() > state.1 {
-            std::thread::spawn(move || self.work());
+            std::thread::spawn(move || {
+                super::placement::title_thread();
+                self.work();
+            });
         } else {
             self.ready.notify_one();
         }
@@ -235,6 +239,7 @@ impl Queue {
         }
         let queue = self.clone();
         std::thread::spawn(move || {
+            super::placement::title_thread();
             std::thread::sleep(Duration::from_millis(delay_ms.into()));
             // Gone if the queue was terminated meanwhile, which canceled it.
             let task = lock(&queue.delayed).remove(&id);
@@ -863,6 +868,7 @@ pub fn pending_with(
                 let work = state.lock().unwrap_or_else(|e| e.into_inner()).0.take();
                 let block = data.block as usize;
                 std::thread::spawn(move || {
+                    super::placement::title_thread();
                     let result = work.map_or(Err(E_ABORT), |work| work());
                     let (hr, len) = match &result {
                         Ok(bytes) => (S_OK, bytes.len()),
