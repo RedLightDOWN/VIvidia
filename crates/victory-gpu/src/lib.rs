@@ -42,6 +42,8 @@ pub mod dxgi;
 #[cfg(windows)]
 mod external;
 pub mod fence;
+#[cfg(windows)]
+mod finals;
 pub mod frame;
 #[cfg(windows)]
 mod heap_twin;
@@ -104,6 +106,10 @@ pub mod nvprofile;
 mod shadow;
 #[cfg(windows)]
 mod tiles;
+#[cfg(windows)]
+pub mod streamed;
+#[cfg(windows)]
+pub mod wcheap;
 pub mod signature;
 #[cfg(windows)]
 pub mod streamline;

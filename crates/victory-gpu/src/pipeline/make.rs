@@ -287,6 +287,22 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// Blocks until no queued pipeline remains uncompiled (`WAITING == 0`), called
+/// at the end of `frame_render_phases_create` so gameplay does not start while
+/// pipelines are still compiling on background workers.
+pub fn wait_until_all_made() {
+    let began = Instant::now();
+    let queued = WAITING.load(Ordering::Relaxed);
+    while WAITING.load(Ordering::Relaxed) > 0 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    tracing::info!(
+        queued_at_its_start = queued,
+        ms = began.elapsed().as_millis() as u64,
+        "pipelines: the title's render phases are built, waited until every queued pipeline was made"
+    );
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {

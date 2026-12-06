@@ -78,6 +78,12 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     let _ = dir;
 }
 
+/// Waits until every queued host pipeline has been compiled (`frame_render_phases_create`).
+pub fn wait_until_all_made() {
+    #[cfg(windows)]
+    victory_gpu::pipeline::wait_until_all_made();
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "d3d12x",

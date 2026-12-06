@@ -298,6 +298,8 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+        #[cfg(windows)]
+        victory_gpu::wcheap::note_reservation(at as usize, size, kind, flags, asked);
     }
     // Write-combined: memory the title's CPU writes and does not read.
     if !at.is_null() && asked & 0x400 != 0 {

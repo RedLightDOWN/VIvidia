@@ -1,0 +1,318 @@
+//! Hooks in the title's own code placed before it runs (`victory_game::hooks`),
+//! accelerating constant buffer uploads, streamed chunk finality, write-combined
+//! buffer finality, and render-phase pipeline pre-compilation barriers.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Patches constant-buffer uploads to align allocations to 256 bytes in the
+/// transient pool so host command lists bind them in-place without scratch copies.
+pub fn constant_uploads(blake3_hex: &str, base: usize) {
+    let Some(hooks) = victory_game::hooks::hooks(blake3_hex).filter(|h| !h.constant_alignments.is_empty()) else {
+        tracing::warn!("hook: none for this build (constant buffer uploads): tables' constant views are copied");
+        return;
+    };
+    let placed = hooks
+        .constant_alignments
+        .iter()
+        // SAFETY: table matches this exact image hash, mapped at `base`, before title code runs.
+        .filter(|&&rva| match unsafe {
+            victory_loader::patch(base + rva, &[0x41, 0xB8, 0x10, 0, 0, 0], &[0x41, 0xB8, 0, 1, 0, 0])
+        } {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("hook: constant alignment at title+{rva:#x} not patched: {e}");
+                false
+            }
+        })
+        .count();
+    tracing::debug!(
+        "hook: {placed} of {} constant buffer uploads allocate on 256 bytes (bound in place)",
+        hooks.constant_alignments.len()
+    );
+}
+
+static PLACE: AtomicUsize = AtomicUsize::new(0);
+static RELEASE: AtomicUsize = AtomicUsize::new(0);
+static RELEASE_MAP: AtomicUsize = AtomicUsize::new(0);
+static WINDOW_GLOBALS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+fn pager_windows() -> victory_hle::streamed::Windows {
+    // SAFETY: mapped image globals populated before detours run.
+    let read = |i: usize| unsafe { (WINDOW_GLOBALS[i].load(Ordering::Relaxed) as *const usize).read_volatile() };
+    victory_hle::streamed::Windows {
+        cpu: read(0),
+        size: read(1),
+        gpu: read(2),
+    }
+}
+
+/// # Safety
+/// `map` is a live title resource map passed to the pager function.
+unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
+    // SAFETY: header counts +0/+1 and 24-byte chunks at +16.
+    unsafe {
+        let (virtuals, physicals) = (usize::from(map.read()), usize::from(map.add(1).read()));
+        (virtuals..virtuals + physicals)
+            .map(|i| {
+                let chunk = map.add(16 + 24 * i).cast::<u64>();
+                (chunk.add(1).read_unaligned() as usize, chunk.add(2).read_unaligned() as usize)
+            })
+            .collect()
+    }
+}
+
+extern "system" fn chunks_placed(map: *const u8) -> u64 {
+    // SAFETY: map is valid for the duration of this call.
+    let chunks = unsafe { physical_chunks(map) };
+    victory_hle::streamed::placed(pager_windows(), &chunks);
+    // SAFETY: original prologue saved by `detour`.
+    let original: extern "system" fn(*const u8) -> u64 =
+        unsafe { std::mem::transmute(PLACE.load(Ordering::Acquire)) };
+    original(map)
+}
+
+extern "system" fn chunk_released(address: u64, size: u64, is_physical: u64) -> u64 {
+    // SAFETY: original prologue saved by `detour`.
+    let original: extern "system" fn(u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(RELEASE.load(Ordering::Acquire)) };
+    if is_physical & 0xff != 0 {
+        victory_hle::streamed::released(
+            pager_windows(),
+            address as usize,
+            size as usize,
+            victory_hle::streamed::Release::Chunk,
+        );
+    }
+    original(address, size, is_physical)
+}
+
+extern "system" fn map_released(manager: usize, map: *const u8) -> u64 {
+    // SAFETY: original prologue saved by `detour`.
+    let original: extern "system" fn(usize, *const u8) -> u64 =
+        unsafe { std::mem::transmute(RELEASE_MAP.load(Ordering::Acquire)) };
+    // SAFETY: map is valid for this call.
+    let (whole, chunks) = unsafe { (map.add(2).cast::<u16>().read_unaligned() != 0, physical_chunks(map)) };
+    let windows = pager_windows();
+    for (address, size) in chunks {
+        if address != 0 && (whole || size < 0x801) {
+            victory_hle::streamed::released(windows, address, size, victory_hle::streamed::Release::InMap);
+        }
+    }
+    original(manager, map)
+}
+
+/// Detours streaming pager placement and releases so placed chunks become final
+/// (`victory_gpu::streamed`). Call before title code runs.
+pub fn streamed_final(blake3_hex: &str, base: usize) {
+    let Some(chunks) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.streamed) else {
+        tracing::warn!("hook: none for this build (streamed chunks): no streamed chunk is final");
+        return;
+    };
+    for (slot, rva) in WINDOW_GLOBALS.iter().zip([chunks.window_a, chunks.window_size, chunks.window_b]) {
+        slot.store(base + rva, Ordering::Relaxed);
+    }
+    let detours = [
+        ("xmem_stream_free_single_chunk_q", &chunks.release, chunk_released as *const () as usize, &RELEASE),
+        ("xmem_resource_map_release_q", &chunks.release_map, map_released as *const () as usize, &RELEASE_MAP),
+        (
+            "xmem_pager_writeback_ranges_if_unaliased_q",
+            &chunks.place,
+            chunks_placed as *const () as usize,
+            &PLACE,
+        ),
+    ];
+    for (name, f, hook, original) in detours {
+        // SAFETY: exact build image mapped at `base`, verified by entry bytes, before title runs.
+        match unsafe { victory_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (streamed chunks)", f.rva),
+            Err(e) => {
+                tracing::warn!("hook: {name} at title+{:#x} not placed: {e} (streamed chunks)", f.rva);
+                return;
+            }
+        }
+    }
+}
+
+static TEX_LOCK: AtomicUsize = AtomicUsize::new(0);
+static TEX_UNLOCK: AtomicUsize = AtomicUsize::new(0);
+static RELEASE_PARTS: AtomicUsize = AtomicUsize::new(0);
+static RING_FILL: AtomicUsize = AtomicUsize::new(0);
+static GBUF_CREATE: AtomicUsize = AtomicUsize::new(0);
+static TAKEN_RINGS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+
+/// # Safety
+/// `resource` is a live title buffer object.
+unsafe fn resource_at(resource: *const u8) -> victory_hle::wcheap::Resource {
+    // SAFETY: title buffer object layout as in `WcHeapWrites`.
+    unsafe {
+        let count = resource.add(8).cast::<u32>().read_unaligned() as usize;
+        let stride = (resource.add(0xC).cast::<u16>().read_unaligned() & 0xFFF) as usize;
+        victory_hle::wcheap::Resource {
+            mem_flags: resource.add(0x10).cast::<u16>().read_unaligned(),
+            bind: resource.add(0xE).cast::<u16>().read_unaligned(),
+            memory: resource.add(0x18).cast::<u64>().read_unaligned() as usize,
+            len: count * stride,
+        }
+    }
+}
+
+/// # Safety
+/// `lock` is a live title `rage_tex_lock` object.
+unsafe fn lock_at(lock: *const u8) -> victory_hle::wcheap::Lock {
+    // SAFETY: `rage_tex_lock` fields as in `WcHeapWrites`.
+    unsafe {
+        let resource = lock.add(0x30).cast::<u64>().read_unaligned() as *const u8;
+        victory_hle::wcheap::Lock {
+            ptr: lock.cast::<u64>().read_unaligned() as usize,
+            size: lock.add(0x18).cast::<u32>().read_unaligned() as usize,
+            mode: lock.add(0x3C).read(),
+            resource: (!resource.is_null()).then(|| resource_at(resource)),
+        }
+    }
+}
+
+extern "system" fn tex_locking(lock: *const u8) -> u64 {
+    // SAFETY: original prologue saved by `detour`.
+    let original: extern "system" fn(*const u8) -> u64 =
+        unsafe { std::mem::transmute(TEX_LOCK.load(Ordering::Acquire)) };
+    let ok = original(lock);
+    if ok & 0xff != 0 {
+        // SAFETY: `lock` and its resource are live for this call.
+        victory_hle::wcheap::locked(unsafe { lock_at(lock) });
+    }
+    ok
+}
+
+extern "system" fn tex_unlocking(lock: *const u8) -> u64 {
+    // SAFETY: `lock` is live for this call.
+    victory_hle::wcheap::unlocking(unsafe { lock_at(lock) });
+    // SAFETY: original prologue saved by `detour`.
+    let original: extern "system" fn(*const u8) -> u64 =
+        unsafe { std::mem::transmute(TEX_UNLOCK.load(Ordering::Acquire)) };
+    original(lock)
+}
+
+extern "system" fn gbuf_creating(buf: *const u8, init: *const u8) -> u64 {
+    let (allocates, initial_data) = if init.is_null() {
+        (true, false)
+    } else {
+        // SAFETY: `rage_buffer_init_data` has source at +0 and caller memory at +0x10.
+        unsafe {
+            (
+                init.add(0x10).cast::<u64>().read_unaligned() == 0,
+                init.cast::<u64>().read_unaligned() != 0,
+            )
+        }
+    };
+    // SAFETY: original prologue saved by `detour`.
+    let original: extern "system" fn(*const u8, *const u8) -> u64 =
+        unsafe { std::mem::transmute(GBUF_CREATE.load(Ordering::Acquire)) };
+    let ok = original(buf, init);
+    if ok & 0xff != 0 && allocates {
+        // SAFETY: `buf` is live for this call.
+        victory_hle::wcheap::created(unsafe { resource_at(buf) }, initial_data);
+    }
+    ok
+}
+
+extern "system" fn buffer_parts_released(parts: *const u8) -> u64 {
+    // SAFETY: `parts` is live for this call.
+    let (memory, cpu_kind) = unsafe {
+        (
+            parts.add(0x18).cast::<u64>().read_unaligned() as usize,
+            parts.add(0x10).read(),
+        )
+    };
+    victory_hle::wcheap::released(memory, cpu_kind);
+    // SAFETY: original prologue saved by `detour`.
+    let original: extern "system" fn(*const u8) -> u64 =
+        unsafe { std::mem::transmute(RELEASE_PARTS.load(Ordering::Acquire)) };
+    original(parts)
+}
+
+extern "system" fn ring_filled(ring: *mut u8, flags: u32, factory: *const u8) -> u64 {
+    // SAFETY: original prologue saved by `detour`.
+    let original: extern "system" fn(*mut u8, u32, *const u8) -> u64 =
+        unsafe { std::mem::transmute(RING_FILL.load(Ordering::Acquire)) };
+    victory_hle::wcheap::ring_filling(true);
+    let result = original(ring, flags, factory);
+    victory_hle::wcheap::ring_filling(false);
+    result
+}
+
+extern "system" fn taken_rings_made<const N: usize>(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    // SAFETY: original prologue saved by `detour`.
+    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(TAKEN_RINGS[N].load(Ordering::Acquire)) };
+    victory_hle::wcheap::taken_rings_making(true);
+    let result = original(a, b, c, d);
+    victory_hle::wcheap::taken_rings_making(false);
+    result
+}
+
+/// Detours write-combined heap buffer creation, locks, unlocks, and releases
+/// so unlocked CPU-uploaded buffers become final ranges (`victory_gpu::wcheap`).
+pub fn wcheap_final(blake3_hex: &str, base: usize) {
+    let Some(h) = victory_game::hooks::hooks(blake3_hex) else {
+        tracing::warn!("hook: none for this build (write-combined heap)");
+        return;
+    };
+    let (Some(writes), Some(pieces)) = (h.wcheap, h.pieces) else {
+        tracing::warn!("hook: incomplete table for write-combined heap");
+        return;
+    };
+    let detours = [
+        ("gbuf_release_parts", &writes.release, buffer_parts_released as *const () as usize, &RELEASE_PARTS),
+        ("tex_unlock", &writes.unlock, tex_unlocking as *const () as usize, &TEX_UNLOCK),
+        ("tex_lock", &pieces.lock, tex_locking as *const () as usize, &TEX_LOCK),
+        ("gbuf_create_resource", &pieces.create, gbuf_creating as *const () as usize, &GBUF_CREATE),
+        ("gbuf_ring_fill", &writes.ring_fill, ring_filled as *const () as usize, &RING_FILL),
+    ];
+    for (name, f, hook, original) in detours {
+        // SAFETY: exact build image mapped at `base`, verified by entry bytes, before title runs.
+        match unsafe { victory_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (write-combined heap)", f.rva),
+            Err(e) => {
+                tracing::warn!("hook: {name} at title+{:#x} not placed: {e} (write-combined heap)", f.rva);
+                return;
+            }
+        }
+    }
+    let taken_hooks = [
+        taken_rings_made::<0> as *const () as usize,
+        taken_rings_made::<1> as *const () as usize,
+        taken_rings_made::<2> as *const () as usize,
+        taken_rings_made::<3> as *const () as usize,
+    ];
+    for ((f, hook), original) in writes.taken_rings.iter().zip(taken_hooks).zip(&TAKEN_RINGS) {
+        // SAFETY: exact build image mapped at `base`, before title runs.
+        if let Err(e) = unsafe { victory_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            tracing::warn!("hook: taken ring creator at title+{:#x} not placed: {e}", f.rva);
+        }
+    }
+}
+
+static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
+
+extern "system" fn phases_created() -> u64 {
+    // SAFETY: original prologue saved by `detour`.
+    let original: extern "system" fn() -> u64 =
+        unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
+    let result = original();
+    victory_hle::modules::d3d12x::wait_until_all_made();
+    result
+}
+
+/// Detours `frame_render_phases_create` so the title waits for queued host
+/// pipelines on the loading screen before starting gameplay.
+pub fn render_phases_create(blake3_hex: &str, base: usize) {
+    let Some(f) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases_create) else {
+        tracing::warn!("hook: none for this build (frame_render_phases_create)");
+        return;
+    };
+    // SAFETY: exact build image mapped at `base`, verified by entry bytes, before title runs.
+    match unsafe { victory_loader::detour(base + f.rva, f.entry, f.rip_relative, phases_created as *const () as usize, &PHASES_CREATE) } {
+        Ok(()) => tracing::debug!("hook: frame_render_phases_create at title+{:#x} (pipeline barrier)", f.rva),
+        Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}", f.rva),
+    }
+}

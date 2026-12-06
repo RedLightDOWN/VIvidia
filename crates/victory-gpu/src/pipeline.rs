@@ -465,6 +465,12 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Waits until all queued host pipelines are compiled.
+#[cfg(windows)]
+pub fn wait_until_all_made() {
+    make::wait_until_all_made();
+}
+
 /// Draws and dispatches asked of pipelines left out on purpose since the last
 /// call (ray-tracing passes without the structure builder).
 #[cfg(windows)]
@@ -764,6 +770,8 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(windows)]
 pub(crate) mod host;
+/// Compiled host pipelines kept on disk, one cached blob each (`VICTORY_PIPELINE_BLOBS`).
+pub(crate) mod blobs;
 #[cfg(windows)]
 pub mod known;
 #[cfg(windows)]
@@ -791,12 +799,23 @@ pub(crate) fn library_removal_note() -> String {
 /// early, in `dir` (a folder of the cache) across runs.
 #[cfg(windows)]
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
-    library::use_pipeline_cache(dir);
+    library::use_pipeline_cache(dir.clone());
+    // One cached blob per pipeline (`VICTORY_PIPELINE_BLOBS`), beside the
+    // library's file; off, nothing is read or written there.
+    if blobs::on() {
+        blobs::use_pipeline_cache(dir);
+    }
 }
 
 /// Saves the pipeline cache now if anything was added (at the end of a run).
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
+    if blobs::on() {
+        // The blobs are written as their pipelines are made: nothing is
+        // written whole at the end.
+        blobs::end();
+        return;
+    }
     library::save(true);
 }
 

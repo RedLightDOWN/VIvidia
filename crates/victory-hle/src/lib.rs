@@ -32,7 +32,11 @@ pub use victory_gpu::nvprofile;
 #[cfg(windows)]
 pub use victory_gpu::reflex;
 #[cfg(windows)]
+pub use victory_gpu::streamed;
+#[cfg(windows)]
 pub use victory_gpu::streamline;
+#[cfg(windows)]
+pub use victory_gpu::wcheap;
 pub use victory_gpu::save_share;
 #[cfg(windows)]
 pub use victory_gpu::reserve_upload_space;
