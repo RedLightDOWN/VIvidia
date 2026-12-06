@@ -273,6 +273,20 @@ fn screens_first() -> bool {
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
+/// Queued pipelines finished by workers so far (used to detect stalled compiles).
+static FINISHED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether `wait_until_all_made` waits for queued pipelines (`VICTORY_PIPELINE_WAIT=0`: no).
+fn waits() -> bool {
+    static WAITS: OnceLock<bool> = OnceLock::new();
+    *WAITS.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT").is_none_or(|v| v != "0"))
+}
+
+/// With at most this many pipelines left and no progress for [`STUCK_AFTER`],
+/// stop blocking the title's startup on the remaining compiles.
+const STUCK_LEFT: u64 = 16;
+const STUCK_AFTER: Duration = Duration::from_secs(90);
+
 /// Draws and dispatches (direct and indirect) asked of a pipeline left out on
 /// purpose ([`left_out`]), since the last [`take_left_out`].
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
@@ -291,10 +305,24 @@ pub(crate) fn waiting() -> u64 {
 /// at the end of `frame_render_phases_create` so gameplay does not start while
 /// pipelines are still compiling on background workers.
 pub fn wait_until_all_made() {
+    if !waits() {
+        return;
+    }
     let began = Instant::now();
     let queued = WAITING.load(Ordering::Relaxed);
+    let mut last = (FINISHED.load(Ordering::Relaxed), Instant::now());
     while WAITING.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
+        let now = FINISHED.load(Ordering::Relaxed);
+        if now != last.0 {
+            last = (now, Instant::now());
+        } else {
+            let left = WAITING.load(Ordering::Relaxed);
+            if left <= STUCK_LEFT && last.1.elapsed() >= STUCK_AFTER {
+                tracing::warn!(left, "pipelines: stuck, the title goes on without them");
+                break;
+            }
+        }
     }
     tracing::info!(
         queued_at_its_start = queued,
@@ -606,6 +634,7 @@ fn workers() -> bool {
                             queue.slow_now -= 1;
                             AVAILABLE.notify_all();
                         }
+                        FINISHED.fetch_add(1, Ordering::Relaxed);
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();
                         } else {

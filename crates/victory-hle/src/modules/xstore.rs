@@ -1,8 +1,8 @@
 //! XStore as an offline console answers it: the game's own licence is
-//! local and active (a full, owned game); the user owns no add-ons; what
-//! needs the store service (catalog, consumables, purchase and update
-//! pages, collection ids, update checks) fails with the documented store
-//! network error.
+//! local and active (a full, owned game); the user owns no add-ons unless
+//! explicitly named in `VICTORY_OWNED`; what needs the store service
+//! (catalog, consumables, purchase and update pages, collection ids, update
+//! checks) fails with the documented store network error.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
@@ -141,18 +141,45 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// The user owns no durables: their licences are not valid.
+fn parse_owned_ids(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// The store ids of add-ons the user owns on their console account
+/// (`VICTORY_OWNED`: comma-separated store ids). Not set: none, as before.
+/// Only durables explicitly listed here receive a valid licence; nothing is
+/// granted by pattern or to arbitrary ids.
+fn owned_ids() -> &'static [String] {
+    static OWNED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    OWNED.get_or_init(|| {
+        let ids = parse_owned_ids(&std::env::var("VICTORY_OWNED").unwrap_or_default());
+        tracing::info!(owned = ?ids, "store: add-ons the user owns (VICTORY_OWNED)");
+        ids
+    })
+}
+
+/// A durable's licence is valid if the user owns it ([`owned_ids`]). Every
+/// requested id is logged once with the result so ids a title asks for can
+/// be read from the log.
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "durable not owned"
-    );
-    license_for(false, block)
+    let id = text(store_id).unwrap_or_default();
+    let owned = owned_ids().iter().any(|o| o.eq_ignore_ascii_case(&id));
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|s| s.eq_ignore_ascii_case(&id)) {
+        said.push(id.to_string());
+        tracing::info!(store_id = %id, owned, "store: durable licence asked");
+    }
+    drop(said);
+    license_for(owned, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
@@ -614,6 +641,16 @@ mod tests {
         assert_eq!(
             query(&OBJECT, c"9NOTINSTALLED".as_ptr(), 33, id.as_mut_ptr()),
             E_INVALIDARG
+        );
+    }
+
+    #[test]
+    fn parses_comma_separated_owned_store_ids() {
+        assert!(parse_owned_ids("").is_empty());
+        assert!(parse_owned_ids(" , , ").is_empty());
+        assert_eq!(
+            parse_owned_ids(" abc123 , def456,"),
+            vec!["ABC123".to_owned(), "DEF456".to_owned()]
         );
     }
 }

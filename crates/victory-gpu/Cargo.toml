@@ -16,6 +16,7 @@ victory-formats.workspace = true
 victory-pipeline.workspace = true
 victory-shader = { workspace = true, features = ["host"] }
 victory-simd.workspace = true
+victory-tracy.workspace = true
 
 [build-dependencies]
 blake3.workspace = true
@@ -26,6 +27,10 @@ tempfile.workspace = true
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
+# A Tracy profiler client (victory-tracy): zones per submission, list and pass.
+tracy = ["victory-tracy/tracy"]
+# NVIDIA's Aftermath (aftermath.rs, VICTORY_AFTERMATH): the driver's record of a fault.
+aftermath = []
 
 [lints]
 workspace = true
