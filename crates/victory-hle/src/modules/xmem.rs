@@ -238,9 +238,14 @@ pub extern "system" fn XMemVirtualAlloc(
         }
         protect = PAGE_NOACCESS;
     }
+    let asked_kind = kind;
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
+    }
+    let on_demand = !placeholder && victory_gpu::wcdemand::on_demand(asked_kind, flags, asked);
+    if on_demand {
+        kind = (kind & !MEM_COMMIT) | MEM_RESERVE;
     }
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
     parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
@@ -297,9 +302,12 @@ pub extern "system" fn XMemVirtualAlloc(
         );
     }
     if !at.is_null() && !placeholder {
+        if on_demand {
+            victory_gpu::wcdemand::reserved(at as usize, size, protect);
+        }
         victory_gpu::title_memory_allocated(at as usize, size);
         #[cfg(windows)]
-        victory_gpu::wcheap::note_reservation(at as usize, size, kind, flags, asked);
+        victory_gpu::wcheap::note_reservation(at as usize, size, asked_kind, flags, asked);
     }
     // Write-combined: memory the title's CPU writes and does not read.
     if !at.is_null() && asked & 0x400 != 0 {

@@ -496,3 +496,140 @@ pub fn rain_height_range(blake3_hex: &str, base: usize) {
     }
     tracing::debug!("hook: rain height range snapshotted at title+{:#x}", f.rva);
 }
+
+const WC_HEAP: u64 = 0xF000_0000;
+const ALIAS_PAGES: u32 = 0x8000;
+
+static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
+static WC_HEAP_FREE: AtomicUsize = AtomicUsize::new(0);
+
+extern "system" fn wc_heap_alloc(allocator: u64, size: u64, align: u64) -> u64 {
+    // SAFETY: the function as it was, with its arguments.
+    let original: extern "system" fn(u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(WC_HEAP_ALLOC.load(Ordering::Acquire)) };
+    let at = original(allocator, size, align);
+    victory_hle::wcdemand::allocated(allocator as usize, at as usize, size as usize);
+    at
+}
+
+extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
+    victory_hle::wcdemand::freeing(allocator as usize, at as usize);
+    // SAFETY: the function as it was, with its arguments; its `rax` is passed back.
+    let original: extern "system" fn(u64, u64) -> u64 =
+        unsafe { std::mem::transmute(WC_HEAP_FREE.load(Ordering::Acquire)) };
+    original(allocator, at)
+}
+
+/// Expands the title's write-combined heap (committed on demand via
+/// `victory_gpu::wcdemand`) and alias pool page table.
+pub fn capacities(blake3_hex: &str, base: usize) {
+    let Some(c) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) else {
+        tracing::warn!("hook: none for this build (capacities)");
+        return;
+    };
+    let entries = [
+        ("xmem_extheap_alloc_vfn", c.wc_heap_alloc, wc_heap_alloc as *const () as usize, &WC_HEAP_ALLOC),
+        ("xmem_extheap_free_vfn", c.wc_heap_free, wc_heap_free as *const () as usize, &WC_HEAP_FREE),
+    ];
+    // SAFETY: the image is mapped at `base`; each entry's bytes are read.
+    let differs = entries
+        .iter()
+        .find(|(_, f, ..)| unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry);
+    match differs {
+        Some((name, f, ..)) => tracing::warn!("hook: {name} at title+{:#x} is not the code the table names", f.rva),
+        None => {
+            // SAFETY: exact image hash, mapped at `base`, verified above, before title runs.
+            let placed = entries.iter().all(|&(name, f, hook, original)| {
+                match unsafe { victory_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva);
+                        false
+                    }
+                }
+            });
+            if placed {
+                victory_hle::wcdemand::arm(base + c.wc_heap_allocator);
+                tracing::debug!("hook: write-combined heap reserved, committed on demand");
+            }
+        }
+    }
+    let heap = c
+        .wc_heap
+        .iter()
+        // SAFETY: exact image hash, mapped at `base`, before title runs.
+        .filter(|&&(rva, size)| match unsafe {
+            victory_loader::patch(base + rva, &size.to_le_bytes(), &WC_HEAP.to_le_bytes())
+        } {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("hook: write-combined heap size at title+{rva:#x} not patched: {e}");
+                false
+            }
+        })
+        .count();
+    tracing::debug!(
+        "hook: write-combined heap of {WC_HEAP:#x} bytes in {heap} of {} rows",
+        c.wc_heap.len()
+    );
+
+    let table = match victory_loader::near_data(base + c.alias_page_table, ALIAS_PAGES as usize * 8) {
+        Ok(table) => table,
+        Err(e) => {
+            tracing::warn!("hook: alias pool not enlarged: {e}");
+            return;
+        }
+    };
+    let lea = |rva: usize, head: [u8; 3], to: usize| -> Option<[u8; 7]> {
+        let disp = i32::try_from(to as i64 - (base + rva + 7) as i64).ok()?;
+        let mut code = [0u8; 7];
+        code[..3].copy_from_slice(&head);
+        code[3..].copy_from_slice(&disp.to_le_bytes());
+        Some(code)
+    };
+    let image = base + c.alias_page_table;
+    let mut moved = 0;
+    for &(rva, head) in &c.alias_page_table_uses {
+        let done = match (lea(rva, head, image), lea(rva, head, table)) {
+            (Some(old), Some(new)) => unsafe { victory_loader::patch(base + rva, &old, &new) }.map_err(|e| e.to_string()),
+            _ => Err("the table of ours is out of reach".to_owned()),
+        };
+        if let Err(e) = done {
+            tracing::warn!("hook: alias pool not enlarged: its page table's use at title+{rva:#x}: {e}");
+            break;
+        }
+        moved += 1;
+    }
+    if moved < c.alias_page_table_uses.len() {
+        for &(rva, head) in &c.alias_page_table_uses[..moved] {
+            if let (Some(old), Some(new)) = (lea(rva, head, image), lea(rva, head, table)) {
+                let _ = unsafe { victory_loader::patch(base + rva, &new, &old) };
+            }
+        }
+        return;
+    }
+    let pages = c
+        .alias_pages
+        .iter()
+        .filter(|&&(rva, opcode, count)| {
+            let code = |n: u32| {
+                let mut code = [opcode; 5];
+                code[1..].copy_from_slice(&n.to_le_bytes());
+                code
+            };
+            // SAFETY: exact image hash, mapped at `base`, before title runs.
+            match unsafe { victory_loader::patch(base + rva, &code(count), &code(ALIAS_PAGES)) } {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!("hook: alias pool page count at title+{rva:#x} not patched: {e}");
+                    false
+                }
+            }
+        })
+        .count();
+    tracing::debug!(
+        "hook: alias pool of {ALIAS_PAGES:#x} pages ({} MiB) in {pages} of {} console models",
+        ALIAS_PAGES as usize >> 4,
+        c.alias_pages.len()
+    );
+}

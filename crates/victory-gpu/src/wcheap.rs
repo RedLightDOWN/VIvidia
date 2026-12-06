@@ -14,6 +14,10 @@ use crate::finals::{Class, Ended};
 /// `XMemVirtualAlloc(0, size, MEM_COMMIT | MEM_RESERVE | 2 MiB pages, 0x283, 0x2404)`.
 const WC_HEAP: (u32, u64, u32) = (0x2000_3000, 0x283, 0x2404);
 
+pub(crate) fn is_wc_heap(kind: u32, flags: u64, protect: u32) -> bool {
+    (kind, flags, protect) == WC_HEAP
+}
+
 static WC_HEAPS: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
 static ANY_WC_HEAP: AtomicBool = AtomicBool::new(false);
 

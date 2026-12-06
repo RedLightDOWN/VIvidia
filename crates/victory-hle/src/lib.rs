@@ -37,6 +37,8 @@ pub use victory_gpu::streamed;
 #[cfg(windows)]
 pub use victory_gpu::streamline;
 #[cfg(windows)]
+pub use victory_gpu::wcdemand;
+#[cfg(windows)]
 pub use victory_gpu::wcheap;
 pub use victory_gpu::save_share;
 #[cfg(windows)]

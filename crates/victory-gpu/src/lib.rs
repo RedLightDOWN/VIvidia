@@ -109,6 +109,8 @@ mod tiles;
 #[cfg(windows)]
 pub mod streamed;
 #[cfg(windows)]
+pub mod wcdemand;
+#[cfg(windows)]
 pub mod wcheap;
 pub mod signature;
 #[cfg(windows)]
