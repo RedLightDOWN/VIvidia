@@ -873,6 +873,7 @@ fn card_clock_line(frames: f64, ms: f64) {
          had not submitted; the submitting thread stood waiting for the card {stood:.1} ms",
         if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
     );
+    crate::reflex::line();
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture

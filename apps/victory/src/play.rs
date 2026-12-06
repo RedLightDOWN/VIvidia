@@ -194,6 +194,7 @@ const KEPT: &[&str] = &[
     "VICTORY_SIMD",
     "VICTORY_SIMD_AUDIO",
     "VICTORY_SIMD_FMA",
+    "VICTORY_REFLEX",
 ];
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];

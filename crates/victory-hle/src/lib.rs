@@ -28,6 +28,8 @@ pub use victory_gpu::console;
 #[cfg(windows)]
 pub use victory_gpu::nvprofile;
 #[cfg(windows)]
+pub use victory_gpu::reflex;
+#[cfg(windows)]
 pub use victory_gpu::streamline;
 pub use victory_gpu::save_share;
 #[cfg(windows)]

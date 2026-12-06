@@ -1038,12 +1038,16 @@ extern "system" fn present(
             .filter(|&over_res| base_res != Some(over_res))
             .and_then(take_copy);
         let resource = texture.as_ref().map_or(0, |t| t.0);
+        #[cfg(windows)]
+        let reflex = crate::reflex::present_begin();
         behind::present(
             this,
             texture.map(|(_, copy, state)| (copy, state)),
             overlay.map(|(_, copy, state)| (copy, state)),
             Shown { frame, resource },
         );
+        #[cfg(windows)]
+        crate::reflex::present_end(reflex);
         called.end();
         #[cfg(feature = "diagnostics")]
         frame_ends();
@@ -1074,12 +1078,16 @@ extern "system" fn present(
                     (over_res, over_tex, over_state)
                 })
             });
+        #[cfg(windows)]
+        let reflex = crate::reflex::present_begin();
         show_planes(
             texture,
             state,
             overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
             Shown { frame, resource: resource as usize },
         );
+        #[cfg(windows)]
+        crate::reflex::present_end(reflex);
         crate::resource::host_transition(resource, state);
         if let Some((over_res, _, over_state)) = overlay {
             crate::resource::host_transition(over_res, over_state);
