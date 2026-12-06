@@ -467,6 +467,7 @@ fn sweep_pass() {
     uav_pool::trim_uav_spare(pressured);
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
+    crate::slotfree::send();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();

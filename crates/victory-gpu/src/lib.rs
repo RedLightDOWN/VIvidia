@@ -101,6 +101,8 @@ pub mod shader_cache;
 #[cfg(windows)]
 pub mod shader_replace;
 #[cfg(windows)]
+pub mod slotfree;
+#[cfg(windows)]
 mod memory;
 #[cfg(windows)]
 pub mod nvprofile;

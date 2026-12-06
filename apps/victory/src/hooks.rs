@@ -633,3 +633,29 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         c.alias_pages.len()
     );
 }
+
+static VIEW_POOL_FREE: AtomicUsize = AtomicUsize::new(0);
+
+extern "system" fn view_pool_freed(slot: u64) -> u64 {
+    victory_hle::slotfree::defer(slot);
+    0
+}
+
+/// Detours `desc_view_pool_free` so freed descriptor slots wait until in-flight
+/// submissions finish before returning to the title's LIFO pool.
+pub fn view_pool_free(blake3_hex: &str, base: usize) {
+    let Some(f) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.view_pool_free) else {
+        tracing::warn!("hook: none for this build (desc_view_pool_free)");
+        return;
+    };
+    // SAFETY: exact build image mapped at `base`, before title runs.
+    match unsafe {
+        victory_loader::detour(base + f.rva, f.entry, f.rip_relative, view_pool_freed as *const () as usize, &VIEW_POOL_FREE)
+    } {
+        Ok(()) => {
+            victory_hle::slotfree::placed(VIEW_POOL_FREE.load(Ordering::Acquire));
+            tracing::debug!("hook: desc_view_pool_free at title+{:#x} (deferred slotfree)", f.rva);
+        }
+        Err(e) => tracing::warn!("hook: desc_view_pool_free at title+{:#x} not placed: {e}", f.rva),
+    }
+}
