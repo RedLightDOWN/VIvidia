@@ -523,6 +523,9 @@ extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
 /// Expands the title's write-combined heap (committed on demand via
 /// `victory_gpu::wcdemand`) and alias pool page table.
 pub fn capacities(blake3_hex: &str, base: usize) {
+    if std::env::var_os("VICTORY_WC_DEMAND").is_none_or(|v| v != "1") {
+        return;
+    }
     let Some(c) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) else {
         tracing::warn!("hook: none for this build (capacities)");
         return;

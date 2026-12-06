@@ -49,7 +49,11 @@ static LOADED: OnceLock<HashMap<(String, &'static str), File>> = OnceLock::new()
 static APPLIED: AtomicU64 = AtomicU64::new(0);
 
 fn folder() -> Option<PathBuf> {
-    if let Some(named) = std::env::var_os("VICTORY_SHADER_REPLACE").filter(|v| !v.is_empty()) {
+    let named = std::env::var_os("VICTORY_SHADER_REPLACE").filter(|v| !v.is_empty())?;
+    if named == "0" {
+        return None;
+    }
+    if named != "1" {
         return Some(PathBuf::from(named));
     }
     let exe = std::env::current_exe().ok()?;
