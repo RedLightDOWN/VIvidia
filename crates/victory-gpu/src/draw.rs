@@ -2098,6 +2098,18 @@ impl State {
                         }
                         continue;
                     }
+                    if t.replaced && srv && slot == crate::shader_replace::SLOT_TABLES {
+                        if let Some(gpu) = crate::shader_replace::identity_table_lists_gpu() {
+                            self.root_arg(l, compute, param, crate::root_args::Kind::Srv, gpu);
+                        }
+                        continue;
+                    }
+                    if t.replaced && srv && slot == crate::shader_replace::SLOT_SHIFTS {
+                        if let Some(gpu) = crate::shader_replace::zero_view_shifts_gpu() {
+                            self.root_arg(l, compute, param, crate::root_args::Kind::Srv, gpu);
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_TABLE_STRIDES {
                         // Ours: the shader inspects typed view kinds for its
                         // descriptor tables only (already mirrored by `tables`),

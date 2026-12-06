@@ -526,6 +526,8 @@ impl HostPipeline {
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
+                            || slot == crate::shader_replace::SLOT_TABLES
+                            || slot == crate::shader_replace::SLOT_SHIFTS
                             || slot == victory_shader::emit::SLOT_VIEW_ADDRESSES
                             || slot == victory_shader::emit::SLOT_MEMORY
                     };
@@ -633,13 +635,29 @@ impl HostPipeline {
                 ..Default::default()
             };
             let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
-            let made = super::library::pipeline(
-                &name,
-                // SAFETY: the description points at live data.
-                |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
-                // SAFETY: as above.
-                || unsafe { host.device.CreateComputePipelineState(&desc) },
-            );
+            let made = if super::blobs::on() {
+                // One blob per pipeline (`crate::pipeline::blobs`): the host's
+                // library is not written whole for this one.
+                super::blobs::pipeline(&name, "compute", |cached| {
+                    let mut d = desc.clone();
+                    if let Some(blob) = cached {
+                        d.CachedPSO = D3D12_CACHED_PIPELINE_STATE {
+                            pCachedBlob: blob.as_ptr().cast(),
+                            CachedBlobSizeInBytes: blob.len(),
+                        };
+                    }
+                    // SAFETY: the description points at live data.
+                    unsafe { host.device.CreateComputePipelineState(&d) }
+                })
+            } else {
+                super::library::pipeline(
+                    &name,
+                    // SAFETY: the description points at live data.
+                    |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
+                    // SAFETY: as above.
+                    || unsafe { host.device.CreateComputePipelineState(&desc) },
+                )
+            };
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
@@ -781,6 +799,19 @@ impl HostPipeline {
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
+            }
+            if super::blobs::on() {
+                return super::blobs::pipeline(name, "graphics", |cached| {
+                    let mut d = (*desc).clone();
+                    if let Some(blob) = cached {
+                        d.CachedPSO = D3D12_CACHED_PIPELINE_STATE {
+                            pCachedBlob: blob.as_ptr().cast(),
+                            CachedBlobSizeInBytes: blob.len(),
+                        };
+                    }
+                    // SAFETY: the description points at live data.
+                    unsafe { host.device.CreateGraphicsPipelineState(&d) }
+                });
             }
             super::library::pipeline(
                 name,

@@ -374,6 +374,7 @@ pub fn run(
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
     // SAFETY: imports are bound; from here on we run title code.
+    victory_hle::shader_replace::open();
     victory_hle::modules::placement::start();
     crate::subrender::recording_threads(&hash, image.base());
     crate::hooks::constant_uploads(&hash, image.base());

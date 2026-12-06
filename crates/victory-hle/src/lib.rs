@@ -33,6 +33,8 @@ pub use victory_gpu::nvprofile;
 #[cfg(windows)]
 pub use victory_gpu::reflex;
 #[cfg(windows)]
+pub use victory_gpu::shader_replace;
+#[cfg(windows)]
 pub use victory_gpu::streamed;
 #[cfg(windows)]
 pub use victory_gpu::streamline;
