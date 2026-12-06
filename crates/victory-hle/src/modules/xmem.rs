@@ -198,6 +198,8 @@ pub extern "system" fn XMemVirtualAlloc(
             victory_gpu::title_memory_write_combined(at, size);
         }
         note_protection(protect, kind, flags, at, size);
+        #[cfg(windows)]
+        victory_gpu::fillclose::note_reservation(at, size, protect);
         return at as *mut c_void;
     }
     if !base.is_null() && kind & MEM_REPLACE_PLACEHOLDER != 0 && in_private_heap(base as usize, size) {
@@ -205,6 +207,8 @@ pub extern "system" fn XMemVirtualAlloc(
             victory_gpu::title_memory_write_combined(base as usize, size);
         }
         note_gpu_protection(base as usize, size, protect);
+        #[cfg(windows)]
+        victory_gpu::fillclose::note_reservation(base as usize, size, protect);
         return base;
     }
     let (lowest, highest) = address_range(flags);
@@ -233,6 +237,8 @@ pub extern "system" fn XMemVirtualAlloc(
             // Part of a placeholder the title split: it stays one.
             if !base.is_null() {
                 note_gpu_protection(base as usize, size, asked);
+                #[cfg(windows)]
+                victory_gpu::fillclose::note_reservation(base as usize, size, asked);
             }
             return base;
         }
@@ -300,6 +306,10 @@ pub extern "system" fn XMemVirtualAlloc(
             at = format_args!("{at:p}"),
             "XMemVirtualAlloc"
         );
+    }
+    if !at.is_null() {
+        #[cfg(windows)]
+        victory_gpu::fillclose::note_reservation(at as usize, size, asked);
     }
     if !at.is_null() && !placeholder {
         if on_demand {

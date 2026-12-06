@@ -43,6 +43,8 @@ pub mod dxgi;
 mod external;
 pub mod fence;
 #[cfg(windows)]
+pub mod fillclose;
+#[cfg(windows)]
 mod finals;
 pub mod frame;
 #[cfg(windows)]
