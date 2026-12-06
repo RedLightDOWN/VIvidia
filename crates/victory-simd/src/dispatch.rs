@@ -14,6 +14,7 @@ pub enum SimdMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Subsystem {
     Memory,
+    Audio,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +22,8 @@ pub struct SimdConfig {
     pub asked: SimdMode,
     pub vector: bool,
     pub memory: bool,
+    pub audio: bool,
+    pub fma: bool,
     pub verify: bool,
     pub cpu: CpuFeatures,
 }
@@ -59,6 +62,8 @@ impl SimdConfig {
             asked,
             vector,
             memory: vector && toggled("VICTORY_SIMD_MEMORY"),
+            audio: vector && toggled("VICTORY_SIMD_AUDIO"),
+            fma: vector && cpu.fma && asked_for("VICTORY_SIMD_FMA"),
             verify: vector && asked_for("VICTORY_SIMD_VERIFY"),
             cpu,
         };
@@ -68,6 +73,7 @@ impl SimdConfig {
     pub fn enabled(&self, subsystem: Subsystem) -> bool {
         match subsystem {
             Subsystem::Memory => self.memory,
+            Subsystem::Audio => self.audio,
         }
     }
 }
@@ -89,6 +95,8 @@ pub fn config() -> &'static SimdConfig {
             mode = ?config.asked,
             vector = config.vector,
             memory = config.memory,
+            audio = config.audio,
+            fma = config.fma,
             verify = config.verify,
             "SIMD kernels"
         );

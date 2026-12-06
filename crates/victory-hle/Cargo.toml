@@ -11,6 +11,7 @@ publish.workspace = true
 victory-gpu.workspace = true
 victory-loader.workspace = true
 victory-pe.workspace = true
+victory-simd.workspace = true
 victory-formats.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
@@ -56,6 +57,9 @@ tempfile.workspace = true
 [features]
 # Debugging switches (scripted keys and the like).
 diagnostics = ["victory-gpu/diagnostics", "victory-loader/diagnostics", "dep:windows", "dep:windows-core"]
+# NVIDIA's Aftermath on the GPU side (`victory-gpu/aftermath`): the driver's
+# own record of a GPU fault. Off in every build unless asked for.
+aftermath = ["victory-gpu/aftermath"]
 
 [lints]
 workspace = true
