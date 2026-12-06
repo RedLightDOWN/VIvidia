@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// Patches constant-buffer uploads to align allocations to 256 bytes in the
 /// transient pool so host command lists bind them in-place without scratch copies.
 pub fn constant_uploads(blake3_hex: &str, base: usize) {
+    if std::env::var_os("VICTORY_CONST_256").is_none_or(|v| v != "1") {
+        return;
+    }
     let Some(hooks) = victory_game::hooks::hooks(blake3_hex).filter(|h| !h.constant_alignments.is_empty()) else {
         tracing::warn!("hook: none for this build (constant buffer uploads): tables' constant views are copied");
         return;
