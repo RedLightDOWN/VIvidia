@@ -27,6 +27,18 @@ use crate::{HleExport, HleModule};
 // GPL-3.0-or-later clean-room HID parsing.
 #[cfg(any(windows, test))]
 mod playstation;
+#[cfg(windows)]
+pub(crate) mod menumouse;
+#[cfg(windows)]
+pub(crate) mod mnk;
+#[cfg(windows)]
+pub(crate) use mnk::aim_settings;
+
+/// The F1 settings menu has the input.
+#[cfg(windows)]
+pub(crate) fn f1_open() -> bool {
+    mnk::MENU_OPEN.load(Ordering::Relaxed)
+}
 
 /// Stops the motors of the PlayStation pads read over HID, before the
 /// process ends (XInput pads stop by themselves when it does).
@@ -584,7 +596,11 @@ impl State {
         let mut events = std::mem::take(&mut self.pending);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            #[cfg(windows)]
+            let base = mnk::sample(&keys).unwrap_or_else(|| fallback(&keys));
+            #[cfg(not(windows))]
+            let base = fallback(&keys);
+            let pad = pads.into_iter().flatten().fold(base, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -593,6 +609,11 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
+        #[cfg(windows)]
+        let fallback = mnk::sample(&keys)
+            .map(Value::Pad)
+            .or_else(|| (!any_pad).then(|| Value::Pad(fallback(&keys))));
+        #[cfg(not(windows))]
         let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
@@ -673,6 +694,8 @@ type Out = *mut *const c_void;
 /// The DLL's only export (ordinal 1): the input object, static and shared.
 pub extern "system" fn GameInputCreate(out: *mut This) -> HRESULT {
     tracing::info!("GameInputCreate");
+    #[cfg(windows)]
+    victory_gpu::on_window_input(mnk::window_message);
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -1350,7 +1373,9 @@ mod host {
 
         fn keys(&mut self) -> Vec<KeyState> {
             // The F1 settings menu takes the keyboard while it is shown.
-            if victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+            let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+            mnk::MENU_OPEN.store(menu_open, std::sync::atomic::Ordering::Relaxed);
+            if menu_open {
                 return Vec::new();
             }
             let mut down = scripted();

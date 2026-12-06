@@ -11872,12 +11872,33 @@ fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     Ok(HWND(hwnd as *mut _))
 }
 
+/// What the input side (`victory-hle` gameinput's mouse and keyboard) does
+/// with a window message: `Some(result)` when it handled it (the procedure
+/// returns that), `None` to go on.
+pub type WindowInput = fn(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize>;
+
+static WINDOW_INPUT: OnceLock<WindowInput> = OnceLock::new();
+
+/// Sets the input side's handler of window messages, once.
+pub fn on_window_input(f: WindowInput) {
+    let _ = WINDOW_INPUT.set(f);
+}
+
+/// For the procedure of a window (the title's, through `victory-hle`, or
+/// ours): what the input side made of `message`.
+pub fn window_input(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    WINDOW_INPUT.get().and_then(|f| f(hwnd, message, wparam, lparam))
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(result) = window_input(hwnd.0, message, wparam.0, lparam.0) {
+        return LRESULT(result);
+    }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
