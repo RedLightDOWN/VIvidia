@@ -199,6 +199,7 @@ const KEPT: &[&str] = &[
     "VICTORY_REFLEX",
     "VICTORY_MNK_BINDINGS",
     "VICTORY_SUBRENDER_WORKERS",
+    "VICTORY_TEXTURE_DROP",
 ];
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];

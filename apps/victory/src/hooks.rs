@@ -316,3 +316,183 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
         Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}", f.rva),
     }
 }
+
+static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
+static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
+
+extern "system" fn ingame_ticking(state: usize) -> usize {
+    // SAFETY: original prologue saved by `detour`.
+    let original: extern "system" fn(usize) -> usize =
+        unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    victory_hle::reflex::tick_begin();
+    let result = original(state);
+    victory_hle::reflex::tick_end();
+    result
+}
+
+extern "system" fn frame_token_posting(token: u64) -> u64 {
+    // SAFETY: original prologue saved by `detour`.
+    let original: extern "system" fn(u64) -> u64 =
+        unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
+    victory_hle::reflex::frame_posted(token);
+    original(token)
+}
+
+/// Detours the title's in-game tick and frame-token posting so NVIDIA Reflex
+/// paces simulation and attaches frame numbers to presents.
+pub fn reflex(blake3_hex: &str, base: usize) {
+    let hooks = victory_game::hooks::hooks(blake3_hex);
+    let places = [
+        ("frame_game_state_ingame_tick_q", hooks.and_then(|h| h.ingame_tick), ingame_ticking as *const () as usize, &INGAME_TICK),
+        ("frame_post_frame_token", hooks.and_then(|h| h.post_frame_token), frame_token_posting as *const () as usize, &POST_FRAME_TOKEN),
+    ];
+    for (name, function, hook, original) in places {
+        let Some(f) = function else {
+            tracing::warn!("hook: none for this build ({name}) (Reflex)");
+            continue;
+        };
+        // SAFETY: exact build image mapped at `base`, verified by entry bytes, before title runs.
+        match unsafe { victory_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva),
+            Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e} (Reflex)", f.rva),
+        }
+    }
+}
+
+static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+thread_local! {
+    static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
+    // SAFETY: original prologue saved by `detour`.
+    let original: extern "system" fn(u64, u64) -> u64 =
+        unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
+    let index = block as u32 as usize;
+    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+        // SAFETY: title's per-block written byte inside mapped image.
+        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
+    if written || GLOBAL_TABLE_INSIDE.get() {
+        return original(context, block);
+    }
+    let _held = GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    GLOBAL_TABLE_INSIDE.set(true);
+    let result = original(context, block);
+    GLOBAL_TABLE_INSIDE.set(false);
+    result
+}
+
+extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
+    global_table_bound::<0>(context, block)
+}
+
+extern "system" fn global_table_bound_compute(context: u64, block: u64) -> u64 {
+    global_table_bound::<1>(context, block)
+}
+
+/// Detours global descriptor-table binds so one recording thread at a time
+/// rewrites a block's table each frame.
+pub fn global_tables(blake3_hex: &str, base: usize) {
+    let Some(tables) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.global_tables) else {
+        tracing::warn!("hook: none for this build (global tables)");
+        return;
+    };
+    GLOBAL_TABLE_WRITTEN[0].store(base + tables.written, Ordering::Relaxed);
+    GLOBAL_TABLE_WRITTEN[1].store(tables.blocks, Ordering::Relaxed);
+    let binds = [
+        ("desc_global_table_bind_gfx_q", global_table_bound_gfx as *const () as usize),
+        ("desc_global_table_bind_compute_q", global_table_bound_compute as *const () as usize),
+    ];
+    for (((name, hook), f), original) in binds.into_iter().zip(&tables.binds).zip(&GLOBAL_TABLE_BINDS) {
+        // SAFETY: exact build image mapped at `base`, verified by entry bytes, before title runs.
+        match unsafe { victory_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (global tables)", f.rva),
+            Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e} (global tables)", f.rva),
+        }
+    }
+}
+
+fn texture_drop() -> u32 {
+    static DROP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *DROP.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_DROP")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(0, |d| d.min(2))
+    })
+}
+
+extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
+    let x = d2 * scale;
+    let i = if n == 0 {
+        0
+    } else {
+        // SAFETY: `thresholds` has `n` floats from title caller.
+        let thresholds = unsafe { std::slice::from_raw_parts(thresholds, n as usize) };
+        thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
+    };
+    3u32.saturating_sub(i as u32).saturating_sub(texture_drop())
+}
+
+/// Replaces streamed texture mip-band selection to support `VICTORY_TEXTURE_DROP`.
+pub fn stream_band_choice(blake3_hex: &str, base: usize) {
+    let Some(f) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_band) else {
+        tracing::warn!("hook: none for this build (tex_stream_band_from_thresholds)");
+        return;
+    };
+    // SAFETY: exact build image mapped at `base`, verified by entry bytes, before title runs.
+    match unsafe { victory_loader::replace(base + f.rva, f.entry, stream_band as *const () as usize) } {
+        Ok(()) => tracing::debug!("hook: tex_stream_band_from_thresholds at title+{:#x} replaced", f.rva),
+        Err(e) => tracing::warn!("hook: tex_stream_band_from_thresholds at title+{:#x} not replaced: {e}", f.rva),
+    }
+}
+
+static RAIN_PREPARE: AtomicUsize = AtomicUsize::new(0);
+
+extern "system" fn rain_collision_prepared(phase: usize) -> u64 {
+    // SAFETY: original prologue saved by `detour`.
+    let original: extern "system" fn(usize) -> u64 =
+        unsafe { std::mem::transmute(RAIN_PREPARE.load(Ordering::Acquire)) };
+    let result = original(phase);
+    // SAFETY: `phase` is the live rain collision phase object.
+    unsafe { victory_hle::rainrange::prepared(phase) };
+    result
+}
+
+extern "system" fn rain_height_range_read() -> usize {
+    victory_hle::rainrange::read()
+}
+
+/// Snapshots rain-collision height range alongside the view so weathering
+/// heightmap builds never read next-tick heights.
+pub fn rain_height_range(blake3_hex: &str, base: usize) {
+    let Some(r) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.rain_height_range.as_ref()) else {
+        tracing::warn!("hook: none for this build (rain height range)");
+        return;
+    };
+    for site in &r.reads {
+        // SAFETY: exact build image mapped at `base`.
+        if unsafe { std::slice::from_raw_parts((base + site.rva) as *const u8, 5) } != site.bytes {
+            tracing::warn!("hook: rain height range call at title+{:#x} mismatch", site.rva);
+            return;
+        }
+    }
+    victory_hle::rainrange::hooked(r.range_at);
+    let f = &r.prepare;
+    // SAFETY: exact build image mapped at `base`, verified by entry bytes, before title runs.
+    if let Err(e) = unsafe {
+        victory_loader::detour(base + f.rva, f.entry, f.rip_relative, rain_collision_prepared as *const () as usize, &RAIN_PREPARE)
+    } {
+        tracing::warn!("hook: pass_rain_collision_render_prepare_q at title+{:#x} not placed: {e}", f.rva);
+        return;
+    }
+    for site in &r.reads {
+        // SAFETY: verified call bytes above, before title runs.
+        if let Err(e) = unsafe { victory_loader::call_site(base + site.rva, &site.bytes, rain_height_range_read as *const () as usize) } {
+            tracing::warn!("hook: rain height range call at title+{:#x} not changed: {e}", site.rva);
+        }
+    }
+    tracing::debug!("hook: rain height range snapshotted at title+{:#x}", f.rva);
+}
