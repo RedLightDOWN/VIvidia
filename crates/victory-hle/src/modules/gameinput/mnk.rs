@@ -28,6 +28,9 @@ use super::{
 /// The settings menu (F1) takes the input: the mouse rests and the cursor
 /// is left free. Set by the poll (`menu_input`).
 pub(super) static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+/// F2 frees the mouse pointer (F2 again to take it back).
+static MOUSE_RELEASED: AtomicBool = AtomicBool::new(false);
+static F2_WAS_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// Whether `vk` names a mouse button (`Mouse1`..`Mouse5` are the virtual
 /// keys 1, 2, 4, 5 and 6).
@@ -323,7 +326,7 @@ pub(crate) fn enabled() -> bool {
 /// The cursor is hidden: mouse and keyboard on, F1 closed, the cursor held
 /// at the window's centre for the look.
 pub(crate) fn hides_cursor() -> bool {
-    enabled() && !MENU_OPEN.load(Relaxed) && (crate::mouselook::captured() || mouse().centered)
+    enabled() && !MENU_OPEN.load(Relaxed) && !MOUSE_RELEASED.load(Relaxed) && (crate::mouselook::captured() || mouse().centered)
 }
 
 #[derive(Default)]
@@ -417,7 +420,15 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     let hwnd = unsafe { wm::GetForegroundWindow() };
     let mut pid = 0;
     unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
-    if MENU_OPEN.load(Relaxed) || hwnd.is_null() || pid != std::process::id() {
+    let f2_down = !hwnd.is_null() && pid == std::process::id() && !MENU_OPEN.load(Relaxed) && unsafe { GetAsyncKeyState(0x71) } < 0;
+    if f2_down && !F2_WAS_DOWN.swap(true, Relaxed) {
+        let released = !MOUSE_RELEASED.load(Relaxed);
+        MOUSE_RELEASED.store(released, Relaxed);
+        tracing::info!(released, "mouse pointer toggled via F2");
+    } else if !f2_down {
+        F2_WAS_DOWN.store(false, Relaxed);
+    }
+    if MENU_OPEN.load(Relaxed) || MOUSE_RELEASED.load(Relaxed) || hwnd.is_null() || pid != std::process::id() {
         crate::mouselook::set_captured(hwnd, false);
         *m = Mouse::default();
         *wheel() = Wheel::default();
