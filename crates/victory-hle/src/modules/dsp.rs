@@ -33,11 +33,10 @@ fn convolve_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_DSP_CONVOLVE").is_none_or(|v| v != "0"))
 }
 
-/// What the computed convolutions are scaled by: `VICTORY_DSP_GAIN`, else 2.
-/// The hardware's own scaling is not known. With the textbook 1/2048 of the
-/// inverse FFT, TVs and phone calls sounded quiet next to the rest of the
-/// mix; twice that sounded right by ear.
-const GAIN: f32 = 2.0;
+/// What the computed convolutions are scaled by: `VICTORY_DSP_GAIN`, else 1.
+/// Default 1.0 avoids clipping/crackling on loud in-world speakers and calls;
+/// set `VICTORY_DSP_GAIN=2` for louder reverb.
+const GAIN: f32 = 1.0;
 
 fn gain() -> f32 {
     static GAIN_SET: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
