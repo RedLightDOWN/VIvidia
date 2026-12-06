@@ -378,15 +378,12 @@ pub fn run(
     victory_hle::modules::placement::start();
     crate::subrender::recording_threads(&hash, image.base());
     crate::hooks::constant_uploads(&hash, image.base());
-    crate::hooks::streamed_final(&hash, image.base());
-    crate::hooks::wcheap_final(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
-    crate::hooks::view_pool_free(&hash, image.base());
     victory_hle::mouselook::install_for(&hash, image.base());
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main

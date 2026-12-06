@@ -4622,15 +4622,7 @@ impl Shadow {
             if seq.is_some_and(|s| self.stamp.current(s, a, e, start, end)) {
                 return 0;
             }
-            let b = if crate::finals::touches(a, e) {
-                if let Some((plain, copied)) = crate::finals::refresh(&self.held, a, e, |fa, fb| self.copy(fa, fb)) {
-                    copied + plain.into_iter().map(|(pa, pb)| self.update_free(pa, pb)).sum::<usize>()
-                } else {
-                    self.update_free(a, e)
-                }
-            } else {
-                self.update_free(a, e)
-            };
+            let b = self.update_free(a, e);
             if let Some(s) = seq {
                 self.stamp.mark(s, a, e, start, end);
             }
@@ -4656,21 +4648,20 @@ impl Shadow {
         update_gap(from, to)
     }
 
-    /// With `crate::stamp` on or [`crate::finals`] holding the whole span:
-    /// whether `[address, address + len)` was already brought up to date.
+    /// With `crate::stamp` on: whether `[address, address + len)` was
+    /// checked whole in this submission already.
     pub(crate) fn current(&self, address: usize, len: usize) -> bool {
+        if !crate::stamp::on() {
+            return false;
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), address.saturating_add(len).min(end));
         if self.place.is_some() || from >= to {
             return true;
         }
-        let stamp = crate::stamp::on().then(crate::stamp::now);
-        let gap_current = |a: usize, e: usize| {
-            stamp.is_some_and(|s| self.stamp.current(s, a, e, start, end))
-                || crate::finals::all_held(&self.held, a, e)
-        };
+        let seq = crate::stamp::now();
         if !self.pending_nonempty.load(Ordering::Acquire) {
-            return gap_current(from, to);
+            return self.stamp.current(seq, from, to, start, end);
         }
         let busy: Vec<(usize, usize)> = self
             .pending
@@ -4681,18 +4672,18 @@ impl Shadow {
             .filter(|&(a, e)| a < to && e > from)
             .collect();
         if busy.is_empty() {
-            return gap_current(from, to);
+            return self.stamp.current(seq, from, to, start, end);
         }
         let mut busy = busy;
         busy.sort_unstable();
         let mut at = from;
         for (a, e) in busy {
-            if a > at && !gap_current(at, a) {
+            if a > at && !self.stamp.current(seq, at, a, start, end) {
                 return false;
             }
             at = at.max(e);
         }
-        at >= to || gap_current(at, to)
+        at >= to || self.stamp.current(seq, at, to, start, end)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
@@ -4705,11 +4696,6 @@ impl Shadow {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
-            return true;
-        }
-        if !self.pending_nonempty.load(Ordering::Acquire)
-            && crate::finals::all_held(&self.held, from, to)
-        {
             return true;
         }
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
