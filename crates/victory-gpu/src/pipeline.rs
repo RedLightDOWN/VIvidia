@@ -206,28 +206,44 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
-    let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let programs = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
-        Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
-        None => Vec::new(),
-    };
+    let (meta_key, cached_meta) = crate::turbo::shader_meta_get(container);
     let host = crate::shader_cache::host_shader(container)?;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let threads = programs.iter().find_map(|p| match &p.io {
-        victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
-        _ => None,
-    });
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let used = programs
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-            )
-        })
-        .map(|p| p.used)
-        .unwrap_or_default();
+    let (stores, threads, stores_by_address, used) = match cached_meta {
+        Some(meta) => (meta.stores, meta.threads, meta.walks, meta.used),
+        None => {
+            let c = Container::parse(container).map_err(|e| e.to_string())?;
+            let programs = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
+                Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+                None => Vec::new(),
+            };
+            let stores = programs.is_empty() || programs.iter().any(stores);
+            let threads = programs.iter().find_map(|p| match &p.io {
+                victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
+                _ => None,
+            });
+            let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+            let used = programs
+                .into_iter()
+                .find(|p| {
+                    matches!(
+                        p.stage,
+                        HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
+                    )
+                })
+                .map(|p| p.used)
+                .unwrap_or_default();
+            crate::turbo::shader_meta_put(
+                meta_key,
+                crate::turbo::ShaderMeta {
+                    stores,
+                    walks: stores_by_address,
+                    threads,
+                    used: used.clone(),
+                },
+            );
+            (stores, threads, stores_by_address, used)
+        }
+    };
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
     Ok(Translated {
         host,

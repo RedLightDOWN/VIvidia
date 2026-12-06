@@ -457,10 +457,11 @@ pub(crate) fn is_all_zero(data: &[u8]) -> bool {
 pub(crate) struct ShaderMeta {
     pub(crate) stores: bool,
     pub(crate) walks: bool,
+    pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<UsedResource>,
 }
 
-const META_MAGIC: &[u8; 8] = b"NEPMETA1";
+const META_MAGIC: &[u8; 8] = b"NEPMETA2";
 
 struct MetaStore {
     map: RwLock<HashMap<u128, ShaderMeta>>,
@@ -542,13 +543,17 @@ fn load_meta_file(path: &PathBuf) -> HashMap<u128, ShaderMeta> {
     map.reserve(count.min(65_536));
     let mut pos = 12usize;
     for _ in 0..count {
-        if pos + 20 > bytes.len() {
+        if pos + 32 > bytes.len() {
             break;
         }
         let key = u128::from_le_bytes(bytes[pos..pos + 16].try_into().unwrap());
         let flags = bytes[pos + 16];
         let n_used = u16::from_le_bytes(bytes[pos + 18..pos + 20].try_into().unwrap()) as usize;
-        pos += 20;
+        let t0 = u32::from_le_bytes(bytes[pos + 20..pos + 24].try_into().unwrap());
+        let t1 = u32::from_le_bytes(bytes[pos + 24..pos + 28].try_into().unwrap());
+        let t2 = u32::from_le_bytes(bytes[pos + 28..pos + 32].try_into().unwrap());
+        let threads = (t0 > 0 && t1 > 0 && t2 > 0).then_some([t0, t1, t2]);
+        pos += 32;
         let record_bytes = n_used.saturating_mul(21);
         if pos + record_bytes > bytes.len() {
             break;
@@ -581,6 +586,7 @@ fn load_meta_file(path: &PathBuf) -> HashMap<u128, ShaderMeta> {
             ShaderMeta {
                 stores: flags & 1 != 0,
                 walks: flags & 2 != 0,
+                threads,
                 used,
             },
         );
@@ -679,6 +685,10 @@ fn flush_meta_now() {
         out.push(0);
         let n = m.used.len().min(u16::MAX as usize);
         out.extend_from_slice(&(n as u16).to_le_bytes());
+        let threads = m.threads.unwrap_or([0, 0, 0]);
+        for t in threads {
+            out.extend_from_slice(&t.to_le_bytes());
+        }
         for u in &m.used[..n] {
             let (tag, extra) = encode_resource_kind(u.kind);
             out.push(tag);
