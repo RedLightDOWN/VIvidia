@@ -1,7 +1,11 @@
 //! Optional container decoders (`sgd5`) and an initially empty PE build-hash
 //! registry. What may and may not be stored here is governed by docs/asset-policy.md.
 
+pub mod hooks;
+pub mod mips;
+pub mod settings;
 pub mod sgd5;
+pub mod subrender;
 
 /// A specific build of the title executable we know how to run.
 #[derive(Debug, Clone, Copy)]

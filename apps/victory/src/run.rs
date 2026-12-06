@@ -375,6 +375,7 @@ pub fn run(
     }));
     // SAFETY: imports are bound; from here on we run title code.
     victory_hle::modules::placement::start();
+    crate::subrender::recording_threads(&hash, image.base());
     victory_hle::mouselook::install_for(&hash, image.base());
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main

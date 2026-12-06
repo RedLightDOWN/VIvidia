@@ -109,7 +109,6 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_WIDE_BACK", "1"),
     ("VICTORY_GPU_RESIDENT", "1"),
     ("VICTORY_FRONT_FAST", "1"),
-    ("VICTORY_ASK_SPREAD", "1"),
     ("VICTORY_CARD_REHASH_RUNS", "1"),
     ("VICTORY_JOIN_COPIES", "1"),
     ("VICTORY_CARD_STEPS", "2"),
@@ -199,6 +198,7 @@ const KEPT: &[&str] = &[
     "VICTORY_SIMD_FMA",
     "VICTORY_REFLEX",
     "VICTORY_MNK_BINDINGS",
+    "VICTORY_SUBRENDER_WORKERS",
 ];
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
