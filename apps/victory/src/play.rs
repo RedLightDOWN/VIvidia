@@ -182,6 +182,18 @@ const KEPT: &[&str] = &[
     "VICTORY_STREAMLINE_DIR",
     "VICTORY_FIDELITYFX_DIR",
     "VICTORY_LOG",
+    // The card driver's own record of a fault (`victory-gpu` `aftermath.rs`):
+    // where it is kept and where its library is. Read when the host device is
+    // made, so it must outlive the clearing like the paths above.
+    "VICTORY_AFTERMATH",
+    "VICTORY_AFTERMATH_PATH",
+    "VICTORY_NAME_OBJECTS",
+    "VICTORY_CORES",
+    "VICTORY_DSP_GAIN",
+    "VICTORY_DSP_CONVOLVE",
+    "VICTORY_SIMD",
+    "VICTORY_SIMD_AUDIO",
+    "VICTORY_SIMD_FMA",
 ];
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
