@@ -1057,6 +1057,8 @@ fn create() -> anyhow::Result<Host> {
             }
         }
         let mut device: Option<ID3D12Device> = None;
+        // NVIDIA driver profile shader-heap setting, before the host device is created.
+        crate::nvprofile::apply();
         // Diagnostics: the software adapter, on which a shader's wild access
         // is an access violation in this process (a crash report with the
         // address and instruction) instead of a GPU fault and driver reset.
@@ -12651,6 +12653,19 @@ mod refresh_tests {
         #[cfg(feature = "diagnostics")]
         println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
     }
+}
+
+/// Whether we run under Wine (`ntdll.dll` exports `wine_get_version`).
+pub(crate) fn on_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in ntdll, always loaded.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
 }
 
 #[cfg(test)]

@@ -365,6 +365,11 @@ enum Command {
     Replay(replay::Replay),
     /// Show the resolved configuration and check it.
     Config,
+    /// Ensure the NVIDIA driver profile for this program has the larger
+    /// shader-heap setting. Exit code 0 set, 1 failed, 2 needs administrator
+    /// rights, 3 nothing to do here.
+    #[cfg(windows)]
+    Nvprofile,
     /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
     /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`,
     /// `VICTORY_DLSS_PRESET`): what loads and what this GPU supports; with
@@ -530,6 +535,8 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
+        #[cfg(windows)]
+        Command::Nvprofile => std::process::exit(victory_hle::nvprofile::command()),
         #[cfg(windows)]
         Command::UpscalerCheck { output, device, present } => {
             let size = output

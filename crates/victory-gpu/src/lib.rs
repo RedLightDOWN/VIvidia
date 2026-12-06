@@ -1,4 +1,4 @@
-//! D3D12.X on host D3D12.
+﻿//! D3D12.X on host D3D12.
 //!
 //! D3D12.X records commands from code inlined into the title, which writes
 //! packets into the command list while its put pointer is below a limit and
@@ -15,6 +15,9 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+#[cfg(windows)]
+#[cfg(feature = "aftermath")]
+mod aftermath;
 #[cfg(windows)]
 mod ahead;
 #[cfg(windows)]
@@ -93,6 +96,8 @@ mod sampler;
 pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
+#[cfg(windows)]
+pub mod nvprofile;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
