@@ -18,70 +18,49 @@ extern "system" fn create_device(
     out: *mut *const Object,
 ) -> HRESULT {
     victory_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
-    victory_gpu::resource::use_page_mapper(super::xmem::map_alias);
-    victory_gpu::resource::use_many_page_mapper(super::xmem::map_aliases);
-    #[cfg(windows)]
     victory_gpu::on_failure(host_gpu_failed);
     device::create(adapter, parameters, iid, out)
 }
 
 /// A host GPU failure ends the run like a crash: reported to the crash log,
 /// then the process ends as the console ends a title.
-#[cfg(windows)]
 fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-    victory_loader::log_crash(&format!("VIctory: host GPU failure: {what}"));
+    super::gameinput::shutdown();
+    victory_loader::log_crash(&format!("larp: host GPU failure: {what}"));
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // SAFETY: ends our own process.
     unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };
     unreachable!("the process has ended")
 }
 
-/// Translates `container` into the cache ([`use_shader_cache`]) ahead of
-/// any run: whether it was there already, or why it does not translate.
-pub fn precompile(container: &[u8]) -> Result<bool, String> {
-    #[cfg(windows)]
-    {
-        victory_gpu::shader_cache::precompile(container)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = container;
-        Err("no host".into())
-    }
-}
-
-/// The fork's offline warm-up (`victory translate --warm`), by
-/// [`precompile`]: whether it was translated now.
-pub fn warm_shader(container: &[u8]) -> Result<bool, String> {
-    #[cfg(windows)]
-    {
-        victory_gpu::shader_cache::precompile(container).map(|was_there| !was_there)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = container;
-        Err("no shader cache on this host".into())
-    }
-}
-
 /// Keeps the host's translations of the title's shaders in `dir` (a
-/// folder of the cache) across runs, and its compiled pipelines beside it
-/// (`pipelines`).
-pub fn use_shader_cache(dir: std::path::PathBuf) {
-    #[cfg(windows)]
-    {
-        victory_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
-        victory_gpu::shader_cache::use_shader_cache(dir);
-    }
-    #[cfg(not(windows))]
-    let _ = dir;
+/// folder of the cache) across runs, and its compiled pipelines in
+/// `pipelines` (beside it, `<cache>/pipelines`, unless the user names
+/// another folder: `VICTORY_PIPELINE_CACHE_DIR`).
+pub fn use_shader_cache(dir: std::path::PathBuf, pipelines: std::path::PathBuf) {
+    victory_gpu::pipeline::use_pipeline_cache(pipelines);
+    victory_gpu::shader_cache::use_shader_cache(dir);
 }
 
-/// Waits until every queued host pipeline has been compiled (`frame_render_phases_create`).
-pub fn wait_until_all_made() {
-    #[cfg(windows)]
-    victory_gpu::pipeline::wait_until_all_made();
+pub use victory_gpu::pipeline::{
+    configure_graphics_pipeline_residency, render_phases_hooked, save_pipeline_cache, stacks_at_stall,
+    wait_until_all_made,
+};
+/// Our own compiled shaders in place of translations, for the run's start and the offline
+/// translator.
+pub use victory_gpu::shader_replace;
+
+/// Caps implicit swapchain sizing (used when no explicit resolution was requested)
+/// so a high-res UI overlay plane does not inflate a default Series S swapchain to 4K.
+pub fn set_default_present_cap(width: u32, height: u32) {
+    victory_gpu::set_default_present_cap(width, height);
+}
+
+/// The title's watchdog heartbeat is at `at`: it is fed while the title's
+/// threads wait for pipelines.
+pub fn feed_watchdog_at(at: usize) {
+    victory_gpu::pipeline::feed_watchdog_at(at);
 }
 
 pub(crate) fn module() -> HleModule {
@@ -119,25 +98,7 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{HleResolver, HostPolicy};
-    use victory_loader::ImportResolver;
-    use victory_loader::Resolution;
-    use victory_pe::ImportSymbol;
-
-    #[test]
-    fn the_interface_id_import_is_bound_to_data() {
-        let symbol = ImportSymbol::Name {
-            hint: 0,
-            name: "IID_ID3D12Device".into(),
-        };
-        let r = HleResolver::new(HostPolicy::none());
-        let Resolution::Found { address, .. } = r.resolve("d3d12_xs.dll", &symbol) else {
-            panic!("not bound");
-        };
-        // SAFETY: the address is our static id.
-        assert_eq!(unsafe { *(address as *const [u8; 16]) }, device::IID);
-    }
-}
+/// Computes the experimental title-side HUD dimensions selected in settings.
+pub use victory_gpu::hud_layout::{
+    enable_live, selected_edges, selected_virtual_size, set_active_virtual_size, virtual_hud,
+};

@@ -1,12 +1,12 @@
-﻿//! Mouse and keyboard as a pad, from `bindings.ini` (`VICTORY_MNK_BINDINGS`,
+//! Mouse and keyboard as a pad, from `bindings.ini` (`victory_MNK_BINDINGS`,
 //! the file's path; unset or a file that does not read: off). Ported from
-//! the `mnk.rs` (v2026.12.04.01): keys and mouse buttons press the
+//! Darner's `mnk.rs` (v2026.12.04.01): keys and mouse buttons press the
 //! pad's buttons, triggers and left stick as the file binds them; the
 //! mouse's motion is the right stick (the cursor kept at the window's
 //! centre and hidden while the game window has the focus); each wheel notch
 //! is a short press of `WheelUp` or `WheelDown`.
 //!
-//! Keys are read from the keyboard state the poll already has, so the F1
+//! Keys are read from the keyboard state the poll already has, so the F10
 //! menu, which takes the keys while open, takes these too; the mouse's look
 //! rests while it is open.
 
@@ -25,12 +25,9 @@ use super::{
     VIEW, X, Y,
 };
 
-/// The settings menu (F1) takes the input: the mouse rests and the cursor
+/// The settings menu (F10) takes the input: the mouse rests and the cursor
 /// is left free. Set by the poll (`menu_input`).
 pub(super) static MENU_OPEN: AtomicBool = AtomicBool::new(false);
-/// F2 frees the mouse pointer (F2 again to take it back).
-static MOUSE_RELEASED: AtomicBool = AtomicBool::new(false);
-static F2_WAS_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// Whether `vk` names a mouse button (`Mouse1`..`Mouse5` are the virtual
 /// keys 1, 2, 4, 5 and 6).
@@ -163,7 +160,7 @@ fn wheel() -> MutexGuard<'static, Wheel> {
 }
 
 /// A `WM_MOUSEWHEEL` delta from the window procedure: counted while mouse
-/// and keyboard is on, the window has the focus and F1 is closed.
+/// and keyboard is on, the window has the focus and F10 is closed.
 pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
     if enabled() && !MENU_OPEN.load(Relaxed) && unsafe { wm::GetForegroundWindow() } == hwnd {
         wheel().scroll(delta);
@@ -293,12 +290,12 @@ fn parse(file: &str) -> Result<Bindings, String> {
     Ok(b)
 }
 
-/// The bindings, read once (`VICTORY_MNK_BINDINGS`); `None`: off.
+/// The bindings, read once (`victory_MNK_BINDINGS`); `None`: off.
 fn config() -> Option<&'static Bindings> {
     static CONFIG: OnceLock<Option<Bindings>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            let file = std::env::var_os("VICTORY_MNK_BINDINGS")?;
+            let file = std::env::var_os("victory_MNK_BINDINGS")?;
             match std::fs::read_to_string(&file).map_err(|e| e.to_string()).and_then(|s| parse(&s)) {
                 Ok(b) => {
                     tracing::info!(
@@ -323,10 +320,10 @@ pub(crate) fn enabled() -> bool {
     config().is_some()
 }
 
-/// The cursor is hidden: mouse and keyboard on, F1 closed, the cursor held
+/// The cursor is hidden: mouse and keyboard on, F10 closed, the cursor held
 /// at the window's centre for the look.
 pub(crate) fn hides_cursor() -> bool {
-    enabled() && !MENU_OPEN.load(Relaxed) && !MOUSE_RELEASED.load(Relaxed) && (crate::mouselook::captured() || mouse().centered)
+    enabled() && !MENU_OPEN.load(Relaxed) && (crate::mouselook::captured() || mouse().centered)
 }
 
 #[derive(Default)]
@@ -420,15 +417,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     let hwnd = unsafe { wm::GetForegroundWindow() };
     let mut pid = 0;
     unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
-    let f2_down = !hwnd.is_null() && pid == std::process::id() && !MENU_OPEN.load(Relaxed) && unsafe { GetAsyncKeyState(0x71) } < 0;
-    if f2_down && !F2_WAS_DOWN.swap(true, Relaxed) {
-        let released = !MOUSE_RELEASED.load(Relaxed);
-        MOUSE_RELEASED.store(released, Relaxed);
-        tracing::info!(released, "mouse pointer toggled via F2");
-    } else if !f2_down {
-        F2_WAS_DOWN.store(false, Relaxed);
-    }
-    if MENU_OPEN.load(Relaxed) || MOUSE_RELEASED.load(Relaxed) || hwnd.is_null() || pid != std::process::id() {
+    if MENU_OPEN.load(Relaxed) || hwnd.is_null() || pid != std::process::id() {
         crate::mouselook::set_captured(hwnd, false);
         *m = Mouse::default();
         *wheel() = Wheel::default();

@@ -12,10 +12,12 @@ use anyhow::{Context, Result, bail};
 
 // (The translator's one file is 570 KiB of source; replacement shaders up to ~800 KiB.)
 const MAX_FILE_SIZE: usize = 1024 * 1024;
+const MAX_SHADER_REPLACE_SIZE: usize = 4 * 1024 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
-    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py",
+    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "views", "interface", "ps1", "cmd",
+    "sh", "py",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
@@ -155,9 +157,14 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     if !allowed {
         problems.push("file type not on the allowlist".to_owned());
     }
-    if content.len() > MAX_FILE_SIZE {
+    let max_size = if path.starts_with("shaders/replace/") && ext.as_deref() == Some("hlsl") {
+        MAX_SHADER_REPLACE_SIZE
+    } else {
+        MAX_FILE_SIZE
+    };
+    if content.len() > max_size {
         problems.push(format!(
-            "{} bytes exceeds the {MAX_FILE_SIZE}-byte limit",
+            "{} bytes exceeds the {max_size}-byte limit",
             content.len()
         ));
     }

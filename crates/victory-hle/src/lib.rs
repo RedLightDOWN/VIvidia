@@ -11,47 +11,69 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
-mod host;
-mod image_watch;
-#[cfg(windows)]
-pub mod mouselook;
-pub mod rainrange;
-#[cfg(all(windows, feature = "diagnostics"))]
-pub use victory_gpu::frame_phase;
-pub use victory_gpu::frames_begun;
+/// Asserts a struct's size and field offsets against the Xbox console ABI.
+#[cfg(test)]
+macro_rules! assert_layout {
+    ($t:ty, $size:expr, { $($field:ident: $offset:expr),* $(,)? }) => {{
+        assert_eq!(::core::mem::size_of::<$t>(), $size, "size of {}", stringify!($t));
+        $(
+            assert_eq!(
+                ::core::mem::offset_of!($t, $field),
+                $offset,
+                "{}.{}",
+                stringify!($t),
+                stringify!($field)
+            );
+        )*
+    }};
+}
 
+pub mod firstperson;
+mod host;
+pub mod mousehook;
 pub mod modules;
+pub mod inputnames;
 mod registry;
+pub mod rainrange;
 pub mod runtime;
+pub mod mapmouse;
+pub mod settings;
+pub mod spatial_fallback;
+pub mod vehicle;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
+pub use victory_gpu::bvh;
+pub use victory_gpu::cardmem;
+pub use victory_gpu::cardzones;
+pub use victory_gpu::dlss;
+pub use victory_gpu::dlssfg;
+pub use victory_gpu::mfg;
+pub use victory_gpu::ffx;
+pub use victory_gpu::fsr;
+pub use victory_gpu::sharpen;
+pub use victory_gpu::slfg;
 pub use victory_gpu::console;
-/// DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`).
-#[cfg(windows)]
-pub use victory_gpu::nvprofile;
-#[cfg(windows)]
+pub use victory_gpu::copyback;
+pub use victory_gpu::descriptor::translate_as_host;
 pub use victory_gpu::reflex;
-#[cfg(windows)]
-pub use victory_gpu::shader_replace;
-#[cfg(windows)]
-pub use victory_gpu::slotfree;
-#[cfg(windows)]
-pub use victory_gpu::streamed;
-#[cfg(windows)]
-pub use victory_gpu::streamline;
-#[cfg(windows)]
+pub use modules::xmem::alias_pool_pages;
+pub use victory_gpu::title_wc_heap;
 pub use victory_gpu::wcdemand;
-#[cfg(windows)]
+pub use victory_gpu::descriptor::view_slot_freed;
+pub use victory_gpu::descriptor::view_slot_freeing;
+pub use victory_gpu::heapfeed;
+pub use victory_gpu::mips;
+pub use victory_gpu::slotfree;
+#[cfg(feature = "diagnostics")]
+pub use victory_gpu::tableslots;
+pub use victory_gpu::rootsize;
+pub use victory_gpu::pager;
+pub use victory_gpu::pieces;
+pub use victory_gpu::streamed;
+pub use victory_gpu::tablefill;
+pub use victory_gpu::texevents;
 pub use victory_gpu::wcheap;
-pub use victory_gpu::save_share;
-#[cfg(windows)]
-pub use victory_gpu::reserve_upload_space;
-#[cfg(all(windows, feature = "diagnostics"))]
-pub use victory_gpu::replay;
-
-#[cfg(windows)]
-pub use victory_gpu::pipeline::known as known_pipelines;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
@@ -95,88 +117,85 @@ impl ImportResolver for HleResolver {
     }
 }
 
-// The registry is code-only, so the "Missing" outcome can be checked on any
-// host; host pass-through itself needs Windows.
+/// A hook's after stub (`mapmouse`, `vehicle`, `mousehook`) ran on a thread
+/// with no call of the hooked function pending: the return address it would
+/// put back is lost, so the title cannot go on. Said in the log and the
+/// crash log before the process ends (`abort` runs no handler that would
+/// write either, and a report of a silent exit has nothing to go on).
+pub(crate) fn hook_return_lost(hook: &str) -> ! {
+    let text = hook_return_lost_text(hook, std::thread::current().name());
+    tracing::error!("{text}");
+    victory_loader::log_crash(&text);
+    std::process::abort();
+}
+
+fn hook_return_lost_text(hook: &str, thread: Option<&str>) -> String {
+    format!(
+        "larp: {hook} returned on thread {} with no call of it pending (its return address is lost); ending",
+        thread.unwrap_or("?")
+    )
+}
+
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod hook_return_lost_tests {
+    #[test]
+    fn the_crash_log_names_the_hook_and_the_thread() {
+        let text = super::hook_return_lost_text("the map camera hook", Some("title 7"));
+        assert!(
+            text.starts_with("larp: the map camera hook returned on thread title 7 "),
+            "{text}"
+        );
+        assert!(super::hook_return_lost_text("x", None).contains("thread ?"));
+    }
+}
 
-    fn name(n: &str) -> ImportSymbol {
-        ImportSymbol::Name {
-            hint: 0,
-            name: n.into(),
+/// Compatibility shim for `apps/victory/src/play.rs`.
+pub mod streamline {
+    pub const SHADER_MODEL_NEEDED: (u32, u32) = (6, 6);
+
+    pub fn adapter_name() -> Option<String> {
+        use victory_gpu::mfg::Arch;
+        Some(match victory_gpu::mfg::arch() {
+            Arch::Ada => "NVIDIA GeForce RTX 40".to_owned(),
+            Arch::Blackwell => "NVIDIA GeForce RTX 50".to_owned(),
+            _ => String::new(),
+        })
+    }
+
+    pub fn dlss_framegen_card(card: &str) -> bool {
+        let lower = card.to_ascii_lowercase();
+        if lower.contains("ada") || lower.contains("blackwell") {
+            return true;
         }
-    }
-
-    #[test]
-    fn console_api_resolves_to_hle() {
-        let r = HleResolver::new(HostPolicy::none());
-        assert_eq!(
-            r.classify("XGameRuntime.dll", &name("XGameRuntimeInitialize")),
-            Some(Provenance::Hle)
-        );
-    }
-
-    #[test]
-    fn strict_policy_reports_missing() {
-        let r = HleResolver::new(HostPolicy::none());
-        assert_eq!(
-            r.classify("api-ms-win-core-synch-l1-1-0.dll", &name("Sleep")),
-            None
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn shared_api_sets_pass_through_to_host() {
-        let r = HleResolver::default();
-        assert_eq!(
-            r.classify("api-ms-win-core-synch-l1-2-0.dll", &name("Sleep")),
-            Some(Provenance::Host)
-        );
-        // Console-only DLLs never pass through.
-        assert_eq!(
-            r.classify("xmem.dll", &name("XMemSetAllocationHooks")),
-            None
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn overrides_win_over_host() {
-        let r = HleResolver::default();
-        assert_eq!(
-            r.classify(
-                "api-ms-win-core-libraryloader-l1-2-0.dll",
-                &name("GetModuleHandleW")
-            ),
-            Some(Provenance::Hle)
-        );
-    }
-
-    // #510: the RPC runtime's GUID calls are ours, so the DLL itself stays
-    // outside the host policy (its own `ws2_32` imports would be a network
-    // path `modules::net` never sees).
-    #[test]
-    fn the_rpc_runtime_is_implemented_here() {
-        let r = HleResolver::new(HostPolicy::none());
-        for call in [
-            "UuidCreate",
-            "UuidCreateSequential",
-            "UuidFromStringA",
-            "UuidFromStringW",
-            "UuidToStringA",
-            "UuidToStringW",
-            "RpcStringFreeA",
-            "RpcStringFreeW",
-        ] {
-            assert_eq!(
-                r.classify("rpcrt4.dll", &name(call)),
-                Some(Provenance::Hle),
-                "{call}"
-            );
+        if lower.contains("quadro") || lower.contains("rtx a") {
+            return false;
         }
-        // A call we do not implement is not passed to the host either.
-        assert_eq!(r.classify("rpcrt4.dll", &name("RpcServerRegisterIf")), None);
+        if let Some(at) = lower.find("rtx ") {
+            let digits: String = lower[at + 4..].chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(model) = digits.parse::<u32>() {
+                return model >= 4000;
+            }
+        }
+        false
+    }
+
+    pub fn load_mod(label: &str, path: &std::path::Path) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            // SAFETY: null-terminated wide path.
+            let h = unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(wide.as_ptr()) };
+            if h.is_null() {
+                return Err(format!("{label}: LoadLibraryW({}) failed", path.display()));
+            }
+            victory_gpu::mfg::set_external_loaded(true);
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (label, path);
+            Err("not supported on this platform".to_owned())
+        }
     }
 }

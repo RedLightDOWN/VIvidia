@@ -1,201 +1,331 @@
-﻿//! Host-memory admission for speculative texture work and reusable upload storage.
+//! WDDM video-memory residency priorities (`ID3D12Device1::SetResidencyPriority`).
+//!
+//! By default every D3D12 heap and committed resource receives
+//! `D3D12_RESIDENCY_PRIORITY_NORMAL`. On 6–12 GiB GPUs under memory pressure,
+//! WDDM's video memory manager (`VidMm`) treats render targets, depth-stencil
+//! buffers, frame-generation surfaces, and GPU work heaps the same as cold
+//! streamed textures or system-memory staging buffers, causing eviction stalls
+//! when hot frame resources are paged out across PCIe.
+//!
+//! This module assigns a four-tier priority hierarchy strictly within D3D12's
+//! guaranteed non-privileged range (`LOW`..=`HIGH`; `MAXIMUM` is avoided per
+//! Microsoft's D3D12 guidance because it is not guaranteed on all systems):
+//!
+//! - [`Priority::Critical`] (`D3D12_RESIDENCY_PRIORITY_HIGH`, `0xA001_0000`):
+//!   committed render targets, depth-stencil textures and depth twins, frame
+//!   generation and sharpening surfaces, and card-local buffer heaps (`heaps::Kind::Card`).
+//! - [`Priority::Elevated`] (`0x9000_0000`, midpoint between `NORMAL` and `HIGH`):
+//!   committed unordered-access textures, shader-writable card buffers, and
+//!   CPU-visible VRAM (`GPU_UPLOAD` / NVAPI CVV) allocations.
+//! - *(Untouched WDDM default `NORMAL`, `0x7800_0000`)*: read-only streamed and
+//!   sampled textures, so WDDM trims cold streamed textures before hot targets.
+//! - [`Priority::Low`] (`D3D12_RESIDENCY_PRIORITY_LOW`, `0x5000_0000`):
+//!   system-memory upload, read-back, and shared staging heaps/buffers.
+//!
+//! Note: D3D12 requires `SetResidencyPriority` to be called on committed
+//! resources or on the owning `ID3D12Heap` (never on placed resources).
+//!
+//! Enabled by default; set `VICTORY_RESIDENCY_PRIORITY=0` (or `off`/`false`/`no`)
+//! to disable for A/B testing.
+
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
-const MIB: u64 = 1 << 20;
-const GIB: u64 = 1 << 30;
-static PRESSURED: AtomicBool = AtomicBool::new(false);
-static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW,
+    ID3D12Device, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+};
+use windows::core::Interface;
 
-fn memory_status() -> Option<MEMORYSTATUSEX> {
-    // SAFETY: the API initializes the fields of a correctly sized structure.
-    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
+/// Midpoint between `D3D12_RESIDENCY_PRIORITY_NORMAL` (`0x7800_0000`) and
+/// `D3D12_RESIDENCY_PRIORITY_HIGH` (`0xA001_0000`).
+const PRIORITY_ELEVATED: D3D12_RESIDENCY_PRIORITY = D3D12_RESIDENCY_PRIORITY(0x9000_0000_u32 as i32);
+
+/// Residency tier for a committed resource or `ID3D12Heap`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Priority {
+    /// Render targets, depth-stencil buffers, frame-gen/sharpening surfaces,
+    /// and card-local buffer heaps (`D3D12_RESIDENCY_PRIORITY_HIGH`).
+    Critical,
+    /// Shader-writable UAV textures, card UAV buffers, and CPU-visible VRAM
+    /// buffers (strictly above WDDM `NORMAL`, below `Critical`).
+    Elevated,
+    /// System-memory upload, read-back, and shared staging allocations
+    /// (`D3D12_RESIDENCY_PRIORITY_LOW`).
+    Low,
 }
 
-// The texture sweep may run for seconds inside a single submitted frame.
-static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
-static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
-static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn allocation_error(error: &windows::core::Error) {
-    if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
-        RETRY_UPLOAD_AT.fetch_max(crate::host::coarse_ms().saturating_add(500), Ordering::Relaxed);
+impl Priority {
+    #[inline]
+    pub(crate) const fn raw(self) -> D3D12_RESIDENCY_PRIORITY {
+        match self {
+            Self::Critical => D3D12_RESIDENCY_PRIORITY_HIGH,
+            Self::Elevated => PRIORITY_ELEVATED,
+            Self::Low => D3D12_RESIDENCY_PRIORITY_LOW,
+        }
     }
-}
 
-thread_local! {
-    static STAGING_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-pub(crate) fn note_staging_deferred() {
-    STAGING_DEFERRED.set(true);
-}
-
-pub(crate) fn take_staging_deferred() -> bool {
-    STAGING_DEFERRED.replace(false)
-}
-
-pub(crate) fn upload_refused() -> bool {
-    crate::host::coarse_ms() < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
-}
-
-fn sample_commit(now: u64) -> u64 {
-    let next = NEXT_COMMIT_SAMPLE.load(Ordering::Relaxed);
-    if now >= next
-        && NEXT_COMMIT_SAMPLE
-            .compare_exchange(next, now.saturating_add(32), Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-        && let Some(status) = memory_status()
-    {
-        AVAILABLE_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
-    }
-    AVAILABLE_COMMIT.load(Ordering::Relaxed)
-}
-
-fn has_upload_reserve(commit: u64, bake: bool) -> bool {
-    // Keep a protective floor against Rust/game OOM aborts without starving
-    // bindless world textures or one-shot ped decoration bakes when steady-state
-    // commit headroom sits in the 1-4 GiB range on 32 GiB hosts.
-    commit >= if bake { 256 * MIB } else { 512 * MIB }
-}
-
-fn has_growth_reserve(commit: u64, bake: bool) -> bool {
-    // Growing a fresh 64 MiB upload block for speculative bindless prefetch
-    // requires more headroom than reusing slices already committed inside the
-    // staging pool.
-    commit >= if bake { 256 * MIB } else { 1024 * MIB }
-}
-
-/// Leave commit for game allocations and submissions already in flight while
-/// still letting bindless textures and one-shot material bakes upload.
-pub(crate) fn admit_texture_pass(bake: bool) -> bool {
-    let now = crate::host::coarse_ms();
-    if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
-        return false;
-    }
-    has_upload_reserve(sample_commit(now), bake)
-}
-
-/// Whether the staging allocator may commit a brand-new OS upload buffer
-/// (reusing existing free ranges in already-committed pool blocks stays open
-/// whenever `admit_texture_pass` is true).
-pub(crate) fn allow_staging_growth(bake: bool) -> bool {
-    let now = crate::host::coarse_ms();
-    if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
-        return false;
-    }
-    has_growth_reserve(sample_commit(now), bake)
-}
-
-pub(crate) fn limited_host_ram() -> bool {
-    static LIMITED: OnceLock<bool> = OnceLock::new();
-    *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
-}
-
-fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
-    if was {
-        physical < 5 * GIB || commit < 6 * GIB
-    } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
-    }
-}
-
-/// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
-pub(crate) fn refresh() {
-    let Some(status) = memory_status() else { return };
-    let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
-    HEADROOM.store(physical.min(commit), Ordering::Relaxed);
-    let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
-    if pressure != was {
-        PRESSURED.store(pressure, Ordering::Relaxed);
-        if pressure {
-            tracing::warn!(
-                pid = std::process::id(),
-                frame = crate::frame::current(),
-                physical_free_mib = physical >> 20,
-                available_commit_mib = commit >> 20,
-                buffer_mirror_span_mib = crate::shadow::live_span_bytes() >> 20,
-                texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
-                spare_scratch_mib = crate::host::ALIVE[4].load(Ordering::Relaxed) >> 20,
-                game_filled_gpu_texture_mib = crate::resource::KINDS[1].load(Ordering::Relaxed) >> 20,
-                "host memory pressure: limiting texture prefetch and idle upload storage"
-            );
-        } else {
-            tracing::info!(physical_free_mib = physical >> 20, available_commit_mib = commit >> 20, "host memory pressure cleared");
+    #[inline]
+    const fn bucket(self) -> usize {
+        match self {
+            Self::Critical => 0,
+            Self::Elevated => 1,
+            Self::Low => 2,
         }
     }
 }
 
-pub(crate) fn headroom() -> Option<u64> {
-    let bytes = HEADROOM.load(Ordering::Relaxed);
-    (bytes != u64::MAX).then_some(bytes)
+/// Applied residency priority calls by tier (`[Critical, Elevated, Low]`) plus failures.
+static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Cleared once if the runtime reports `ID3D12Device1` / `SetResidencyPriority` unsupported.
+static SUPPORTED: AtomicBool = AtomicBool::new(true);
+
+fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_none_or(|v| {
+            v != "0"
+                && !v.eq_ignore_ascii_case("off")
+                && !v.eq_ignore_ascii_case("false")
+                && !v.eq_ignore_ascii_case("no")
+        })
 }
 
-pub(crate) fn pressured() -> bool {
-    PRESSURED.load(Ordering::Relaxed)
+/// Whether WDDM residency priority tagging is active (`VICTORY_RESIDENCY_PRIORITY`, default on).
+#[inline]
+pub(crate) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = flag_on(std::env::var_os("VICTORY_RESIDENCY_PRIORITY").as_deref());
+        tracing::info!(on, "residency: WDDM tiered residency priorities (VICTORY_RESIDENCY_PRIORITY)");
+        on
+    })
 }
 
-/// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
-/// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
-pub(crate) fn critical_commit() -> bool {
-    let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
-}
-
-/// A soft per-frame admission limit. A single texture can cross it. The
-/// queue retains unserved slots so they can be retried on later frames.
-pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
-    if critical {
-        bytes.min(16 << 20)
-    } else if pressure || (limited && staging >= GIB) {
-        bytes.min(64 << 20)
+/// Classifies a committed texture's `D3D12_RESOURCE_FLAGS` bitmask into a
+/// residency tier, or `None` to leave read-only/streamed textures at WDDM's
+/// default `NORMAL` priority.
+///
+/// Bit definitions match `D3D12_RESOURCE_FLAGS`:
+/// `0x1` = `ALLOW_RENDER_TARGET`, `0x2` = `ALLOW_DEPTH_STENCIL`,
+/// `0x4` = `ALLOW_UNORDERED_ACCESS`.
+#[inline]
+pub(crate) const fn for_texture_flags(flags: u32) -> Option<Priority> {
+    const ALLOW_RENDER_TARGET: u32 = 1;
+    const ALLOW_DEPTH_STENCIL: u32 = 2;
+    const ALLOW_UNORDERED_ACCESS: u32 = 4;
+    if flags & (ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL) != 0 {
+        Some(Priority::Critical)
+    } else if flags & ALLOW_UNORDERED_ACCESS != 0 {
+        Some(Priority::Elevated)
     } else {
-        bytes
+        None
+    }
+}
+
+/// Sets the WDDM residency priority of a **committed** `ID3D12Resource`.
+///
+/// Must not be called on placed resources (call [`set_heap`] on their owning
+/// `ID3D12Heap` instead).
+pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, priority: Priority) {
+    if !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(pageable) = resource.cast::<ID3D12Pageable>() {
+        set_pageable(device, &pageable, priority);
+    }
+}
+
+/// Sets the WDDM residency priority of an `ID3D12Heap` (covering all resources
+/// placed inside it).
+pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Priority) {
+    if !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
+        set_pageable(device, &pageable, priority);
+    }
+}
+
+fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) {
+    let Ok(device1) = device.cast::<ID3D12Device1>() else {
+        if SUPPORTED.swap(false, Ordering::Relaxed) {
+            tracing::info!("residency: ID3D12Device1 unavailable; leaving default residency priorities");
+        }
+        return;
+    };
+    let objects = [Some(pageable.clone())];
+    let priorities = [priority.raw()];
+    // SAFETY: `objects` and `priorities` are valid 1-element arrays backed by a live pageable.
+    let result = unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+    match result {
+        Ok(()) => {
+            COUNTS[priority.bucket()].fetch_add(1, Ordering::Relaxed);
+        }
+        Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => {
+            if SUPPORTED.swap(false, Ordering::Relaxed) {
+                tracing::info!(error = %e, "residency: SetResidencyPriority unsupported; leaving default priorities");
+            }
+        }
+        Err(e) => {
+            COUNTS[3].fetch_add(1, Ordering::Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::debug!(error = %e, ?priority, "residency: SetResidencyPriority failed (said once)");
+            }
+        }
     }
 }
 
 #[cfg(test)]
+pub(crate) fn counts() -> [u64; 4] {
+    [
+        COUNTS[0].load(Ordering::Relaxed),
+        COUNTS[1].load(Ordering::Relaxed),
+        COUNTS[2].load(Ordering::Relaxed),
+        COUNTS[3].load(Ordering::Relaxed),
+    ]
+}
+
+#[cfg(test)]
 mod tests {
-    use super::*;
+    use std::ffi::OsStr;
+
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+        D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESIDENCY_PRIORITY_HIGH,
+        D3D12_RESIDENCY_PRIORITY_LOW, D3D12_RESIDENCY_PRIORITY_MAXIMUM, D3D12_RESIDENCY_PRIORITY_MINIMUM,
+        D3D12_RESIDENCY_PRIORITY_NORMAL, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12CreateDevice, ID3D12Device,
+        ID3D12Heap, ID3D12Resource,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    use super::{Priority, counts, flag_on, for_texture_flags, set_heap, set_resource};
 
     #[test]
-    fn bake_and_lookahead_leave_room_for_live_game_allocations() {
-        for (commit, bake, lookahead, growth) in [
-            (128 * MIB, false, false, false),
-            (256 * MIB, true, false, false),
-            (512 * MIB, true, true, false),
-            (768 * MIB, true, true, false),
-            (1024 * MIB, true, true, true),
-        ] {
-            assert_eq!(has_upload_reserve(commit, true), bake);
-            assert_eq!(has_upload_reserve(commit, false), lookahead);
-            assert_eq!(has_growth_reserve(commit, false), growth);
+    fn env_flag_defaults_on_and_respects_disable_values() {
+        assert!(flag_on(None));
+        assert!(flag_on(Some(OsStr::new(""))));
+        assert!(flag_on(Some(OsStr::new("1"))));
+        assert!(flag_on(Some(OsStr::new("on"))));
+        assert!(flag_on(Some(OsStr::new("true"))));
+        for off in ["0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 ", "off\r\n", "\tfalse "] {
+            assert!(!flag_on(Some(OsStr::new(off))), "{off:?} should disable residency priorities");
         }
     }
 
     #[test]
-    fn either_constraint_enters_pressure_and_both_must_recover() {
-        assert!(next_pressure(false, 12 * GIB, 4 * GIB));
-        assert!(next_pressure(false, 3 * GIB, 16 * GIB));
-        assert!(next_pressure(true, 4 * GIB, 7 * GIB));
-        assert!(next_pressure(true, 6 * GIB, 5 * GIB));
-        assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
-        assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+    fn priority_ordering_stays_within_d3d12_guaranteed_range() {
+        let min = D3D12_RESIDENCY_PRIORITY_MINIMUM.0 as u32;
+        let low = Priority::Low.raw().0 as u32;
+        let normal = D3D12_RESIDENCY_PRIORITY_NORMAL.0 as u32;
+        let elevated = Priority::Elevated.raw().0 as u32;
+        let critical = Priority::Critical.raw().0 as u32;
+        let max = D3D12_RESIDENCY_PRIORITY_MAXIMUM.0 as u32;
+
+        assert_eq!(low, D3D12_RESIDENCY_PRIORITY_LOW.0 as u32);
+        assert_eq!(critical, D3D12_RESIDENCY_PRIORITY_HIGH.0 as u32);
+        assert!(min < low);
+        assert!(low < normal);
+        assert!(normal < elevated);
+        assert!(elevated < critical);
+        assert!(critical < max);
     }
 
     #[test]
-    fn prefetch_respects_existing_budgets_and_resumes_after_recovery() {
-        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB), 64 << 20);
-        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB - 1), 512 << 20);
-        assert_eq!(prefetch_limit(512 << 20, false, false, false, 2 * GIB), 512 << 20);
-        assert_eq!(prefetch_limit(0, true, true, false, 0), 0);
-        assert_eq!(prefetch_limit(8 << 20, true, true, false, 0), 8 << 20);
-        assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
-        assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
-        assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+    fn texture_flags_classify_targets_uavs_and_read_only_textures() {
+        // Plain read-only / streamed texture -> untouched WDDM NORMAL.
+        assert_eq!(for_texture_flags(0), None);
+        // Deny-shader-resource (0x8) without RT/DS/UAV -> untouched NORMAL.
+        assert_eq!(for_texture_flags(0x8), None);
+        // Render target, depth-stencil, or combined with UAV -> Critical.
+        assert_eq!(for_texture_flags(0x1), Some(Priority::Critical));
+        assert_eq!(for_texture_flags(0x2), Some(Priority::Critical));
+        assert_eq!(for_texture_flags(0x1 | 0x4), Some(Priority::Critical));
+        assert_eq!(for_texture_flags(0x2 | 0x4), Some(Priority::Critical));
+        // Compute UAV-only texture -> Elevated.
+        assert_eq!(for_texture_flags(0x4), Some(Priority::Elevated));
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn set_residency_priority_succeeds_for_all_tiers_on_hardware() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }
+            .expect("D3D12CreateDevice failed");
+        let device = device.expect("D3D12 device missing");
+
+        let before = counts();
+
+        // 1. Committed DEFAULT UAV buffer -> Elevated.
+        let default_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let uav_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 65536,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut uav_buf: Option<ID3D12Resource> = None;
+        // SAFETY: plain committed buffer creation.
+        unsafe {
+            device.CreateCommittedResource(
+                &default_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &uav_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut uav_buf,
+            )
+        }
+        .expect("CreateCommittedResource (default) failed");
+        set_resource(&device, uav_buf.as_ref().unwrap(), Priority::Elevated);
+
+        // 2. Committed UPLOAD buffer -> Low.
+        let upload_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let upload_desc = D3D12_RESOURCE_DESC { Flags: Default::default(), ..uav_desc };
+        let mut upload_buf: Option<ID3D12Resource> = None;
+        // SAFETY: plain committed upload buffer creation.
+        unsafe {
+            device.CreateCommittedResource(
+                &upload_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &upload_desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut upload_buf,
+            )
+        }
+        .expect("CreateCommittedResource (upload) failed");
+        set_resource(&device, upload_buf.as_ref().unwrap(), Priority::Low);
+
+        // 3. Card ID3D12Heap -> Critical.
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: 65536,
+            Properties: default_heap,
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut card_heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation.
+        unsafe { device.CreateHeap(&heap_desc, &mut card_heap) }.expect("CreateHeap failed");
+        set_heap(&device, card_heap.as_ref().unwrap(), Priority::Critical);
+
+        let after = counts();
+        assert_eq!(after[0] - before[0], 1, "Critical heap priority should succeed");
+        assert_eq!(after[1] - before[1], 1, "Elevated resource priority should succeed");
+        assert_eq!(after[2] - before[2], 1, "Low resource priority should succeed");
+        assert_eq!(after[3] - before[3], 0, "no SetResidencyPriority errors expected");
     }
 }

@@ -1,139 +1,214 @@
-//! Table-constant fills executed at command list close on the recording threads.
+//! Fills of table constant views done at the list's close, on the thread
+//! that records it, instead of by the submitting thread at submission.
+//! A fill the close does not take stays a step of the submission.
 //!
-//! When a table constant view reads from a reservation labelled GPU execute-read
-//! (`GPU_EXECUTE_READ`, such as the transient upload pool), the GPU never writes
-//! those bytes and the recording thread finishes populating them before closing
-//! the list. Copying those fills in `HostList::close` distributes the copy work
-//! across recording threads instead of serializing thousands of fills per frame on
-//! the single submission thread.
+//! A table's constant view reads its bytes from the list's scratch memory,
+//! filled from title memory (`draw.rs` `table_constants`). A fill whose
+//! source lies in the transient pool, the one reservation labelled GPU
+//! execute-read (`crate::regions::in_execute_read`), is done when the
+//! title closes the list (`HostList::close`, at the title's Close or at a
+//! cut): the GPU never writes that memory, so no title copy, shader or
+//! flight changes it and no step of a submission orders against it; its
+//! pages are reused only once the GPU passed the submission that released
+//! them; the title's upload functions write a range before they bind it;
+//! and what the title hands its callers to write is written by the
+//! recording context before it closes the list (the premise; the check
+//! below counts it).
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{OnceLock, RwLock};
+#[cfg(feature = "diagnostics")]
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// Console protection bit denoting memory the GPU only reads (never writes).
-const GPU_EXECUTE_READ: u32 = 0x8000;
+/// Since the last report: fills done at a close and their bytes, their
+/// microseconds summed over threads, the closes that did any; fills left
+/// to the submission with the source outside the transient pool, and the
+/// bytes of those left; fills held for a
+/// close that the submission did (no close came); the check's fills
+/// compared, different and their bytes that differ.
+#[cfg(feature = "diagnostics")]
+static COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
-#[derive(Clone, Copy)]
-struct Reservation {
-    base: usize,
-    len: usize,
-    protect: u32,
+#[cfg(feature = "diagnostics")]
+mod at {
+    pub(super) const DONE: usize = 0;
+    pub(super) const DONE_BYTES: usize = 1;
+    pub(super) const DONE_US: usize = 2;
+    pub(super) const CLOSES: usize = 3;
+    pub(super) const LEFT_ELSEWHERE: usize = 4;
+    pub(super) const LEFT: usize = 5;
+    pub(super) const LEFT_BYTES: usize = 6;
+    pub(super) const UNCLOSED: usize = 7;
+    pub(super) const COMPARED: usize = 8;
+    pub(super) const DIFFERENT: usize = 9;
+    pub(super) const DIFFERENT_BYTES: usize = 10;
 }
 
-static RESERVATIONS: RwLock<Vec<Reservation>> = RwLock::new(Vec::new());
-static ANY_EXEC_READ: AtomicBool = AtomicBool::new(false);
-
-/// Whether executing transient-pool constant fills at list close is enabled
-/// (`VICTORY_FILL_CLOSE`, enabled by default unless set to `"0"`).
-#[inline]
-pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_CLOSE").is_none_or(|v| v != "0"))
+#[cfg(feature = "diagnostics")]
+fn add(i: usize, n: u64) {
+    COUNTS[i].fetch_add(n, Relaxed);
 }
 
-/// Records an `XMemVirtualAlloc` reservation `[base, base + len)` with original
-/// console protection bits `protect`.
-pub fn note_reservation(base: usize, len: usize, protect: u32) {
-    if len == 0 || !enabled() {
-        return;
-    }
-    let mut regions = RESERVATIONS.write().unwrap_or_else(|e| e.into_inner());
-    update_reservations(&mut regions, base, len, protect);
-    if protect & GPU_EXECUTE_READ != 0 {
-        ANY_EXEC_READ.store(true, Relaxed);
-        tracing::info!(
-            base = format_args!("{base:#x}"),
-            len = format_args!("{len:#x}"),
-            protect = format_args!("{protect:#x}"),
-            "fillclose: execute-read reservation tracked for close-time fills"
-        );
-    }
-}
-
-fn update_reservations(regions: &mut Vec<Reservation>, base: usize, len: usize, protect: u32) {
-    if let Some(existing) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
-        existing.protect = protect;
-        return;
-    }
-    regions.push(Reservation { base, len, protect });
-}
-
-fn smallest(regions: &[Reservation], at: usize) -> Option<&Reservation> {
-    regions
-        .iter()
-        .filter(|r| r.base <= at && at - r.base < r.len)
-        .min_by_key(|r| r.len)
-}
-
-fn is_execute_read(regions: &[Reservation], at: usize, len: usize) -> bool {
-    let end = at.saturating_add(len.max(1));
-    let Some(holder) = smallest(regions, at) else {
-        return false;
-    };
-    holder.protect & GPU_EXECUTE_READ != 0
-        && end <= holder.base.saturating_add(holder.len)
-        && !regions.iter().any(|r| r.base > at && r.base < end && r.len < holder.len)
-}
-
-/// Returns whether all of `[at, at + len)` lies inside a GPU execute-read
-/// reservation that is the smallest reservation holding each of its bytes.
-#[inline]
-pub(crate) fn in_execute_read(at: usize, len: usize) -> bool {
-    if !enabled() || !ANY_EXEC_READ.load(Relaxed) {
-        return false;
-    }
-    let regions = RESERVATIONS.read().unwrap_or_else(|e| e.into_inner());
-    is_execute_read(&regions, at, len)
-}
-
-/// Table-constant fills held to run on the recording thread when its list closes.
+/// A list's fills held for its close: (destination in its scratch memory,
+/// source in title memory, bytes); with the check, the bytes each copied
+/// and where they are kept.
 #[derive(Default)]
 pub(crate) struct AtClose {
     fills: Vec<(usize, usize, usize)>,
+    #[cfg(feature = "diagnostics")]
+    kept: Vec<u8>,
+    /// (source, bytes, offset in `kept`).
+    #[cfg(feature = "diagnostics")]
+    copied: Vec<(usize, usize, usize)>,
 }
 
 impl AtClose {
-    /// Holds `(dst, src, len)` to be filled on list close if `src` lies inside a
-    /// GPU execute-read reservation. Returns `false` if the fill should stay deferred
-    /// to submission time.
-    #[inline]
-    pub(crate) fn hold(&mut self, dst: usize, src: usize, len: usize) -> bool {
-        if len == 0 || !in_execute_read(src, len) {
+    /// Whether a fill of `len` bytes from `src` (made by `from`) is held for
+    /// the close, then held; else it stays a step of the submission.
+    pub(crate) fn hold(&mut self, dst: usize, src: usize, len: usize, from: crate::host::StepFrom) -> bool {
+        if from != crate::host::StepFrom::FillTable {
+            return false;
+        }
+        if !crate::regions::in_execute_read(src, len) {
+            #[cfg(feature = "diagnostics")]
+            {
+                add(at::LEFT_ELSEWHERE, 1);
+                add(at::LEFT, 1);
+                add(at::LEFT_BYTES, len as u64);
+            }
             return false;
         }
         self.fills.push((dst, src, len));
         true
     }
 
-    /// Executes any held table-constant fills on the calling thread.
-    pub(crate) fn run(&mut self) {
+    /// The held fills, done now on this thread: at the list's close, or
+    /// (`closed` false) by the submission for a list that came to it
+    /// without one.
+    pub(crate) fn run(&mut self, closed: bool) {
         if self.fills.is_empty() {
             return;
         }
-        for (dst, src, len) in self.fills.drain(..) {
+        let _zone = victory_tracy::zone!("list: fills of table constant views at the close");
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        for &(dst, src, len) in &self.fills {
+            // Its source in place where views the runtime mapped show it
+            // (`crate::safecopy::read`), as the step at submission reads it.
+            let read = crate::safecopy::step();
+            // With the check, the bytes are kept for [`Self::check`].
+            #[cfg(feature = "diagnostics")]
+            {
+                let offset = self.kept.len();
+                self.kept.resize(offset + len, 0);
+                crate::host::copy_mapped(self.kept[offset..].as_mut_ptr(), src as *const u8, len, false);
+                // SAFETY: `dst` is `len` bytes of the list's scratch memory,
+                // which it holds until its reset; `kept` is ours.
+                unsafe { std::ptr::copy_nonoverlapping(self.kept[offset..].as_ptr(), dst as *mut u8, len) };
+                self.copied.push((src, len, offset));
+            }
+            #[cfg(not(feature = "diagnostics"))]
             crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+            #[cfg(feature = "diagnostics")]
+            crate::safecopy::count_step(crate::host::StepFrom::FillTable, read.how(), len);
+            drop(read);
+            #[cfg(feature = "diagnostics")]
+            add(if closed { at::DONE_BYTES } else { at::LEFT_BYTES }, len as u64);
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let n = self.fills.len() as u64;
+            if closed {
+                add(at::DONE, n);
+                add(at::CLOSES, 1);
+                add(at::DONE_US, started.elapsed().as_micros() as u64);
+            } else {
+                add(at::UNCLOSED, n);
+                add(at::LEFT, n);
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = closed;
+        self.fills.clear();
+    }
+
+    /// Diagnostics builds, at the list's submission: each fill's bytes, kept
+    /// at the close, against its source now, which the fill at submission
+    /// would copy.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn check(&mut self) {
+        if self.copied.is_empty() {
+            return;
+        }
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let mut now: Vec<u8> = Vec::new();
+        for &(src, len, offset) in &self.copied {
+            now.clear();
+            now.resize(len, 0);
+            // Read as the fill at submission reads it.
+            let read = crate::safecopy::step();
+            crate::host::copy_mapped(now.as_mut_ptr(), src as *const u8, len, false);
+            drop(read);
+            add(at::COMPARED, 1);
+            let then = &self.kept[offset..offset + len];
+            if then != now.as_slice() {
+                let differ = then.iter().zip(&now).filter(|(a, b)| a != b).count();
+                let first = then.iter().zip(&now).position(|(a, b)| a != b).unwrap_or(0);
+                add(at::DIFFERENT, 1);
+                add(at::DIFFERENT_BYTES, differ as u64);
+                if SAID.fetch_add(1, Relaxed) < 16 {
+                    tracing::warn!(
+                        "fills of table constant views: one filled at its list's close differs from its source at \
+                         submission: {src:#x}+{len:#x}, {differ} bytes, the first at +{first:#x} ({}) (the first 16)",
+                        crate::regions::describe(crate::regions::base_of(src))
+                    );
+                }
+            }
+        }
+        self.kept.clear();
+        self.copied.clear();
+    }
+
+    /// Whether no fill is held.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.fills.is_empty()
+    }
+
+    /// At the list's reset.
+    pub(crate) fn reuse(&mut self) {
+        use crate::host::Reuse;
+        self.fills.reuse();
+        #[cfg(feature = "diagnostics")]
+        {
+            self.kept.reuse();
+            self.copied.reuse();
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn matches_execute_read_and_respects_nested_overrides() {
-        let mut regions = Vec::new();
-        update_reservations(&mut regions, 0x1000_0000, 0x1000_0000, 0x8404);
-        assert!(is_execute_read(&regions, 0x1000_0000, 256));
-        assert!(is_execute_read(&regions, 0x1FFF_FF00, 256));
-        assert!(!is_execute_read(&regions, 0x1FFF_FF00, 512));
-        assert!(!is_execute_read(&regions, 0x0FFF_F000, 0x2000));
-
-        // Nested reservation without GPU_EXECUTE_READ excludes its span cleanly.
-        update_reservations(&mut regions, 0x1200_0000, 0x0100_0000, 0x2404);
-        assert!(!is_execute_read(&regions, 0x1200_0000, 256));
-        assert!(!is_execute_read(&regions, 0x11FF_F000, 0x2000));
-        assert!(is_execute_read(&regions, 0x1100_0000, 256));
-        assert!(is_execute_read(&regions, 0x1300_0000, 256));
+/// Diagnostics: the report's line, per frame.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn line(frames: f64) {
+    let c: Vec<f64> = COUNTS.iter().map(|c| c.swap(0, Relaxed) as f64).collect();
+    let f = |i: usize| c[i] / frames;
+    if f(at::DONE) + f(at::LEFT) == 0.0 {
+        return;
     }
+    let check = format!(
+        "; check: {:.0} compared with their source at submission, {:.1} different ({:.0} bytes)",
+        f(at::COMPARED),
+        f(at::DIFFERENT),
+        f(at::DIFFERENT_BYTES)
+    );
+    tracing::debug!(
+        "  fills of table constant views per frame: {:.0} done at their list's close ({:.2} MB, {:.2} ms summed over the \
+         recording threads, at {:.0} closes); {:.0} left to the submission ({:.2} MB): {:.0} with the source \
+         outside the transient pool, {:.0} held for a close that did not come{check}",
+        f(at::DONE),
+        f(at::DONE_BYTES) / 1e6,
+        f(at::DONE_US) / 1e3,
+        f(at::CLOSES),
+        f(at::LEFT),
+        f(at::LEFT_BYTES) / 1e6,
+        f(at::LEFT_ELSEWHERE),
+        f(at::UNCLOSED),
+    );
 }

@@ -17,7 +17,7 @@ pub struct Function {
 }
 
 /// Streamed buffers on the card as pieces of the layer's buffers
-/// (`victory_gpu` `pieces`, `apps/victory` `pieces.rs`): the title functions
+/// (`victory_gpu` `pieces`, `apps/larp` `pieces.rs`): the title functions
 /// that give a buffer object its GPU address or read one, replaced whole
 /// (each with its first instructions, compared before the replacement's
 /// jump is written over them), the loads of +0x18 as a GPU address
@@ -336,12 +336,51 @@ pub struct Capacities {
     /// bytes (three in the placer, one in the page allocation). No other
     /// code names the table.
     pub alias_page_table_uses: [(usize, [u8; 3]); 4],
-    /// The budget of the block the back buffers are carved from
-    /// (`tex_backbuffers_create_q`), Series S then Series X: the `mov
-    /// eax/ecx, imm32` that loads it, its opcode byte and the stock value.
-    /// The title breaks unless the back buffers leave under 2 MiB of it:
-    /// Series X's fits only a 4K output with no UI plane.
-    pub backbuffer_budget: [(usize, u8, u32); 2],
+}
+
+/// The title's 16-bit range allocator, whose two defects are issue #395's:
+/// the slot ensure reads a slot's two sizes outside the allocator's lock and
+/// only then runs helpers that each lock around themselves, so two workers
+/// can both pass the size test on one slot and overwrite a live node (the
+/// lists take a cycle: a walker spins, or a link becomes -1); and
+/// `is_free_node` accepts -1 as an index, which the merge then scales by the
+/// node's 20 bytes into a write far outside the array. Both fixes are ported
+/// from Victory-xmem (`crates/victory-loader/src/range_allocator.rs`,
+/// upstream PR #466, by vMohammad24, GPL-3.0-or-later; ported 2026-12-06):
+/// same sites, same mechanism, with the detour's relay and copy of the
+/// displaced instructions built by `victory_loader::detour` (`apps/larp`
+/// `hooks.rs` `range_allocator`).
+#[derive(Debug, Clone, Copy)]
+pub struct RangeAllocator {
+    /// `slot_ensure(this, size, slot) -> usize` (`+0xBC0380`, `.pdata`
+    /// `0xBC0380..0xBC0442`, one caller at `+0x82CD41`): reads slot A's and
+    /// slot B's sizes, then frees and allocates on whichever is short, and
+    /// ends in a tail call that reads the slot again. Wrapped whole so the
+    /// read, the four helper calls and the tail call are one step under the
+    /// allocator's lock.
+    pub slot_ensure: Function,
+    /// Offset in the image of the allocator's recursive critical section:
+    /// the lock object, its lock entry (`+0x4B40`, which counts its owner's
+    /// re-entries) and its unlock entry (`+0x4D9DAB0`). The helpers the slot
+    /// ensure calls take the same object, so the wrapper's lock nests.
+    pub lock_object: usize,
+    pub lock: usize,
+    pub unlock: usize,
+    /// `is_free_node`'s head check (`+0xAD52DB`), `je` -> `jbe`: the two
+    /// list heads are the array's last two nodes (`capacity-2`,
+    /// `capacity-1`), so "from the lower head up" is exactly the out-of-range
+    /// half, -1 included, and every legal node index means what it did.
+    pub is_free_node_head: Load,
+    /// Offsets in the image of the allocator's globals: the node array's
+    /// capacity (u32, `+0x908F01C`), the free-range watermark (u16,
+    /// `+0x908F02E`) and the two reserved list heads (u16,
+    /// `+0x908F030`/`+0x908F032`), which the init at `+0x5BA9270` sets to
+    /// the capacity's last two nodes. Logged once at the first slot ensure,
+    /// to see on the running image that they are what the patch assumes.
+    pub capacity: usize,
+    pub watermark: usize,
+    pub head_a: usize,
+    pub head_b: usize,
 }
 
 /// The title's pick of its upscaler (`VICTORY_UPSCALER`, `victory_gpu::dlss`).
@@ -370,7 +409,7 @@ pub struct UpscalerMode {
 
 /// The textures the card writes and the title's CPU reads by address
 /// (`victory_gpu` `copyback::buffers`): the title functions
-/// `apps/victory` `copyback.rs` replaces whole (each with its first
+/// `apps/larp` `copyback.rs` replaces whole (each with its first
 /// instructions, compared before the replacement's jump is written), the
 /// query step's call it retargets, the title functions and globals the
 /// replacements use, and the points where the diagnostics check judges the
@@ -662,6 +701,25 @@ pub struct SettingsManager {
     pub set_slot: usize,
 }
 
+/// The title's own globals for the world LOD scale and the distance made of
+/// it (`victory_hle::settings` `lod_scale_once`): the scale is a f32 at
+/// +0xa15e200, reset to 1.0 by the LOD start-up (+0x1df5040, `vmovups
+/// [0xa15e200], xmm0` at +0x1df504d) and to 0.0 by a subsystem init
+/// (+0x5c7c855), while the layer's `lod_scale` option wanted another value
+/// for the whole session. The hold puts that value back where the title's
+/// per-frame consumer divides by it. The metres global at +0x6b520b0 is
+/// written only by the title's settings apply and never clobbered, so the
+/// hold never writes it.
+///
+/// The places and globals are ToLIManl/VIctory-Hydra's (ecbd78be7, "Stage 14"); the code here is ours.
+#[derive(Debug, Clone, Copy)]
+pub struct LodScale {
+    /// Offset in the image of the world LOD scale (a f32).
+    pub scale: usize,
+    /// Offset in the image of the distance made of it (a f32).
+    pub metres: usize,
+}
+
 /// The streaming pager's entry points, which the layer's allocator
 /// (`victory_gpu::pager`) replaces whole: every call the rest of the title
 /// makes into the pager for memory, and the readback's destination, which
@@ -945,6 +1003,32 @@ pub struct ViewItems {
     pub lods: usize,
     pub list_entry: usize,
     pub record_count_at: usize,
+    /// The frame's instance map, which the finish job asks for the slot of
+    /// each listed object whose entity has an item, and asks without an end:
+    /// its probe goes on to the next group until it finds the key, so an
+    /// object the map does not hold keeps the job (and with it the frame)
+    /// turning for ever. Offset in the image of the map's u32 count of
+    /// groups (a power of two); its u32 count of entries follows, its
+    /// groups' address at `map + 8`. A group is `map_group` bytes: 16
+    /// control bytes (the hash's low 7 bits, 0x80 empty), then 16 slots of
+    /// 8 bytes whose u32 key comes first.
+    pub map: usize,
+    pub map_group: usize,
+    /// Where an entry holds the object whose key the job asks for (the
+    /// entity is at `entry_entity_at`).
+    pub entry_object_at: usize,
+    /// The object's key: its pool's index is the byte at `pool_at`; the
+    /// pools' descriptors are eight bytes apart from `pools` (offset in the
+    /// image), each with the pool's base at 0, its u32 stride at
+    /// `pool_stride_at` and the address of its u32 generations at
+    /// `pool_generations_at`. The key is the object's index in the pool (17
+    /// bits), the pool's index (5 bits) above it and the index's
+    /// generation shifted left by five in the top ten bits; an entry
+    /// without an object has key 0x1FFFF.
+    pub pool_at: usize,
+    pub pools: usize,
+    pub pool_stride_at: usize,
+    pub pool_generations_at: usize,
 }
 
 /// The frame heaps as the title's globals hold them (offsets in the image),
@@ -1074,7 +1158,7 @@ pub struct RecordPool {
 
 /// TEMPORARY (phone audio): the title's speech functions, detoured in a
 /// diagnostics build to log each line played and each change of a speech
-/// sound's prepare result (`apps/victory` `hooks.rs` `speech`).
+/// sound's prepare result (`apps/larp` `hooks.rs` `speech`).
 #[derive(Debug, Clone, Copy)]
 pub struct Speech {
     /// `aud_speech_line_play_q(line, params) -> byte`: `line+48` points at
@@ -1087,6 +1171,106 @@ pub struct Speech {
     /// `aud_speech_prepare_with_dsp_q`: 0 ready, 1 pending, 2 failed.
     pub prepare_sound: Function,
     pub prepare_with_dsp: Function,
+}
+
+/// The audio mixer's lock leak, and the title's mode without an audio
+/// output (`apps/larp` `hooks.rs` `audio_mix_unlock`).
+///
+/// `aud_mix_output_streams_q(manager, params)` (title+0x526_7720) takes
+/// the stream manager's lock (`manager+0`, a recursive lock of the title's)
+/// and, when the manager has no output stream (`manager+0x52C` is 0),
+/// returns at once without giving it back. It is the engine's vtable
+/// +0x80 (`aud_engine_mix_q`, title+0x526_7350), which every engine update
+/// (`aud_engine_update_q`, title+0x6D_8DA0, run on a job worker) calls
+/// last; the output setup also calls it to prefill, once the streams
+/// exist. The manager has no stream when the title's setup of the default
+/// playback device failed (`aud_engine_init_devices_q`, title+0x43A_EA20:
+/// the endpoint enumeration, then `ISpatialAudioClient` and its render
+/// stream, all the host's own COM): the engine then runs in its mode
+/// without an output (`aud_engine_set_no_output_q(engine, on)`,
+/// title+0x5A6_5430, `engine+0x3CDF9`). Its first update leaves the lock
+/// held by the job worker, the audio thread (title+0x1E9_5040) waits for it
+/// forever on its next pass, nothing empties the effect command buffers the
+/// game thread fills each tick, and the title breaks in
+/// `aud_cmdbuf_write_q` (title+0x4DC_BC9D) once one is full, about 15 s in
+/// (frame 82). On the console the setup does not fail, so the path is not
+/// taken. The early return is pointed at the function's own unlocking
+/// exit, which ends the same way otherwise: the title then runs, without
+/// sound, and the layer says so when it enters that mode. Whether sound
+/// comes back is up to the title: its recovery thread (title+0x1DA_8740)
+/// sets the outputs up again on a device change and leaves the mode when
+/// the setup had failed at init; entered from the audio loop (no render
+/// endpoint), nothing seen leaves it until the title restarts. The mode is
+/// also the engine's vtable +0x10, so a virtual call elsewhere would reach
+/// the hook too; none was found.
+///
+/// Seen on one PC on its first runs, with the default playback device's
+/// spatial sound never set; after it was set once (Windows Sonic for
+/// Headphones, then Off again) the setup succeeded every time. On 1.0.2.1,
+/// `aud_engine_init_devices_q` (`title+0x43A_EA20`) delegates device setup to
+/// `SpatialAudioInit::init` (`title+0x1E7_F580`), which runs the COM chain
+/// `IMMDevice::Activate(IID_ISpatialAudioClient)` ->
+/// `GetSupportedAudioObjectFormatEnumerator` -> `GetCount` ->
+/// `IsAudioObjectFormatSupported` -> `ActivateSpatialAudioStream`. Virtual
+/// audio routers such as SteelSeries GG Sonar (#2451) or misconfigured
+/// default endpoints (#3044) fail in this chain and return 0.
+/// [`SpatialAudioInit`] (`victory_hle::spatial_fallback`) diagnoses the failing
+/// COM call and recovers via stereo retry or active physical endpoint
+/// fallback; `AudioMixUnlock` remains the last-resort deadlock guard if zero
+/// endpoints on the system support spatial audio.
+#[derive(Debug, Clone, Copy)]
+pub struct AudioMixUnlock {
+    /// Offset in the image of the early return's `je rel32` (after the
+    /// lock and `cmp dword [rdi+52Ch], 0`), with its bytes.
+    pub rva: usize,
+    pub bytes: [u8; 6],
+    /// Offset in the image of the function's unlocking exit (`mov rcx,
+    /// rdi`, the epilogue, `vzeroupper` and a jump to the unlock; `rdi`
+    /// holds the manager from before the lock on), with all its bytes. The
+    /// early return's epilogue is the same but for the unlock, so the frame
+    /// is as the exit expects it.
+    pub tail: usize,
+    pub tail_bytes: [u8; 30],
+    /// `aud_engine_set_no_output_q(engine, on)`: `on` (dl) 1 when the
+    /// title gives up on an output, 0 when it has one again; hooked to say
+    /// so, every register kept.
+    pub no_output: Function,
+}
+
+impl AudioMixUnlock {
+    /// The `je rel32` that goes to [`Self::tail`] in place of
+    /// [`Self::bytes`]; `None` if the distance does not fit.
+    pub fn patched(&self) -> Option<[u8; 6]> {
+        let rel = i32::try_from(self.tail as i64 - (self.rva as i64 + 6)).ok()?;
+        let mut code = [0x0F, 0x84, 0, 0, 0, 0];
+        code[2..].copy_from_slice(&rel.to_le_bytes());
+        Some(code)
+    }
+}
+
+/// The title's spatial audio endpoint initializer (`title+0x1E7_F580` on
+/// 1.0.2.1), called from `aud_engine_init_devices_q` (`title+0x43A_EA20`)
+/// with the selected `IMMDevice*`.
+///
+/// Inside `0x1E7_F580`, the title runs:
+/// 1. `IMMDevice::Activate(IID_ISpatialAudioClient)`
+/// 2. `ISpatialAudioClient::GetSupportedAudioObjectFormatEnumerator`
+/// 3. `IAudioFormatEnumerator::GetCount`
+/// 4. `ISpatialAudioClient::IsAudioObjectFormatSupported`
+/// 5. `ISpatialAudioClient::ActivateSpatialAudioStream`
+///
+/// When `*force_stereo` (`title+0x9AE_A534`, `u8`, read at `0x1E7_F739` and
+/// `0x1E7_F760`) is non-zero, the initializer forces stereo format selection.
+/// Detoured by `victory_hle::spatial_fallback` to diagnose COM failures and fall
+/// back to a working spatial endpoint while [`AudioMixUnlock`] remains the
+/// last-resort deadlock guard if no endpoint supports spatial audio.
+#[derive(Debug, Clone, Copy)]
+pub struct SpatialAudioInit {
+    /// `aud_spatial_init_q(this, device, headphones, device_changed, config) -> u32`
+    /// (`rcx`, `rdx`, `r8d`, `r9d`, `[rsp+0x28]`; returns 1 on success, 0 on failure).
+    pub init: Function,
+    /// Offset in the image of the title's `u8` force-stereo flag.
+    pub force_stereo_rva: usize,
 }
 
 /// The hooks of one build.
@@ -1122,6 +1306,10 @@ pub struct Hooks {
     pub wcheap: Option<WcHeapWrites>,
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
+    /// The title's 16-bit range allocator: its slot ensure wrapped in the
+    /// allocator's own lock, and its free-node check made to reject the -1
+    /// link (issue #395, `apps/larp` `hooks.rs` `range_allocator`).
+    pub range_allocator: Option<RangeAllocator>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -1160,16 +1348,23 @@ pub struct Hooks {
     /// A leaf, and the one place every streamed texture's band is chosen:
     /// its five callers are the entity, sized, type-2 and drawable request
     /// paths, which cap the result by the view afterwards.
-    /// Replaced whole (`apps/victory` `hooks.rs`
+    /// Replaced whole (`apps/larp` `hooks.rs`
     /// `stream_band`).
     pub stream_band: Option<Function>,
     pub settings: Option<SettingsManager>,
+    /// The title's world LOD scale and the metres global beside it, which
+    /// the layer's `lod_scale` option holds (`apps/larp` `hooks.rs`
+    /// `lod_scale`).
+    pub lod_scale: Option<LodScale>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
     pub video_planes: Option<VideoPlanes>,
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
+    pub audio_mix_unlock: Option<AudioMixUnlock>,
+    pub spatial_audio_init: Option<SpatialAudioInit>,
+    pub first_person: Option<FirstPerson>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1546,7 +1741,6 @@ const HOOKS: &[Hooks] = &[Hooks {
         // Three pushes and the frame's allocation.
         wc_heap_free: Function { rva: 0x53E_A000, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
         alias_pages: [(0x1D4_88AC, 0xB8, 0x1290), (0x1D4_88B1, 0xBE, 0x2C60)],
-        backbuffer_budget: [(0x247_AD45, 0xB8, 0x0520_0000), (0x247_AD4A, 0xB9, 0x0400_0000)],
         alias_page_table: 0x75E_AEE0,
         alias_page_table_uses: [
             (0x247_3FA1, [0x4C, 0x8D, 0x1D]),
@@ -1554,6 +1748,27 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x247_40EC, [0x4C, 0x8D, 0x1D]),
             (0x5EB_278D, [0x4C, 0x8D, 0x05]),
         ],
+    }),
+    // push rsi, rdi, rbp, rbx; sub rsp, 28h; mov ebp, [r8+4]; mov rdi, r8.
+    range_allocator: Some(RangeAllocator {
+        slot_ensure: Function {
+            rva: 0xBC_0380,
+            entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x41, 0x8B, 0x68, 0x04, 0x4C, 0x89, 0xC7],
+            rip_relative: &[],
+        },
+        lock_object: 0x76B_8E70,
+        lock: 0x4B40,
+        unlock: 0x4D9_DAB0,
+        // cmp word [908F030h], cx; je short (the free node's head check).
+        is_free_node_head: Load {
+            rva: 0xAD_52DB,
+            old: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x74, 0x0A],
+            new: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x76, 0x0A],
+        },
+        capacity: 0x908_F01C,
+        watermark: 0x908_F02E,
+        head_a: 0x908_F030,
+        head_b: 0x908_F032,
     }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {
@@ -1609,6 +1824,10 @@ const HOOKS: &[Hooks] = &[Hooks {
         restart_flag_at: 0x248B,
         set_slot: 0x40,
     }),
+    // The world LOD scale (a f32, reset to 1.0 at +0x1df504d and zeroed at
+    // +0x5c7c855) and the metres global it is made into. The latter is
+    // never clobbered: the hold does not write it.
+    lod_scale: Some(LodScale { scale: 0x0A15_E200, metres: 0x06B5_20B0 }),
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.
         view_init: Function { rva: 0x1FE_2E30, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
@@ -1769,6 +1988,13 @@ const HOOKS: &[Hooks] = &[Hooks {
             lods: 4,
             list_entry: 4,
             record_count_at: 32,
+            map: 0x876_FC48,
+            map_group: 0x90,
+            entry_object_at: 0,
+            pool_at: 0x30,
+            pools: 0xABB_E7C0,
+            pool_stride_at: 8,
+            pool_generations_at: 0x28,
         },
         frame_heaps: FrameHeapGlobals {
             base: 0x77A_E310,
@@ -1848,9 +2074,124 @@ const HOOKS: &[Hooks] = &[Hooks {
         prepare_sound: Function { rva: 0x2A9_B810, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
         prepare_with_dsp: Function { rva: 0x2A9_C100, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
     }),
+    audio_mix_unlock: Some(AudioMixUnlock {
+        // je title+0x526_7CFB (the epilogue and ret that skip the unlock).
+        rva: 0x526_7747,
+        bytes: [0x0F, 0x84, 0xAE, 0x05, 0x00, 0x00],
+        // mov rcx, rdi; add rsp, 468h; pop rbx, rbp, rdi, rsi, r12, r13,
+        // r14, r15; vzeroupper; jmp title+0x4D9_DAB0 (the unlock).
+        tail: 0x526_7C7F,
+        tail_bytes: [
+            0x48, 0x89, 0xF9, 0x48, 0x81, 0xC4, 0x68, 0x04, 0x00, 0x00, 0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5C, 0x41, 0x5D,
+            0x41, 0x5E, 0x41, 0x5F, 0xC5, 0xF8, 0x77, 0xE9, 0x13, 0x5E, 0xB3, 0xFF,
+        ],
+        // push rsi, rdi, rbx; sub rsp, 20h.
+        no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+    }),
+    spatial_audio_init: Some(SpatialAudioInit {
+        // push rbp; push r15; push r14; push r13; push r12; push rsi; push rdi; push rbx.
+        init: Function {
+            rva: 0x1E7_F580,
+            entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53],
+            rip_relative: &[],
+        },
+        force_stereo_rva: 0x9AE_A534,
+    }),
+    first_person: Some(FirstPerson {
+        // push r15, r14, rsi, rdi, rbx.
+        select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
+        view_state: 0x507_3C20,
+        view_mode_at: 0x98,
+    }),
 }];
+
+/// The title's first-person view, which no control of its reaches
+/// (`victory_hle::firstperson`). Seen working in this build on foot and in a
+/// car (2026-12-04, under another layer, from the same hook). What did not
+/// work there: asking for the camera's hash at the camera switch
+/// (title+0x1DBBD50) or holding the director's phone flags (+0xBEB to
+/// +0xBEE) leaves the camera at the hips; the class
+/// `camFirstPersonOrFreeCam` (factory title+0x3236360) ships no metadata.
+///
+/// Its field of view stays the title's (issue #490): the hook holds a view
+/// mode and reaches nothing of the camera picked. The one field of view
+/// the layer knows is the drawn frame's in [`Viewports`] (`perspective`),
+/// a copy the title has made by then: nothing is known to make a
+/// projection from it, and a value there other than the upscaler
+/// dispatch's has frame generation leave the frame out
+/// (`victory_gpu::dlssfg` `View::of`). Not found yet: where the picked camera,
+/// or its metadata, holds the field of view its frame is made from, on the
+/// camera thread; and whether on foot and at the wheel it is the same
+/// field (`victory_hle::vehicle` `seat` tells the two apart, while one of its
+/// own options is on). Written there, the record and the dispatch follow
+/// by the title's own path.
+#[derive(Debug, Clone, Copy)]
+pub struct FirstPerson {
+    /// The camera selector, on the title's camera thread: it picks the
+    /// first-person camera (metadata hash 0xE7F48565, the one the phone
+    /// uses in a car) when the title's own test (title+0xB79480) finds the
+    /// view mode 2. Its arguments are not known: the hook keeps every
+    /// register.
+    pub select: Function,
+    /// Offset in the image of the accessor (no arguments) of the object
+    /// that holds the view mode, a u32 at `view_mode_at` in it.
+    pub view_state: usize,
+    pub view_mode_at: usize,
+}
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The early return's `je` is retargeted from the plain epilogue to the
+    /// unlocking exit, and nothing else about the instruction changes.
+    #[test]
+    fn the_audio_mix_early_return_goes_to_the_unlocking_exit() {
+        for h in HOOKS {
+            let Some(p) = h.audio_mix_unlock else { continue };
+            let next = p.rva as i64 + 6;
+            let old = i32::from_le_bytes(p.bytes[2..].try_into().unwrap()) as i64;
+            assert_eq!(p.bytes[..2], [0x0F, 0x84], "a je rel32");
+            assert!(next + old > p.tail as i64, "the plain epilogue follows the unlocking exit");
+            let new = p.patched().expect("in reach");
+            assert_eq!(new[..2], [0x0F, 0x84]);
+            let rel = i32::from_le_bytes(new[2..].try_into().unwrap()) as i64;
+            assert_eq!(next + rel, p.tail as i64);
+        }
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.audio_mix_unlock)
+            .expect("the build's entry");
+        assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    #[test]
+    fn spatial_audio_init_prologue_meets_detour_invariants() {
+        for h in HOOKS {
+            let Some(s) = h.spatial_audio_init else { continue };
+            assert!(
+                (5..=19).contains(&s.init.entry.len()),
+                "detour prologue length must be in 5..=19, got {}",
+                s.init.entry.len()
+            );
+            assert!(
+                s.init.rip_relative.is_empty(),
+                "spatial_audio_init prologue must have no RIP-relative operands"
+            );
+            assert_ne!(s.force_stereo_rva, 0, "force_stereo_rva must be non-zero");
+        }
+        let s = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.spatial_audio_init)
+            .expect("1.0.2.1 spatial_audio_init entry");
+        assert_eq!(s.init.rva, 0x1E7_F580);
+        assert_eq!(
+            s.init.entry,
+            &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53]
+        );
+        assert_eq!(s.force_stereo_rva, 0x9AE_A534);
+    }
 }

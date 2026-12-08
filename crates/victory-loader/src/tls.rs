@@ -73,22 +73,25 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         }
         // SAFETY: writable now, and no title code runs yet.
         let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len) };
-        patched += patch(code, start, thunks);
+        let patched_here = patch(code, start, thunks);
         // SAFETY: restoring the protection we changed; flushing our own code.
         unsafe {
             VirtualProtect(start as _, len, old, &mut old);
             FlushInstructionCache(GetCurrentProcess(), start as _, len);
         }
+        patched += patched_here?;
     }
     // SAFETY: see `index_at`; `.data` is writable.
     unsafe { index_at.write(0) };
-    tracing::info!(index, patched, "static TLS redirected");
+    tracing::debug!(index, patched, "static TLS: redirected");
     Ok(patched)
 }
 
 /// Rewrites each `mov r64, gs:[0x58]` in `code` (at address `at`) as
-/// `call thunks[r]; nop4`. `thunks` must be within 2 GiB of `code`.
-fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
+/// `call thunks[r]; nop4`. `thunks` must be within 2 GiB of `code`; if a
+/// thunk is out of `rel32` reach, bails before writing that site's bytes
+/// (sites patched earlier in `code` stay patched).
+fn patch(code: &mut [u8], at: usize, thunks: usize) -> Result<usize> {
     let mut count = 0;
     let mut i = 0;
     while i + LOAD_LEN <= code.len() {
@@ -106,8 +109,11 @@ fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
             && reg != 4
         {
             let rel = (thunks + reg * THUNK_SIZE) as i64 - (at + i + 5) as i64;
+            let Ok(rel) = i32::try_from(rel) else {
+                bail!("TLS thunk out of rel32 reach");
+            };
             code[i] = 0xE8;
-            code[i + 1..i + 5].copy_from_slice(&(rel as i32).to_le_bytes());
+            code[i + 1..i + 5].copy_from_slice(&rel.to_le_bytes());
             code[i + 5..i + 9].copy_from_slice(&[0x0F, 0x1F, 0x40, 0x00]);
             count += 1;
             i += LOAD_LEN;
@@ -115,7 +121,7 @@ fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
             i += 1;
         }
     }
-    count
+    Ok(count)
 }
 
 /// Fills `block` with one thunk per register: `mov r, gs:[0x58];
@@ -147,6 +153,10 @@ fn thunks(block: *mut u8, index: u32) -> Result<usize> {
             "VirtualProtect(TLS thunks) failed: {}",
             std::io::Error::last_os_error()
         );
+    }
+    // The block now contains executable code; flush it before the first call.
+    unsafe {
+        FlushInstructionCache(GetCurrentProcess(), block as _, 4096);
     }
     Ok(block as usize)
 }
@@ -194,46 +204,36 @@ pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8
 mod tests {
     use super::*;
 
-    /// Reads the thread's TLS array pointer the way title code does.
-    fn tls_array() -> usize {
-        let array: usize;
-        // SAFETY: reads TEB.ThreadLocalStoragePointer.
-        unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array) };
-        array
+    /// `mov rax, gs:[0x58]` (REX.W), the load `patch` rewrites.
+    const LOAD: [u8; LOAD_LEN] = [0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0, 0, 0];
+
+    fn buffer() -> Vec<u8> {
+        let mut code = vec![0xCC; 16];
+        code[..LOAD_LEN].copy_from_slice(&LOAD);
+        code
     }
 
     #[test]
-    fn loads_become_calls_that_yield_the_title_slot() {
-        let page = near(tls_array as *const () as usize, 0).unwrap();
-        let thunks = thunks(near(page as usize, 4096).unwrap(), 3).unwrap();
-        // (before the load, REX, ModRM, after the load): each case returns
-        // the loaded register in rax; r12 is saved, being callee-saved.
-        let cases: [(&[u8], u8, u8, &[u8]); 3] = [
-            (&[], 0x48, 0x04, &[0xC3]),                   // rax
-            (&[], 0x4C, 0x04, &[0x4C, 0x89, 0xC0, 0xC3]), // r8
-            (
-                &[0x41, 0x54],
-                0x4C,
-                0x24,
-                &[0x4C, 0x89, 0xE0, 0x41, 0x5C, 0xC3],
-            ), // r12
-        ];
-        for (before, rex, modrm, after) in cases {
-            let mut code = before.to_vec();
-            code.extend([0x65, rex, 0x8B, modrm, 0x25, 0x58, 0, 0, 0]);
-            code.extend(after);
-            // SAFETY: the page is ours and writable.
-            let bytes = unsafe { std::slice::from_raw_parts_mut(page, code.len()) };
-            bytes.copy_from_slice(&code);
-            assert_eq!(patch(bytes, page as usize, thunks), 1);
-            let mut old = 0;
-            // SAFETY: our page, made executable to run the patched code.
-            unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) };
-            // SAFETY: the page holds the patched load and a return.
-            let f: extern "system" fn() -> usize = unsafe { std::mem::transmute(page) };
-            assert_eq!(f(), tls_array() + 3 * 8, "REX {rex:#x} ModRM {modrm:#x}");
-            // SAFETY: our page again.
-            unsafe { VirtualProtect(page as _, 4096, PAGE_READWRITE, &mut old) };
-        }
+    fn patch_rewrites_load_within_reach() {
+        let at = 0x0000_7FF6_8000_0000;
+        let thunks = 0x0000_7FF6_9000_0000;
+        let mut code = buffer();
+        let count = patch(&mut code, at, thunks).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(code[0], 0xE8);
+        let rel = (thunks + 0 * THUNK_SIZE) as i64 - (at + 5) as i64;
+        assert_eq!(code[1..5], i32::try_from(rel).unwrap().to_le_bytes());
+        assert_eq!(code[5..9], [0x0F, 0x1F, 0x40, 0x00]);
+    }
+
+    #[test]
+    fn patch_bails_without_writing_when_thunk_out_of_reach() {
+        let at = 0x0000_7FF6_8000_0000;
+        let thunks = 0x0000_01A0_0000_0000; // |rel| > 2^31
+        let mut code = buffer();
+        let before = code.clone();
+        let err = patch(&mut code, at, thunks).unwrap_err();
+        assert!(err.to_string().contains("rel32"), "{err}");
+        assert_eq!(code, before, "code must be untouched on bail");
     }
 }

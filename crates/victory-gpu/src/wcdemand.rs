@@ -25,7 +25,8 @@
 //! On the console a freed range stays readable. A read or write of the
 //! heap outside a live allocation (the title's after a free, or one of
 //! ours of a buffer just released) faults here; the handler commits the
-//! page and has the instruction run again.
+//! page and has the instruction run again, and the count is in the memory
+//! line ([`figures`]).
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -67,7 +68,7 @@ pub fn arm(allocator: usize) {
 /// Whether a reservation with these arguments of `XMemVirtualAlloc` is the
 /// heap's and is to be made without its commit.
 pub fn on_demand(kind: u32, flags: u64, protect: u32) -> bool {
-    ALLOCATOR.load(Relaxed) != 0 && crate::wcheap::is_wc_heap(kind, flags, protect)
+    ALLOCATOR.load(Relaxed) != 0 && crate::regions::is_wc_heap(kind, flags, protect)
 }
 
 /// The heap was reserved at `[base, base + len)`, its pages to be
@@ -149,8 +150,6 @@ pub fn freeing(allocator: usize, at: usize) {
 /// refused; then per frame since the last call, commits, milliseconds in
 /// them, decommits and milliseconds in them. `None` while the heap is the
 /// title's own commit.
-#[cfg(feature = "diagnostics")]
-#[allow(dead_code)]
 pub(crate) fn figures() -> Option<([u64; 4], [f64; 4])> {
     if RANGE[0].load(Relaxed) == 0 {
         return None;

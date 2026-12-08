@@ -45,12 +45,22 @@
 /// (`victory-gpu`'s `frame`), 0 for no wait at all. `None` if unset or
 /// malformed (said why).
 pub fn asked_interval_ms() -> Option<f64> {
-    let spec = std::env::var("VICTORY_FRAME_INTERVAL_MS").ok()?;
-    let ms = parse_interval_ms(&spec);
-    if ms.is_none() {
-        eprintln!("VIctory: VICTORY_FRAME_INTERVAL_MS={spec}: expected milliseconds from 0 (no wait) to 1000");
+    if let Ok(spec) = std::env::var("VICTORY_FRAME_INTERVAL_MS") {
+        let ms = parse_interval_ms(&spec);
+        if ms.is_none() {
+            eprintln!("VIctory: VICTORY_FRAME_INTERVAL_MS={spec}: expected milliseconds from 0 (no wait) to 1000");
+        }
+        return ms;
     }
-    ms
+    if let Ok(spec) = std::env::var("VICTORY_FRAME_INTERVAL_US") {
+        if let Ok(us) = spec.trim().parse::<f64>()
+            && us.is_finite()
+            && (0.0..=1_000_000.0).contains(&us)
+        {
+            return Some(us / 1000.0);
+        }
+    }
+    None
 }
 
 /// `16.667` â†’ 16.667; 0 is allowed (no wait), more than a second is not.

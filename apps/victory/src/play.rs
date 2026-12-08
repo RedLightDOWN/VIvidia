@@ -399,8 +399,17 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     if !series_s {
         match res {
-            "1440" => set("VICTORY_NATIVE_1440P", "1"),
-            "1080to1440" => set("VICTORY_RENDER_1080P", "1"),
+            "1440" => {
+                set("VICTORY_NATIVE_1440P", "1");
+                set("VICTORY_RESOLUTION", "2560x1440");
+            }
+            "1080to1440" => {
+                set("VICTORY_RENDER_1080P", "1");
+                set("VICTORY_RESOLUTION", "2560x1440");
+            }
+            "4k" => set("VICTORY_RESOLUTION", "3840x2160"),
+            "1080" => set("VICTORY_RESOLUTION", "1920x1080"),
+            "720" => set("VICTORY_RESOLUTION", "1280x720"),
             _ => {}
         }
     }
@@ -411,7 +420,19 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         dlss_on = true;
         set("VICTORY_DLSS", "1");
         set("VICTORY_DLSS_MODE", dlss);
+        set("VICTORY_UPSCALER", "dlss");
+        let scale = match dlss {
+            "dlaa" => "native",
+            "ultra-quality" => "ultra quality",
+            "ultra-performance" => "ultra performance",
+            "auto" => "quality",
+            other => other,
+        };
+        set("VICTORY_UPSCALER_SCALE", scale);
         set("VICTORY_STREAMLINE_DIR", &dir.to_string_lossy());
+        if std::env::var_os("VICTORY_DLSS_PATH").is_none_or(|v| v.is_empty()) {
+            set("VICTORY_DLSS_PATH", &dir.to_string_lossy());
+        }
         if framegen {
             framegen_x = Some(times);
         } else if o.framegen_ready && !o.no_framegen_ready {
@@ -420,11 +441,16 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         if let Some(x) = framegen_x {
             set("VICTORY_FRAMEGEN", "1");
             set("VICTORY_FRAMEGEN_X", &x.to_string());
+            set("VICTORY_FRAME_GENERATION", if x >= 2 { Box::leak(format!("{x}x").into_boxed_str()) } else { "off" });
+            set("VICTORY_FRAME_GENERATOR", if fg_type == "fsr" { "fsr" } else { "dlss" });
             // Frame generation takes 1.5 to 2 GB of the card's memory, which the layer
             // otherwise fills with textures: on from the start it is left a fifth of the
             // budget; ready but off, a little less is held back.
             set("VICTORY_TEXTURE_ROOM_PERCENT", if framegen { "80" } else { "86" });
         }
+    } else if dlss == "off" {
+        set("VICTORY_UPSCALER", "off");
+        set("VICTORY_FRAME_GENERATION", "off");
     }
     // AMD FSR 3 frame generation, made ready as DLSS frame generation is: auto, the layer uses
     // it only where DLSS frame generation does not run; fsr, DLSS frame generation is not asked.
@@ -440,11 +466,18 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
         let x = *framegen_x.get_or_insert(if framegen { times } else { 0 });
         set("VICTORY_FRAMEGEN_X", &x.to_string());
+        if x >= 2 {
+            set("VICTORY_FRAME_GENERATION", &format!("{x}x"));
+        }
+        if fg_type == "fsr" {
+            set("VICTORY_FRAME_GENERATOR", "fsr");
+        }
         if !s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT") {
             s.insert("VICTORY_TEXTURE_ROOM_PERCENT".to_owned(), if framegen { "80" } else { "86" }.to_owned());
         }
     }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
+    set("VICTORY_FRAME_RATE", &fps.to_string());
     set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
     // The threads that prepare each frame, scaled by core count as the RTX
     // launcher scales them (`scripts\play-framegen.ps1`). On the smaller

@@ -11,33 +11,15 @@ publish.workspace = true
 blake3.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true
+victory-core.workspace = true
+victory-tracy.workspace = true
 anyhow.workspace = true
 victory-formats.workspace = true
 victory-pipeline.workspace = true
-victory-shader = { workspace = true, features = ["host"] }
-victory-simd.workspace = true
-victory-tracy.workspace = true
-
-[build-dependencies]
-blake3.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
-
-[features]
-# Debugging switches (frame capture, the host debug layer, per-draw data).
-diagnostics = []
-# A Tracy profiler client (victory-tracy): zones per submission, list and pass.
-tracy = ["victory-tracy/tracy"]
-# NVIDIA's Aftermath (aftermath.rs, VICTORY_AFTERMATH): the driver's record of a fault.
-aftermath = []
-
-[lints]
-workspace = true
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_WinTrust", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+victory-shader.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 windows = { workspace = true, features = [
+    "Win32_Devices_Display",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Direct3D12",
@@ -47,5 +29,18 @@ windows = { workspace = true, features = [
     "Win32_Security",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+victory-shader = { workspace = true, features = ["host"] }
+
+[features]
+# Debugging switches (frame capture, the host debug layer, per-draw data).
+diagnostics = []
+# NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.
+aftermath = []
+
+[lints]
+workspace = true

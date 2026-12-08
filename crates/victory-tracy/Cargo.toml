@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "victory-tracy"
 description = "Tracy profiler instrumentation: zones, frame marks, plots, thread names; nothing without the `tracy` feature."
 version.workspace = true

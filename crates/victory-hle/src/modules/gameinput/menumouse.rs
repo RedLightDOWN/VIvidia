@@ -1,4 +1,5 @@
-﻿//! The mouse on the title's menus and map, //! `gameinput.rs` (v2026.12.04.01): the system cursor shows and points.
+//! The mouse on the title's menus and map, ported from Darner's
+//! `gameinput.rs` (v2026.12.04.01): the system cursor shows and points.
 //!
 //! On a menu the item under the cursor is selected (`mouselook`'s screen
 //! hook), left click is A, right click B, the wheel the d-pad's up and
@@ -23,7 +24,7 @@ use super::{A, B, DOWN, LEFT_SHOULDER, PadState, RIGHT_SHOULDER, UP, X};
 /// What the mouse is for now.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UiMode {
-    /// The world (or F1, or no hooks): not the menus'.
+    /// The world (or F10, or no hooks): not the menus'.
     #[default]
     None,
     Menu,

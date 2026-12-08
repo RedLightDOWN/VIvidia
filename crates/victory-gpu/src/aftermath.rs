@@ -31,8 +31,6 @@
 //! debug information. Not its shader error reporting, with which the card
 //! stops at reads it otherwise lets pass; not event markers, which the
 //! layer does not set; not call stacks.
-#![allow(dead_code)] // the vkd3d-proton paths and the creation list are not wired here yet
-
 
 use std::ffi::{c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
@@ -111,9 +109,6 @@ struct Lib {
 }
 
 static LIB: OnceLock<Lib> = OnceLock::new();
-/// The API version the library took (`GFSDK_Aftermath_Version_API`), which
-/// the device's initialisation is made with too.
-static VERSION: OnceLock<u32> = OnceLock::new();
 
 /// The dumps' folder, if the switch is set and this is Windows itself.
 fn folder() -> Option<&'static PathBuf> {
@@ -121,7 +116,10 @@ fn folder() -> Option<&'static PathBuf> {
     FOLDER
         .get_or_init(|| {
             let folder = std::env::var_os("VICTORY_AFTERMATH").filter(|v| !v.is_empty())?;
-            // (This fork runs on Windows, where the driver's library is the one asked.)
+            if crate::host::on_wine() {
+                tracing::warn!("Aftermath (VICTORY_AFTERMATH): not under Wine; off");
+                return None;
+            }
             Some(PathBuf::from(folder))
         })
         .as_ref()
@@ -129,14 +127,6 @@ fn folder() -> Option<&'static PathBuf> {
 
 /// Whether Aftermath is asked for: host objects are then named
 /// (`crate::host::names_on`).
-/// Whether host objects carry the names the dump's report shows.
-///
-/// (This fork names every object it is handed, `crate::host::name`, so the
-/// lookup is always worth making once a dump is wanted.)
-fn names_on() -> bool {
-    wanted() || std::env::var_os("VICTORY_NAME_OBJECTS").is_some()
-}
-
 pub(crate) fn wanted() -> bool {
     folder().is_some()
 }
@@ -230,50 +220,22 @@ pub(crate) fn enable() {
     // SAFETY: the call as the header declares it; the callbacks are
     // functions of ours that live as long as the process. None comes
     // before a device has faulted, by when `LIB` is set.
-    //
-    // The library refuses an API version newer than its own
-    // (`GFSDK_Aftermath_Result_FAIL_VersionMismatch`): the newest the SDK
-    // declares is tried first, then older ones this layer's callbacks still
-    // match, so that a library of an earlier release (the one bundled with
-    // other NVIDIA software, say) is used rather than dropped.
-    let mut taken = None;
-    for version in [API, 0x218, 0x215, 0x212, 0x210] {
-        let result = unsafe {
-            enable(
-                version,
-                WATCH_DX,
-                DEFER_DEBUG_INFO,
-                Some(on_dump),
-                Some(on_debug_info),
-                Some(on_description),
-                std::ptr::null(),
-                std::ptr::null_mut(),
-            )
-        };
-        if ok(result) {
-            taken = Some(version);
-            break;
-        }
-        if result != 0xBAD0_0001 {
-            tracing::warn!("Aftermath: crash dumps were not enabled: {}; off", said(result));
-            return;
-        }
-    }
-    let Some(version) = taken else {
-        tracing::warn!(
-            "Aftermath: the library is of an older API than any this layer speaks ({:#x} at most): \
-             off; the newest `GFSDK_Aftermath_Lib.x64.dll` of the SDK is needed",
-            API
-        );
-        return;
+    let result = unsafe {
+        enable(
+            API,
+            WATCH_DX,
+            DEFER_DEBUG_INFO,
+            Some(on_dump),
+            Some(on_debug_info),
+            Some(on_description),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        )
     };
-    if version != API {
-        tracing::info!(
-            version = format_args!("{:#x}", version),
-            "Aftermath: the library speaks an older API than the SDK's; using what it has"
-        );
+    if !ok(result) {
+        tracing::warn!("Aftermath: crash dumps were not enabled: {}; off", said(result));
+        return;
     }
-    let _ = VERSION.set(version);
     let _ = LIB.set(lib);
 }
 
@@ -282,10 +244,9 @@ pub(crate) fn enable() {
 pub(crate) fn initialize(device: &ID3D12Device) {
     let Some(lib) = LIB.get() else { return };
     // SAFETY: the call as the header declares it, on a live device.
-    let version = VERSION.get().copied().unwrap_or(API);
-    let result = unsafe { (lib.initialize)(version, FEATURES, device.as_raw()) };
+    let result = unsafe { (lib.initialize)(API, FEATURES, device.as_raw()) };
     if ok(result) {
-        tracing::info!(
+        tracing::debug!(
             folder = %lib.folder.display(),
             "Aftermath: on; the driver tracks resources and keeps the shaders' debug information, and a fault's dump goes to the folder"
         );
@@ -443,5 +404,5 @@ unsafe extern "C" fn on_debug_info(data: *const c_void, size: u32, _user: *mut c
 unsafe extern "C" fn on_description(add: AddDescription, _user: *mut c_void) {
     // SAFETY: the library's function, called on this thread before the
     // callback returns, as it asks.
-    unsafe { add(KEY_APPLICATION, c"victory".as_ptr()) };
+    unsafe { add(KEY_APPLICATION, c"larp".as_ptr()) };
 }

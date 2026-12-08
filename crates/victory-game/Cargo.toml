@@ -1,6 +1,6 @@
 [package]
 name = "victory-game"
-description = "Optional container readers (e.g. SGD5 shader bundles) and build-hash registry."
+description = "Everything specific to the title: its containers, build identities, patches."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,7 +9,15 @@ publish.workspace = true
 
 [dependencies]
 memchr.workspace = true
+victory-core.workspace = true
+victory-formats.workspace = true
+tracing.workspace = true
 zlib-rs.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+thiserror.workspace = true
+victory-loader.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
 
 [lints]
 workspace = true

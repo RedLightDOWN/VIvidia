@@ -5,10 +5,10 @@
 //! driver settings database, by the program's file name) and applies a
 //! process's profile to it. Setting [`SETTING`] is not in NVAPI's header;
 //! with bit [`BIT`] the driver's heap for shaders is larger, and without it
-//! titles under the layer can crash on that driver. Until now each user set
-//! it by hand with NVIDIA Profile Inspector (a profile, the setting, the
-//! program added to it). Those steps are made here through NVAPI's driver
-//! settings calls, before the host device is made:
+//! the title under the layer is reported to crash on that driver. Until now
+//! each user set it by hand with NVIDIA Profile Inspector (a profile, the
+//! setting, the program added to it). Those steps are made here through
+//! NVAPI's driver settings calls, before the host device is made:
 //!
 //! - The profile is the one the driver has for this program's path
 //!   (`NvAPI_DRS_FindApplicationByName`): one a user made by hand is kept
@@ -25,10 +25,13 @@
 //! - Writing the database needs administrator rights: NVAPI refuses
 //!   `NvAPI_DRS_SetSetting` to a user without them with
 //!   `NVAPI_INVALID_USER_PRIVILEGE` (-137, `nvapi_lite_common.h`), and the
-//!   runtime is not started as administrator. So the steps are also the
-//!   command `victory nvprofile` ([`command`]), whose exit code says whether
-//!   it needs those rights. At each start the runtime takes the same steps
-//!   ([`apply`]): with the setting there they read and write nothing.
+//!   game is not started as administrator. So the steps are also the
+//!   command `larp nvprofile` ([`command`]), whose exit code says whether
+//!   it needs those rights; the Windows package's `configure.cmd` runs it
+//!   as the user and, where it says so, again as administrator (one prompt
+//!   of Windows'), before the game is ever started. At each start the game
+//!   takes the same steps ([`apply`]): with the setting there they read and
+//!   write nothing.
 //!
 //! Not known: whether a write takes effect in the process that made it
 //! (the driver may have read the profile already), so the line of a write
@@ -36,11 +39,9 @@
 //! whose driver has no such database, nor where the driver is not NVIDIA's.
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
 
-/// NVAPI's initialisation and driver settings functions, by their numbers for
+/// NVAPI's driver settings functions, by their numbers for
 /// `nvapi_QueryInterface` (`nvapi_interface.h`).
-const INITIALIZE: u32 = 0x0150_E828;
 const CREATE_SESSION: u32 = 0x0694_D52E;
 const DESTROY_SESSION: u32 = 0xDAD9_CFF8;
 const LOAD_SETTINGS: u32 = 0x375D_BD6B;
@@ -57,55 +58,13 @@ const SETTING: u32 = 0x001A_BC0F;
 const BIT: u32 = 0x4000_0000;
 
 /// The profile a program with none is put into.
-const PROFILE: &str = "VIvidia";
+const PROFILE: &str = "larp";
 
 /// `NvAPI_Status` values with a meaning here.
 const SETTING_NOT_FOUND: i32 = -160;
 const PROFILE_NOT_FOUND: i32 = -163;
 const EXECUTABLE_NOT_FOUND: i32 = -166;
 const INVALID_USER_PRIVILEGE: i32 = -137;
-
-/// NVAPI's one export, which takes a function's number and returns the
-/// function or null.
-pub(crate) type Query = unsafe extern "C" fn(u32) -> *mut c_void;
-
-/// A structure's version word: its size, and version 1 above it.
-pub(crate) const fn version<T>() -> u32 {
-    size_of::<T>() as u32 | (1 << 16)
-}
-
-/// NVAPI (`nvapi64.dll`), loaded and initialised: its export. `Err` where the
-/// library or its driver is not there.
-pub(crate) fn interface() -> Result<Query, String> {
-    static QUERY: OnceLock<Result<Query, String>> = OnceLock::new();
-    QUERY
-        .get_or_init(|| {
-            use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-            let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
-            // SAFETY: a terminated name.
-            let module = unsafe { LoadLibraryW(name.as_ptr()) };
-            if module.is_null() {
-                return Err("no nvapi64.dll: the card's driver is not NVIDIA's".into());
-            }
-            // SAFETY: a loaded module and a terminated name.
-            let query = unsafe { GetProcAddress(module, c"nvapi_QueryInterface".as_ptr().cast()) }
-                .ok_or("nvapi64.dll has no nvapi_QueryInterface")?;
-            // SAFETY: the export is of that signature.
-            let query: Query = unsafe { std::mem::transmute(query) };
-            // SAFETY: as above.
-            let initialize = unsafe { query(INITIALIZE) };
-            if initialize.is_null() {
-                return Err("NVAPI has no NvAPI_Initialize".into());
-            }
-            // SAFETY: NVAPI's initialisation, which takes nothing.
-            let status = unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> i32>(initialize)() };
-            if status != 0 {
-                return Err(format!("NvAPI_Initialize: status {status}"));
-            }
-            Ok(query)
-        })
-        .clone()
-}
 
 /// `NvAPI_UnicodeString`.
 type Text = [u16; 2048];
@@ -233,7 +192,7 @@ fn zeroed<T>() -> Box<T> {
 
 /// The functions; `Err` where NVAPI or its driver is not there.
 fn load() -> Result<Api, String> {
-    let query = interface()?;
+    let query = crate::reflex::interface()?;
     let find = |id: u32, name: &str| {
         // SAFETY: NVAPI's one export, which takes a function's number and
         // returns the function or null.
@@ -299,7 +258,7 @@ fn write(api: &Api) -> Result<Done, Refused> {
     let path = std::env::current_exe().map_err(|e| format!("the program's path: {e}"))?;
     let file = path.file_name().and_then(|n| n.to_str()).ok_or("the program's file name is not text")?;
     let mut full = path.to_str().and_then(text).ok_or("the program's path does not fit an NVAPI string")?;
-    let name = text(file).ok_or("the program's file name is not fit for an NVAPI string")?;
+    let name = text(file).ok_or("the program's file name does not fit an NVAPI string")?;
 
     let mut handle: Handle = std::ptr::null_mut();
     // SAFETY: an out pointer for the session's handle.
@@ -312,7 +271,7 @@ fn write(api: &Api) -> Result<Done, Refused> {
     // program put into it.
     let mut profile: Handle = std::ptr::null_mut();
     let mut application = zeroed::<Application>();
-    application.version = version::<Application>();
+    application.version = crate::reflex::version::<Application>();
     // SAFETY: the session, a terminated string of NVAPI's length, and out
     // pointers for the profile and the application's record.
     let found =
@@ -324,7 +283,7 @@ fn write(api: &Api) -> Result<Done, Refused> {
         let status = unsafe { (api.find_profile_by_name)(session.handle, ours.as_mut_ptr(), &mut profile) };
         if status == PROFILE_NOT_FOUND {
             let mut made = zeroed::<Profile>();
-            made.version = version::<Profile>();
+            made.version = crate::reflex::version::<Profile>();
             made.name = *ours;
             // SAFETY: the session, the profile's description and an out pointer.
             ok(unsafe { (api.create_profile)(session.handle, &mut *made, &mut profile) }, "NvAPI_DRS_CreateProfile")?;
@@ -332,7 +291,7 @@ fn write(api: &Api) -> Result<Done, Refused> {
             ok(status, "NvAPI_DRS_FindProfileByName")?;
         }
         let mut application = zeroed::<Application>();
-        application.version = version::<Application>();
+        application.version = crate::reflex::version::<Application>();
         application.name = *name;
         // SAFETY: the session, the profile and the application's record.
         ok(
@@ -344,7 +303,7 @@ fn write(api: &Api) -> Result<Done, Refused> {
     }
 
     let mut setting = zeroed::<Setting>();
-    setting.version = version::<Setting>();
+    setting.version = crate::reflex::version::<Setting>();
     // SAFETY: the session, the profile and an out structure.
     let status = unsafe { (api.get_setting)(session.handle, profile, SETTING, &mut *setting) };
     let before = match status {
@@ -356,7 +315,7 @@ fn write(api: &Api) -> Result<Done, Refused> {
     let now = before | BIT;
     if now != before {
         let mut setting = zeroed::<Setting>();
-        setting.version = version::<Setting>();
+        setting.version = crate::reflex::version::<Setting>();
         setting.id = SETTING;
         setting.current.dword = now;
         // SAFETY: the session, the profile and the setting.
@@ -422,8 +381,8 @@ pub(crate) fn apply() {
             bit = format_args!("{BIT:#010x}"),
             why,
             "NVIDIA driver profile: the shader heap setting is not set, and writing it needs administrator rights: \
-             run `victory nvprofile` as administrator once, or set it by hand in this program's profile (NVIDIA \
-             Profile Inspector)"
+             run `larp nvprofile` as administrator once (the package's configure.cmd does, with one prompt), or set \
+             it by hand in this program's profile (NVIDIA Profile Inspector)"
         ),
         Outcome::Refused { why, needs_administrator: false } => tracing::warn!(
             %setting,
@@ -435,7 +394,7 @@ pub(crate) fn apply() {
     }
 }
 
-/// `victory nvprofile`: [`ensure`], said in one line on standard output. The
+/// `larp nvprofile`: [`ensure`], said in one line on standard output. The
 /// exit code: 0 the setting is set (now or before), 1 a step failed, 2 the
 /// write needs administrator rights, 3 nothing to do here (no NVIDIA
 /// driver settings).

@@ -1,4 +1,4 @@
-﻿//! D3D12.X on host D3D12.
+//! D3D12.X on host D3D12.
 //!
 //! D3D12.X records commands from code inlined into the title, which writes
 //! packets into the command list while its put pointer is below a limit and
@@ -15,180 +15,205 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
-#[cfg(windows)]
+mod submitzones;
+pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
-#[cfg(windows)]
-mod ahead;
-#[cfg(windows)]
-mod askfast;
-mod ambient;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod capture;
-#[cfg(windows)]
-mod compose;
+mod allocators;
+mod askwhy;
+mod texheap;
+mod barriers;
+mod byteviews;
+mod pix;
+mod made;
+mod heaps;
+mod sparse;
+pub mod cardmem;
+mod hostmem;
+mod poolheap;
+mod ownedslab;
+pub mod heapfeed;
+/// What ends the host's render passes, counted.
+#[cfg(feature = "diagnostics")]
+mod passes;
+pub mod pager;
+pub mod pieces;
+/// Streamed mip levels on the card, under handles (in the title's memory's place).
+pub mod mips;
+mod bufobj;
+/// The title's freed view slots, held back from its pool while lists in flight can name them.
+pub mod slotfree;
+/// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
+mod shows;
+/// Diagnostics: the slots a material's texture-index table names, by what each names.
+#[cfg(feature = "diagnostics")]
+pub mod tableslots;
+pub mod bvh;
+pub mod dlss;
+pub mod dlssfg;
+/// The programs of the title's depth of field, listed; nothing acts on them yet.
+pub mod dof;
+pub mod mfg;
+pub mod slfg;
+pub mod ffx;
+pub mod fsr;
+mod fsrfg;
+mod mvfg;
+pub mod capture;
 pub mod console;
-#[cfg(all(windows, feature = "diagnostics"))]
+pub mod copyback;
+#[cfg(feature = "diagnostics")]
+mod constcheck;
+#[cfg(feature = "diagnostics")]
+pub mod passrec;
+#[cfg(feature = "diagnostics")]
 mod copystat;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod faultbook;
-#[cfg(windows)]
-mod cores;
+/// The diagnostics build's counting allocator, for the binary to wrap its
+/// own in.
+#[cfg(feature = "diagnostics")]
+pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
-#[cfg(windows)]
 mod draw;
+mod perf_flags;
 pub mod dxgi;
-#[cfg(windows)]
-mod external;
 pub mod fence;
-#[cfg(windows)]
-pub mod fillclose;
-#[cfg(windows)]
-mod finals;
 pub mod frame;
-#[cfg(windows)]
-mod heap_twin;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod book;
-#[cfg(windows)]
-mod heap_marks;
-#[cfg(windows)]
+mod finals;
+pub mod cardzones;
+mod fillclose;
+mod formatviews;
+mod halves;
+pub mod hdr;
+pub(crate) mod hudless;
 mod host;
-/// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
-/// (read by the input module).
-pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-#[cfg(windows)]
+pub mod nvapi;
 mod indirect;
-#[cfg(windows)]
-mod gpu_owned;
-#[cfg(windows)]
-mod gpudetile;
-#[cfg(windows)]
-mod inplace;
-#[cfg(windows)]
-mod port;
-#[cfg(windows)]
-mod land;
 pub mod list;
+#[cfg(feature = "diagnostics")]
+mod loopreport;
 pub mod object;
+pub mod overlay;
+mod output_mode;
 pub mod pipeline;
-#[cfg(windows)]
-mod picked;
-#[cfg(windows)]
-mod pool;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod popwatch;
-#[cfg(windows)]
 mod primitive;
 pub mod query;
 pub mod queue;
-#[cfg(windows)]
+mod queues;
 pub mod reflex;
-#[cfg(all(windows, feature = "diagnostics"))]
-pub mod replay;
-#[cfg(windows)]
+pub mod regions;
 mod residency;
 pub mod resource;
-pub mod save_share;
 pub mod root;
-#[cfg(windows)]
-mod root_args;
-#[cfg(windows)]
-mod safecopy;
-#[cfg(windows)]
+pub mod rootsize;
+pub mod rt;
 mod sampler;
-#[cfg(windows)]
 pub mod shader_cache;
-#[cfg(windows)]
 pub mod shader_replace;
-#[cfg(windows)]
-pub mod slotfree;
-#[cfg(windows)]
+pub mod sharpen;
 mod memory;
-#[cfg(windows)]
-pub mod nvprofile;
-#[cfg(windows)]
 mod shadow;
-#[cfg(windows)]
-mod tiles;
-#[cfg(windows)]
-pub mod streamed;
-#[cfg(windows)]
-pub mod wcdemand;
-#[cfg(windows)]
-pub mod wcheap;
+mod safecopy;
+mod staging;
+#[cfg(feature = "diagnostics")]
+mod nullviews;
+#[cfg(feature = "diagnostics")]
+mod skinstat;
 pub mod signature;
-#[cfg(windows)]
-pub mod streamline;
-mod switch;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod ab;
-#[cfg(windows)]
+pub mod texevents;
+#[cfg(feature = "diagnostics")]
+mod pickwatch;
+#[cfg(feature = "diagnostics")]
+mod texlevels;
 mod tdr;
-#[cfg(windows)]
 mod texture;
-pub mod timeline;
-#[cfg(windows)]
-pub mod titlewrite;
-#[cfg(windows)]
-mod upload;
-#[cfg(windows)]
+mod titleviews;
+pub mod planes;
+mod stall;
+pub mod streamed;
+pub mod tablefill;
+mod vmcalls;
 mod watch;
-#[cfg(windows)]
-mod smart_back;
-#[cfg(windows)]
-mod stamp;
-#[cfg(windows)]
-mod texback;
-#[cfg(windows)]
-mod turbo;
+pub mod wcheap;
+pub mod wcdemand;
+#[cfg(feature = "diagnostics")]
+mod writers;
 
-#[cfg(windows)]
-pub use host::{WindowInput, on_failure, on_window_input, window_input};
-/// Reserves the address space for memory shaders read by address; call it
-/// first thing, before the process's other allocations can fill [4 GiB, 2^37).
-#[cfg(windows)]
-pub use upload::reserve_space as reserve_upload_space;
-
-/// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
-/// off while the title runs (`ab`).
-#[cfg(all(windows, feature = "diagnostics"))]
-pub fn switched(switch: &str) -> Option<bool> {
-    ab::pick(switch)
-}
-
-/// What the frame is at (`copystat::phase`), for the sampling profiler.
-#[cfg(all(windows, feature = "diagnostics"))]
-pub fn frame_phase() -> u32 {
-    copystat::phase()
-}
-
-/// Frames the title has begun (its frame waits that ended), for logs.
-pub fn frames_begun() -> u64 {
-    frame::current()
-}
-
-/// With `VICTORY_HEAP_TWIN` enabled: `(kind, size)` of the title's graphics
-/// heap to reserve as private write-watched memory.
-#[cfg(windows)]
-pub fn heap_twin_wanted() -> Option<(u32, usize)> {
-    heap_twin::wanted().map(|l| (l.kind, l.total))
-}
-
-/// Tells `victory_gpu` that `xmem` reserved the title's graphics heap as
-/// private write-watched memory at `[at, at + len)`.
-#[cfg(windows)]
-pub fn title_heap_private(at: usize, len: usize) {
-    heap_twin::heap_private(at, len);
-}
-#[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
-#[cfg(windows)]
-pub use shadow::{title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_write_combined};
-#[cfg(windows)]
-pub use watch::{
-    SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,
-    title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
-    title_memory_written, use_lazy_views, use_soft_views, writing as kernel_will_write,
+pub use host::{
+    WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_every_report,
+    on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
 };
+pub use output_mode::{set_default_present_cap, set_present_size};
+pub use hostmem::title_wc_heap;
+pub use titleviews::title_memory_view;
+/// For the runtime's changes of mapping (`victory-hle` xmem): `f`, a call
+/// that maps (`unmap` false) or takes away (true) a view of title memory,
+/// timed with our own memory-map calls in diagnostics builds.
+pub fn mapping_call<T>(unmap: bool, f: impl FnOnce() -> T) -> T {
+    let _zone = if unmap {
+        victory_tracy::zone!("title memory: unmap a view")
+    } else {
+        victory_tracy::zone!("title memory: map a view")
+    };
+    vmcalls::timed(f, |_| if unmap { vmcalls::Vm::Unmap } else { vmcalls::Vm::Map })
+}
+/// The runtime's memory-map calls other than mapping a view into a
+/// placeholder and taking one away ([`mapping_call`]).
+#[derive(Clone, Copy)]
+pub enum MappingCall {
+    /// Splitting a placeholder around a range before mapping a view there,
+    /// or joining the placeholders a range lies over.
+    Split,
+}
+/// For the runtime's other memory-map calls: `f`, a call of kind `kind`,
+/// timed with our own memory-map calls in diagnostics builds; `ok` says
+/// whether it did what it was asked (a split that failed is counted apart).
+pub fn mapping_call_of<T>(kind: MappingCall, f: impl FnOnce() -> T, ok: impl FnOnce(&T) -> bool) -> T {
+    let _zone = match kind {
+        MappingCall::Split => victory_tracy::zone!("title memory: split a placeholder"),
+    };
+    vmcalls::timed(f, |r| match kind {
+        MappingCall::Split if ok(r) => vmcalls::Vm::Split,
+        MappingCall::Split => vmcalls::Vm::SplitFailed,
+    })
+}
+/// Diagnostics, for the runtime's changes of mapping: counts `n` under
+/// `what` (0 scattered mappings, 1 their pages, 2 their runs of addresses
+/// that follow one another, 3 pages mapped where they are shown already,
+/// 4 placeholder splits not made as the range was known to be one
+/// placeholder, 5 of those mappings failing all the same).
+pub fn mapping_note(what: usize, n: u64) {
+    #[cfg(feature = "diagnostics")]
+    vmcalls::mapping_note(what, n);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (what, n);
+}
+/// Where a change of title memory's mapping comes from ([`mapping_change`]).
+#[derive(Clone, Copy)]
+pub enum MappingOrigin {
+    /// `XMemMapPhysicalPages` called by `XMemMapPhysicalPagesScatter`, page
+    /// by page.
+    Scatter,
+    /// `XMemMapPhysicalPages` called by the title, returning to `at`; the
+    /// title's image is at `image` (0 unknown).
+    Title { at: usize, image: usize },
+}
+/// Diagnostics: one change of title memory's mapping from `origin`, mapping
+/// (`map`) or clearing `pages` pages.
+pub fn mapping_change(origin: MappingOrigin, map: bool, pages: u64) {
+    #[cfg(feature = "diagnostics")]
+    vmcalls::mapping_change(origin, map, pages);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (origin, map, pages);
+}
+pub use watch::{
+    ViewShort, kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped,
+    title_memory_remapping,
+    title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
+};
+
+mod ambient;
+pub mod hud_layout;
+pub mod save_share;
+
+pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
