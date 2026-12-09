@@ -1,158 +1,147 @@
 # VIvidia
 
-**VIvidia** is an experimental, clean-room Windows x86-64 user-mode compatibility runtime, D3D12.X translation layer, and RDNA2/GFX10-to-DXIL Shader Model 6.6+ translator targeting **Xbox Series (Scarlett)** PE32+ executables on **Direct3D 12** GPUs (with primary Wave32 tuning for **NVIDIA GeForce RTX** hardware).
+**VIvidia** is an experimental, clean-room Windows x86-64 user-mode compatibility runtime, D3D12.X translation layer, and RDNA2/GFX10-to-DXIL Shader Model 6.6+ recompiler targeting **Xbox Series (Scarlett)** PE32+ executables on **Direct3D 12** GPUs (with primary Wave32 & DXR tuning for **NVIDIA GeForce RTX** hardware).
 
 > [!IMPORTANT]
 > **Clean-Room & Copyright Notice**
-> This repository contains **zero** copyrighted executables, proprietary assets, encryption keys, SDK redistributables, extracted shader dumps, or media. External test inputs must be user-created binaries (such as homebrew, SDK samples, or `tests/fixtures/hle-probe`) or legally obtained software provided independently by the user outside the repository tree.
-> Automated static checks (`cargo xtask policy` and `.githooks/pre-commit`) enforce strict allowlists, size limits, binary/magic-byte bans, and path separation on every commit and test run. See [docs/asset-policy.md](docs/asset-policy.md).
+> This repository contains **zero** copyrighted executables, proprietary game assets, encryption keys, third-party SDK redistributables, extracted shader dumps, or media. Users must supply their own legally obtained software outside the repository tree.
+> Static verification (`cargo xtask policy` and `.githooks/pre-commit`) enforces strict file allowlists, size limits, and binary bans on every commit. See [docs/asset-policy.md](docs/asset-policy.md).
 
 ---
 
-## Core Architecture
-
-On Xbox Series hardware, the Zen 2 CPU and RDNA2 GPU share unified coherent memory and record inline D3D12.X command packets using 64-lane wave execution (`Wave64`). Running unmodified statically linked console PE32+ binaries on discrete Windows hardware requires bridging ABI, memory coherency, descriptor models, and wave execution semantics:
+## Key Capabilities
 
 1. **PE32+ Loader & CPU Emulation (`victory-pe`, `victory-loader`)**
-   - Loads native x86-64 PE32+ executables and co-located libraries directly into the host process, resolves imports, and redirects console-specific static TLS slot accesses.
-   - Provides vectored instruction handling for Zen 2-only CPU instructions (such as `clzero`) when running on processors that lack them, plus unwound fault reporting (`crashes.log`).
-2. **High-Level Console Runtime (`victory-hle`)**
-   - Implements user-mode runtime stubs (`xgameruntime.dll`, virtualized save/persistent-storage paths under `VICTORY_DATA_DIR`, offline-only network/service interfaces, `DirectStorage` bridging, and pure-Rust `opus-pure` audio decoding).
+   - Maps native x86-64 PE32+ executables and co-located libraries directly into the host process, resolves imports, and redirects console static TLS slot accesses.
+   - Provides vectored exception handling for Zen 2-specific instructions (such as `clzero`) and structured crash diagnostics (`crashes.log`).
+2. **High-Level Console Runtime & Input (`victory-hle`)**
+   - Implements user-mode runtime stubs (`xgameruntime.dll`, virtualized saves/persistent storage under `VICTORY_DATA_DIR`, offline-only service interfaces, `DirectStorage` bridging, and pure-Rust audio/Opus decoding).
    - Enforces a strict `HostPolicy` controlling which host Windows DLLs are exposed to loaded images.
-   - Maps XInput and optional HID gamepads (DualSense, DualSense Edge, DualShock 4 over USB and Bluetooth) to console input interfaces.
-   - Optional import interposition for FidelityFX upscaling (`ffxDispatch`) to route compatible dispatches through host NVIDIA Streamline (DLSS Super Resolution / DLSS Frame Generation) or AMD FSR 3 Frame Generation.
+   - **SDL3 + PlayStation DualSense Integration**: Uses `SDL3.dll` as the primary gamepad backend with fallback to XInput + native HID. For DualSense / DualSense Edge controllers over USB and Bluetooth, adaptive triggers and lightbar effects are forwarded through SDL3's single HID output pipe (`SDL_SendGamepadEffect` 47-byte `DS5EffectsState_t` + `SDL_SetGamepadLED`), paired with WASAPI 4-channel voice-coil haptics (`channels 3 & 4`) and R2 vehicle notch / PS5 rumble curve hooks — avoiding dual-HID handle contention.
+   - Optional upscaler interposition routing compatible dispatches through NVIDIA Streamline (DLSS Super Resolution / DLSS Frame Generation / Multi-Frame Generation) or AMD FSR 3.
 3. **D3D12.X Translation & Discrete Memory Coherency (`victory-gpu`, `victory-simd`, `victory-formats`)**
-   - **Write-Watched Mirror Coherency & `victory-simd`**: Tracks CPU modifications to GPU-visible title memory using OS write-watch queries (`VICTORY_ASK_FAST=1` defers synchronous TLB-shootdown resets to a background helper thread), multi-threaded AVX2/SIMD diffing (`victory-simd`), `64 KiB` virtual page tracking (`VICTORY_SOFT_VIEWS`), and optional Class 2 `64 KiB` VRAM residency ownership (`VICTORY_GPU_RESIDENT=1`, opt-in with `PAGE_NOACCESS` VEH pull-on-fault and `VICTORY_LAZY_BACK` re-promotion).
-   - **`D3D12_HEAP_TYPE_GPU_UPLOAD` Heap Twin (`VICTORY_HEAP_TWIN`)**: Reserves the title's graphics heap as private write-watched memory and mirrors modified `4 KiB` slices into a persistent `GPU_UPLOAD` buffer via parallelized chunk scanning (`heap_twin::sync`), supporting aligned direct CBV binding (`VICTORY_CBV_ALIGN`).
-   - **Submission & GPU Workloads**: Supports batched indirect argument clamping (`VICTORY_INDIRECT_WIDE=1` supporting `>65,535` X-groups on AMD and NVIDIA), compute shader RDNA2 texture detiling (`VICTORY_GPU_DETILE`), pooled UAV scratch buffers (`VICTORY_UAV_POOL`), graphics root-argument deduplication (`VICTORY_ROOT_ARG_SKIP`), O(1) due-indexed texture staging (`TextureQueue`), per-page `64 KiB` GPU-write preservation across host refreshes, and optional background send/sweep/retire offload (`VICTORY_SEND_THREAD`, `VICTORY_SWEEP_OFF_THREAD`).
-   - **Ray Tracing vs. Screen-Space Ambient Approximation (`VICTORY_AMBIENT`)**: Experimental compute BVH builder/traversal (`VICTORY_BVH_BUILDER=1`, off by default) emulates console ray/box and ray/triangle intrinsics in DXIL; by default, a lightweight screen-space radiance harmonic & irradiance-cache fallback (`ambient.rs`, including `CS_LightMixer_SampleIrradianceCache` and `LightMixOutputCS_Scene_Emitters` paths) provides indoor/emissive illumination without ray traversal overhead.
+   - **Asynchronous Submission & Relay Pipeline**: Submits command lists ahead (`late` mode) with a dedicated `victory-relay` landing thread, asynchronous list/allocator reset (`lander`), configurable in-flight cap (`LATE_MOST=384`, overridable via `VICTORY_LATE_MOST`), and lock-free allocator reset outside pool locks (`copy_list`, `small_list`).
+   - **Low-Overhead Per-Draw Binding (`draw.rs`)**: Eliminates per-draw COM `GetGPUVirtualAddress()` calls via cached `Shadow::buffer_offset()`, borrows cached shadows via `Memo::find_ref()` without `Arc` refcount churn, deduplicates root arguments (`Sent`), and avoids redundant COM clones in upload-block views.
+   - **Copy-Queue & Texture Staging**: Unified `small_and_heap_send` copy batching with pre-cached `ID3D12CommandList` / `ID3D12GraphicsCommandList7` interfaces (`CopyCmd`), 4-worker texture staging (`victory-textures-0..3`), background mip resource creation (`mips.rs`), and throttled DXGI VRAM queries (`cardmem.rs`).
+   - **Hardware DXR Ray Tracing + Non-RT Irradiance Fallback**: Supports hardware DXR 1.1 acceleration structures and inline ray queries (`rt.rs`, `bvh.rs`, `shaders/replace/`); when `VICTORY_RT=0`, falls back to `ambient.rs` screen-space irradiance & emissive lighting (`Role::LightMixer`, `Role::LightMixEmitters`, `Role::Miss`, `Role::Radiance`, `Role::Air`) so indoor scenes and emissive displays remain properly lit.
 4. **RDNA2 / GFX10-to-DXIL Recompiler (`victory-shader`, `victory-pipeline`)**
-   - Lifts console shader binaries into SSA IR (`victory_shader::ir`), structurizes control flow (`victory_shader::structure`), resolves descriptor/buffer lineage (`victory_shader::resource`), and lowers `Wave64` programs to `Wave32` Shader Model 6.6 DXIL (`VICTORY_NAN_GUARD` off by default).
-   - Translated shaders and host PSO metadata are cached content-addressed in `VICTORY_CACHE_DIR` and can be pre-warmed offline via `victory translate`, `victory shaders`, `victory warm`, and `victory preload`.
+   - Lifts console shader binaries into SSA IR, structurizes control flow, resolves descriptor/buffer lineage, and lowers `Wave64` programs to `Wave32` Shader Model 6.6 DXIL.
+   - Caches translated shaders and PSO metadata content-addressed in `VICTORY_CACHE_DIR` with offline pre-warming (`victory translate`, `victory shaders`, `victory warm`, `victory preload`).
+5. **Bilingual Single-File GUI Launcher (`scripts/vividia_launcher.py`)**
+   - 720p (`1280x720`) bilingual (Chinese / English) desktop launcher with mandatory disclaimer acceptance, quick graphics presets, 1:1 borderless scaling toggle, wallpaper switcher, and log viewer; packages into a standalone `VIvidia-Launcher.exe`.
 
-### Workspace Crates
+---
+
+## Workspace Crates
 
 | Crate | Purpose |
 |---|---|
 | `apps/victory` | CLI front end (`inspect`, `census`, `lib-exports`, `shader-info`, `translate`, `shaders`, `warm`, `preload`, `play`, `run`, `config`, `upscaler-check`, `replay`) |
 | `crates/victory-core` | Configuration loader, logging, path safety guards |
 | `crates/victory-pe` | Read-only PE32+ parser and import-library analyzer |
-| `crates/victory-loader` | Image mapper, import binder, TLS redirection, crash handler |
-| `crates/victory-hle` | Console API HLE, virtual filesystem, input, audio, optional upscaler interposition |
-| `crates/victory-gpu` | D3D12.X bridge, coherency engine, descriptor management, frame replay (`diagnostics`) |
-| `crates/victory-shader` | GFX10/RDNA2 decoder, SSA structurizer, Wave64->Wave32 DXIL codegen |
+| `crates/victory-loader` | Image mapper, import binder, TLS redirection, crash handler, PS5 hooks |
+| `crates/victory-hle` | Console API HLE, virtual filesystem, SDL3/HID/XInput input, DualSense triggers & haptics, audio, upscaler interposition |
+| `crates/victory-gpu` | D3D12.X bridge, coherency engine, descriptor management, DXR/ambient lighting, frame replay (`diagnostics`) |
+| `crates/victory-shader` | GFX10/RDNA2 decoder, SSA structurizer, Wave64→Wave32 DXIL codegen |
 | `crates/victory-simd` | Runtime CPU feature dispatch & AVX2/scalar memory diff kernels |
 | `crates/victory-formats` | RDNA2 surface tiling/detiling, BCPack decompression, audio format helpers |
 | `crates/victory-pipeline` | Asset conversion traits and content-addressed disk cache |
-| `crates/victory-game` | Optional container decoders (e.g. `SGD5` shader bundle reader) |
-| `xtask` | Static repository asset-policy verifier and git pre-commit installer |
+| `crates/victory-game` | Optional container decoders and PlayStation button prompt redrawing |
+| `xtask` | Static repository asset-policy verifier (`cargo xtask policy`) and pre-commit installer |
 | `tests/fixtures/hle-probe` | Self-contained synthetic PE fixture for loader and HLE tests |
 
 ---
 
-## Project Status (2026-12-05)
+## Project Status (2026-12-09)
 
-| Area | Current State | Verification & Notes |
+| Area | Status | Notes |
 |---|---|---|
-| **PE Boot, HLE & Input** | Operational | Console PE binaries and synthetic `hle-probe` fixtures map, bind imports, run virtualized `saves/` + `storage/`, decode audio, and handle XInput + USB/Bluetooth HID controllers. |
-| **Shader Compiler (Wave32)** | Operational (partial Wave64 gaps) | Vast majority of vertex, pixel, mesh, and compute shaders lower to SM 6.6 DXIL; `VICTORY_NAN_GUARD` disabled by default (`17303ca`) to avoid shadow-mask infinity clamping artifacts. A small set of Wave64 compute shaders exceeding 8,192 LDS dwords or using dynamic descriptor table offsets remain untranslatable on Wave32. |
-| **Series X / 1440p & Indirect Dispatches** | Fixed (`89e9f54`) | Enabled wide indirect dispatches (`>65,535` X-groups) on NVIDIA alongside AMD in `indirect.rs`, eliminating 8x8 trailing screen-tile dropouts in 2560x1440 workloads (`victory-gpu --lib`: 493 passed, 0 failed, 36 ignored). |
-| **Indoor / Emissive Lighting (`ambient.rs`)** | Fixed (`cb0fb7c`, `b67c405`) | Added `CS_LightMixer_SampleIrradianceCache` and `LightMixOutputCS_Scene_Emitters` irradiance fallback paths + 64 KiB `gpu_written_pages` preservation in `shadow.rs`, fixing dark emissive displays and corrupted skin/paint buffer overwrites when RT BVH is disabled. |
-| **CPU Submission & Heap Twin (`28dfc5b`)** | Improved, still CPU-limited | Landed P0/P1 non-RT optimizations (`root_args`, `askfast`, `TextureQueue::by_due`, `uav_pool`, `cores`, `victory-simd`, `gpudetile`, `lazy_back`) plus parallel `heap_twin::sync` and `VICTORY_CBV_ALIGN` (`28dfc5b`). On a 75s Series X 1440p streaming release test: `preparing` dropped `51.1 ms -> 39.2 ms`, `copies` `23.4 ms / 115.1 MB -> 18.7 ms / 104.4 MB`, throughput `7.9 -> 8.8 fps`. |
-| **Known Bottlenecks** | Open | Heavy world-streaming frames remain CPU-limited by synchronous host readbacks (`copying back`), `waiting for flights`, and page-level mirror transfers across PCIe. Compute BVH ray tracing (`VICTORY_BVH_BUILDER=1`) remains experimental and off by default. |
+| **PE Boot, HLE & Audio** | Operational | Console PE32+ binaries and `hle-probe` fixtures load, bind imports, run virtualized saves/storage, and decode audio cleanly. |
+| **Shader Compiler (Wave32)** | Operational | Vertex, pixel, mesh, and compute shaders lower to SM 6.6 DXIL with disk caching and `shaders/replace/` overrides. |
+| **Hardware DXR & Non-RT Fallback** | Operational | Hardware DXR 1.1 ray tracing runs by default; `VICTORY_RT=0` activates `ambient.rs` indoor/emissive irradiance fallback. |
+| **Performance (RTX 4090, 1440p + DLSS Balanced + 2x FG + RT On)** | GPU-Bound (90%–98% busy) | Heavy city scenes (`9,000–11,955 draws/frame`): `35.0–37.0` native fps (`70–74` fps with 2x FG), `MaxPrep <= 9.8 ms`, `MaxGpuWait <= 0.4 ms` (`GpuWaitBreakdowns = 0`). Standard scenes (`4,800–5,600 draws/frame`): `41–48` native fps (`82–95` fps FG) at `97%–99%` GPU utilization. |
+| **DualSense Adaptive Triggers & Haptics** | Operational | Single-pipe SDL3 `SDL_SendGamepadEffect` + `SDL_SetGamepadLED` + 4-channel WASAPI haptics; stable over USB and Bluetooth. |
+| **Automated Verification** | Passing | `victory-gpu` (439/439), `victory-hle` (306/306), `victory` (96/96), `cargo xtask policy` (650 files ok). |
 
 ---
 
-## Requirements & Setup
+## Requirements & Build
 
-- **OS:** Windows 10/11 x64 (cross-compilation from Linux is documented in [docs/linux-proton.md](docs/linux-proton.md))
-- **CPU:** x86-64 with AVX2 support (override check with `VICTORY_SKIP_CPU_CHECK=1` only under software emulation)
-- **GPU:** Direct3D 12 GPU with Shader Model 6.6+ (and Mesh Shaders for mesh-pipeline workloads)
-- **Memory:** Sufficient Windows commit / pagefile headroom for multi-gigabyte workloads (see [docs/windows-memory.md](docs/windows-memory.md))
+- **OS:** Windows 10/11 x64 (Linux/Proton cross-compile notes in [docs/linux-proton.md](docs/linux-proton.md))
+- **CPU:** x86-64 with AVX2 support (`VICTORY_SKIP_CPU_CHECK=1` only for software emulation)
+- **GPU:** Direct3D 12 GPU with Shader Model 6.6+ (DXR 1.1 recommended for ray tracing; Mesh Shaders for mesh pipelines)
+- **Memory:** Sufficient Windows commit / pagefile headroom (see [docs/windows-memory.md](docs/windows-memory.md))
 - **Toolchain:** Rust toolchain pinned in `rust-toolchain.toml`, MSVC C++ Build Tools
-
-### Build & Verify
 
 ```powershell
 # 1. Install the pre-commit asset-policy hook
 cargo xtask install-hooks
 
-# 2. Verify repository policy and run workspace unit tests (no external files required)
+# 2. Verify repository policy and run unit tests (no external game files required)
 cargo xtask policy
-cargo test -p victory-formats -p victory -p victory-shader --locked
-cargo test -p victory-gpu --lib --locked -- --test-threads=1
+cargo test -p victory-gpu --lib -- --test-threads=1
+cargo test -p victory-hle --lib
+cargo test -p victory --bin victory
 
 # 3. Copy and configure paths OUTSIDE the repository
 copy victory.example.toml victory.toml
 
-# 4. Build release (or diagnostics build with timeline/capture/replay support)
-cargo build --release --locked -p victory
-cargo build --profile diag --locked -p victory --features diagnostics
+# 4. Build release (or diagnostics build with capture/replay support)
+cargo build --release -p victory
+cargo build --profile diag -p victory --features diagnostics
 ```
-
-*(Note: `victory-shader` validation tests load Microsoft's `dxil.dll` from an installed Windows SDK or `$env:VICTORY_DXIL`; runtime execution does not require `dxil.dll`. For Windows 10 systems lacking OS-level SM 6.6 support, `victory get-d3d12` / `scripts/get-d3d12.ps1` downloads Microsoft's signed Agility SDK `D3D12Core.dll` beside `victory.exe`.)*
 
 ---
 
 ## Usage
 
-Inspect, pre-translate, or execute any user-supplied console PE32+ binary located **outside** this repository:
+### GUI Launcher (Recommended)
+Run `VIvidia-Launcher.cmd` (or the packaged `target\release\VIvidia-Launcher.exe`), accept the disclaimer, pick a preset, and launch. In-app hotkeys: `F1`/`F10` menu, `F9` performance overlay, `Alt+Enter` fullscreen toggle.
 
+### CLI
 ```powershell
-# Inspect PE headers and import classification
-target\release\victory.exe inspect D:\victory-data\title\my_title.exe --imports
-target\release\victory.exe census D:\victory-data\title\
+# Inspect PE headers and imports
+target\release\victory.exe inspect D:\path\to\title.exe --imports
 
-# Pre-translate discovered shaders into VICTORY_CACHE_DIR
-target\release\victory.exe shaders D:\victory-data\title\
+# Pre-translate shaders into VICTORY_CACHE_DIR
+target\release\victory.exe shaders D:\path\to\title\
 
-# Run an executable directly (add --console series-s for 720p/1080p Series S profile)
-target\release\victory.exe run D:\victory-data\title\my_title.exe --console series-x --execute
-
-# Launch with tuned NVIDIA RTX defaults (in-app F1 menu, F3 stats overlay)
-.\scripts\play-rtx.ps1 -Exe D:\victory-data\title\my_title.exe
+# Launch directly
+target\release\victory.exe play --exe D:\path\to\title.exe
 ```
 
-Launcher scripts (`Play-VIctory.cmd`, `PLAY_FRAMEGEN.cmd`, `scripts/play-framegen.ps1`, `scripts/play-rtx.ps1`, `scripts/play.ps1`) read your external paths via `victory.toml` (`VICTORY_GAME_DIR`), `VICTORY_GAME_EXE`, or `-Exe`. Optional third-party SDK libraries (NVIDIA Streamline / DLSS, AMD FidelityFX FSR 3) are never bundled and are only downloaded directly from vendor releases when requested by the user (`Get-NVIDIA-DLSS.cmd`, `Get-AMD-FSR.cmd`).
+Optional third-party SDKs (NVIDIA Streamline / DLSS, AMD FSR 3, DirectX Agility SDK) are never bundled in this repository and are fetched directly from official vendor releases when requested (`scripts/get-nvidia-sdks.ps1`, `scripts/get-amd-fsr.ps1`, `scripts/get-d3d12.ps1`).
 
 ---
 
-## Key Environment Switches
+## Key Environment Variables
 
-Defaults reflect standard non-RT RTX operation (`scripts/play-rtx.ps1` / `victory play`):
-
-| Variable | Default / Launcher | Purpose |
+| Variable | Default | Description |
 |---|---|---|
-| `VICTORY_HEAP_TWIN` | `1` (on) | Mirror title graphics heap via persistent `D3D12_HEAP_TYPE_GPU_UPLOAD` buffer; `0` disables |
-| `VICTORY_CBV_ALIGN` | `0` (`1` = direct aligned CBV) | Bypass shadow copy for 256-byte-aligned root CBVs backed by `heap_twin` |
-| `VICTORY_GPU_RESIDENT` | `0` (opt-in `1`) | Class 2 `64 KiB` VRAM block ownership with `PAGE_NOACCESS` VEH pull-on-fault & `VICTORY_LAZY_BACK` |
-| `VICTORY_GPU_DETILE` | `1` (on) | Compute-shader RDNA2 texture detiling on GPU (`0` falls back to CPU/SIMD) |
-| `VICTORY_ASK_FAST` | `1` (on) | Defer write-watch resets to background helper to avoid synchronous TLB shootdowns |
-| `VICTORY_INDIRECT_WIDE` | `1` (AMD & NVIDIA) | Allow indirect compute dispatches `>65,535` X-groups (`0` caps at 65,535; `force` enables on all vendors) |
-| `VICTORY_ROOT_ARG_SKIP` | `1` (on) | Deduplicate unchanged graphics root parameters per command list |
-| `VICTORY_UAV_POOL` | `1` (on) | Pool device-local scratch UAV buffers across command list resets |
-| `VICTORY_AMBIENT` | `0.8` | Screen-space directional irradiance + `LightMixer` fallback when ray tracing is off (`0` disables) |
-| `VICTORY_BVH_BUILDER` | `0` (off) | Enable experimental compute BVH build & ray traversal (`1` enables; high frame-time cost) |
-| `VICTORY_NAN_GUARD` | `0` (off) | Legacy shader NaN/Inf clamping pass (`1` enables; alters infinity shadow masks) |
-| `VICTORY_DLSS` / `VICTORY_FRAMEGEN` | `0` (off via CLI; Streamline in `play`) | Interpose `ffxDispatch` for NVIDIA DLSS Super Resolution & Frame Generation |
+| `VICTORY_RT` | `1` | Enable hardware DXR ray tracing (`0` switches to `ambient.rs` non-RT irradiance/emissive fallback) |
+| `VICTORY_DLSS` / `VICTORY_DLSS_FG` | `auto` / `0` | NVIDIA Streamline DLSS Super Resolution and Frame Generation (see [docs/dlss.md](docs/dlss.md)) |
+| `VICTORY_LATE_MOST` | `384` | Max in-flight host command lists (`64..=1024`) before `relay_wait(WHY_MOST)` |
+| `VICTORY_PREPARE_BREAKDOWN` | `0` | Always print per-phase `Host::submit` and `gpu wait` breakdown (auto-prints when `preparing >= 8.5 ms` or `gpu >= 1.5 ms`) |
+| `VICTORY_DS_TRIGGERS` | `auto` | DualSense adaptive triggers (`0` off, `1` force on, `2` test, `3` preset demo) |
+| `VICTORY_DS_HAPTICS` | `auto` | DualSense 4-channel WASAPI voice-coil haptics (`0` disables) |
+| `VICTORY_DS_LIGHTBAR` | unset | Override DualSense/DualShock 4 lightbar (`#RRGGBB`, `red`, `amber`, `magenta`, `white`, `blue`, `off`) |
+| `VICTORY_PROMPTS` | `auto` | Button prompt icon style (`auto`, `xbox`, `playstation`, `mnk`) |
+| `VICTORY_COPY_TOP` | `1` | Prioritize copy-queue uploads ahead of submission work |
 
 ---
 
-## Further Documentation
+## Documentation Index
 
-- [docs/architecture.md](docs/architecture.md) — Crate responsibilities, import resolution, shader pipeline
-- [docs/asset-policy.md](docs/asset-policy.md) — Repository clean-room & static policy rules
-- [docs/bug-journal.md](docs/bug-journal.md) — Memory residency, Wave32 resource pruning, and `d16` engineering log
-- [docs/dlss.md](docs/dlss.md) — Streamline DLSS / Frame Generation integration & FidelityFX interposition
-- [docs/findings.md](docs/findings.md) — Profiling breakdowns, write-watch behavior, and Wave32 lowering measurements
-- [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md) — BVH structure notes, DXIL ray intrinsics, and screen-probe ambient design
-- [docs/lightmixer-emissive-fix.md](docs/lightmixer-emissive-fix.md) — Irradiance-cache fallback for emissive displays & `64 KiB` GPU-write preservation
-- [docs/linux-proton.md](docs/linux-proton.md) — Cross-compiling with `cargo-xwin` and experimental Proton notes
-- [docs/native-graphics-proposal.md](docs/native-graphics-proposal.md) — Native settings UI integration proposal
-- [docs/replay.md](docs/replay.md) — Single-frame capture and offline GPU replay tool (`diagnostics`)
-- [docs/windows-memory.md](docs/windows-memory.md) — Windows commit limits, paging file sizing, and pool headroom
-- [HANDOVER-VIvidia.md](HANDOVER-VIvidia.md) — Engineering status & technical notes (中文)
-
-## License
-
-Workspace crates are licensed under **GPL-3.0-or-later** (see [LICENSE](LICENSE) and [Cargo.toml](Cargo.toml); see [docs/asset-policy.md](docs/asset-policy.md) for the single binary table exception).
+- [HANDOVER-VIvidia.md](HANDOVER-VIvidia.md) — 中文项目状态、架构与优化交付说明
+- [docs/architecture.md](docs/architecture.md) — System architecture & execution pipeline
+- [docs/asset-policy.md](docs/asset-policy.md) — Clean-room repository asset policy
+- [docs/dlss.md](docs/dlss.md) — NVIDIA DLSS / Frame Generation / Streamline integration
+- [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md) — Hardware DXR ray tracing & `ambient.rs` fallback design
+- [docs/lightmixer-emissive-fix.md](docs/lightmixer-emissive-fix.md) — Non-RT LightMixer emissive & irradiance fallback notes
+- [docs/windows-memory.md](docs/windows-memory.md) — Windows commit limit & pagefile troubleshooting
+- [docs/linux-proton.md](docs/linux-proton.md) — Experimental Linux / Proton notes
+- [docs/replay.md](docs/replay.md) — Diagnostics frame capture & replay guide
+- [docs/native-graphics-proposal.md](docs/native-graphics-proposal.md) — In-app graphics controls design
+- [docs/bug-journal.md](docs/bug-journal.md) — Engineering bug & root-cause journal
+- [docs/findings.md](docs/findings.md) — Hardware & performance profiling findings
+- [shaders/replace/README.md](shaders/replace/README.md) — Replacement HLSL shader authoring guide

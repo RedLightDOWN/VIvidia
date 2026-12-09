@@ -1,70 +1,63 @@
 # Architecture
 
 ```text
- user's external files (outside repo)     VIvidia
- ─────────────────────────────────────    ─────────────────────────────────────────
- container bundles ─────────────────────► victory-pipeline + victory-game
-                                          (victory-formats, victory-shader)
-                                                     │
-                                                     ▼
-                                          cache_dir: translated artifacts
-                                                     │
- title PE32+ exe ─► victory-loader ─────► native x86-64 image execution
-                    prepare, map, bind      │ IAT / GetProcAddress imports
-                                            ▼
-                                         victory-hle ── host Windows (HostPolicy)
-                                            │ D3D12.X
-                                            ▼
-                                         victory-gpu ─► host Direct3D 12
-                                            │ runtime PSO compilation
-                                            ▼
-                                         victory-shader ◄─► cache_dir
+  External PE32+ title binary (user-supplied, outside repo)
+                           │
+                           ▼
+              ┌─────────────────────────┐
+              │ apps/victory (CLI / UI) │  ← scripts/vividia_launcher.py (720p GUI)
+              └────────────┬────────────┘
+                           │
+         ┌─────────────────┼─────────────────┐
+         ▼                 ▼                 ▼
+  victory-pe /       victory-hle        victory-gpu
+  victory-loader     (Runtime / IO)     (D3D12.X Bridge)
+  - PE32+ map        - xgameruntime     - Command list recording (draw.rs)
+  - Import bind      - DirectStorage    - Async submit / relay / lander (host.rs)
+  - TLS redirect     - Virtual saves    - Write-watched shadows (shadow.rs, bufobj.rs)
+  - VEH (clzero)     - Opus audio       - Texture staging (texevents.rs, mips.rs)
+  - PS5 hooks        - SDL3 + DualSense - Hardware DXR (rt.rs, bvh.rs) + ambient.rs
+                     - DLSS / FSR 3     - Copy queue batching (copy_stream.rs)
+                                               │
+                                               ▼
+                                    victory-shader / victory-pipeline
+                                    - GFX10/RDNA2 decoder → SSA IR
+                                    - Wave64 → Wave32 SM 6.6 DXIL
+                                    - Content-addressed disk cache + shaders/replace/
 ```
 
-Shaders are translated dynamically when the executing title creates a pipeline from bytecode passed in memory or executables; ahead-of-time translation (`victory shaders`, `victory translate`, `victory warm`) warms the disk cache to avoid runtime stutter.
+## 1. Execution & Submission Pipeline (`victory-gpu`)
 
-## Crates
+### Per-Draw Recording (`draw.rs`)
+Title threads record D3D12.X draw and dispatch commands into host `ID3D12GraphicsCommandList` objects:
+- **Shadow Lookup (`Memo::find_ref`)**: Resolves title virtual addresses to host `Shadow` buffers without per-draw `Arc::clone` / `Arc::drop` churn; `Shadow::buffer_offset()` computes offsets without COM `GetGPUVirtualAddress()` calls.
+- **Root Arguments (`Sent`)**: Deduplicates root SRVs, CBVs, UAVs, descriptor tables, and 32-bit constants per bind point and root signature, emitting only changed constant spans.
+- **Descriptor Tables (`tablefill.rs`, `State::stage_lists`)**: Builds per-table slot lists in host scratch memory, carrying unchanged entries across transient fills and fast-pathing empty byte-view tables.
 
-| Crate | Role |
-|---|---|
-| `victory-core` | configuration loader, logging, path containment checks |
-| `victory-pe` | read-only PE32+ and import-library analysis |
-| `victory-loader` | prepare, map, bind, TLS patching, and start native x86-64 PE images |
-| `victory-hle` | console API implementations, virtual storage, offline stubs, and `HostPolicy` pass-through |
-| `victory-gpu` | D3D12.X objects, command list bridging, GPU-CPU memory coherency, and `diagnostics` frame replay |
-| `victory-shader` | GFX10/RDNA2 shader container parsing, SSA structurization, Wave64->Wave32 DXIL lowering |
-| `victory-simd` | runtime CPU feature dispatch and AVX2/scalar memory diff kernels |
-| `victory-formats` | RDNA2 surface tiling/detiling layouts, BCPack decompression, audio format helpers |
-| `victory-pipeline` | converter traits and content-addressed disk cache |
-| `victory-game` | generic container readers (e.g. `SGD5` packed shader bundles) and optional build hash registry |
-| `apps/victory` | CLI front end (`inspect`, `census`, `translate`, `preload`, `warm`, `play`, `run`, `replay`, etc.) |
-| `xtask` | static asset-policy verifier and `.githooks` installer |
-| `tests/fixtures/hle-probe` | synthetic stand-in PE fixture compiled from our own Rust code for loader and HLE tests |
+### Asynchronous Submission & Landing (`host.rs`)
+Submissions run ahead of the GPU (`late` mode) under the submission lock:
+1. **Preparation (`Host::submit`)**:
+   - Queries write-watched ranges once (`watch::ask_once`), runs deferred steps/preludes, and drains texture/mip uploads (`texevents` 4-thread pool `victory-textures-0..3`, background `mips` resource pre-creation).
+   - Batches `pieces`, `owned_sends`, and `heapfeed` buffer uploads into unified copy-queue submissions (`small_and_heap_send` → `copy_send_refs`) using pooled `CopyCmd` objects with pre-queried `ID3D12CommandList` / `ID3D12GraphicsCommandList7` interfaces.
+   - Drops released command allocator leases and held `Shadow` references outside `SMALL_LISTS` and `COPY_LISTS` locks.
+2. **In-Flight Throttling (`LATE_MOST`)**:
+   - Caps in-flight host command lists at `384` by default (`VICTORY_LATE_MOST`, clamped `64..=1024`), preventing heavy 10,000+ draw frames from stalling on `relay_wait(WHY_MOST)`.
+3. **Landing & Reset (`victory-relay` & `lander`)**:
+   - `victory-relay` waits on GPU queue fences, merges declared shader write-backs into title memory, and notifies waiters.
+   - `lander` asynchronously resets completed command lists and returns dynamic descriptor slots off the submitting thread.
 
-The runtime, loader, HLE, GPU translation, and shader compiler crates are platform-level and tested directly against synthetic fixtures and generic Xbox Series PE workloads.
+## 2. Shader Translation & Replacements (`victory-shader`, `shaders/replace/`)
 
-## Import Resolution
+- Console RDNA2/GFX10 shaders are lifted into SSA IR, structurized, and lowered to Wave32 Shader Model 6.6 DXIL.
+- Hand-authored or specialized HLSL replacements in `shaders/replace/` override shaders requiring hardware DXR 1.1 `RayQuery` or custom Wave32 layouts.
+- Compiled DXIL and host PSO blobs are cached content-addressed under `VICTORY_CACHE_DIR`.
 
-For every `dll!function` imported by a PE binary, binding resolves in order:
+## 3. Input & DualSense Architecture (`victory-hle`)
 
-1. Our HLE override in `victory-hle::modules` (always takes priority);
-2. The host OS export, if `HostPolicy` permits that DLL;
-3. An export from a sibling DLL distributed beside the user's executable (mapped by the loader in memory);
-4. A generated stub (`--unimplemented trap` breaks/aborts with diagnostics; `--unimplemented zero` logs once and returns `0`).
+- `gameinput.rs` initializes `SDL3.dll` (`sdl.rs`) as the primary gamepad input backend, falling back to XInput + native HID (`playstation.rs`) if SDL3 is unavailable.
+- When SDL3 detects a PlayStation DualSense / DualSense Edge (`VID 0x054C`, `PID 0x0CE6` / `0x0DF2`), `sdl.rs` activates `playstation::set_external_connected(true)` and forwards adaptive triggers via `SDL_SendGamepadEffect` (47-byte `DS5EffectsState_t`) and lightbar RGB via `SDL_SetGamepadLED` over SDL3's single HID output pipe, while `haptics.rs` streams voice-coil audio to WASAPI channels 3 & 4.
 
-`LoadLibrary*` on a HLE-implemented console DLL (such as `xgameruntime.dll`) returns a pseudo-handle whose `GetProcAddress` resolves against HLE exports. Non-overridden host requests follow `HostPolicy`. Console storage paths are rewritten onto isolated directories under `VICTORY_DATA_DIR`, and offline network/live-service queries return offline-mode responses.
+## 4. Clean-Room Separation
 
-Static TLS slot 0 accesses inside the main `.exe` are rewritten at load time (`victory-loader::tls`). Under `victory run --execute`, an unhandled exception reporter records `module+rva` offsets and stack unwinds (`victory-loader::crash`). Use `victory census` to inspect import resolution statically without mapping executable code.
-
-## Memory Coherency & GPU Bridging (`victory-gpu`)
-
-Because discrete Windows GPUs lack hardware cache coherency with host DRAM across the PCIe bus, `victory-gpu` maintains synchronized mirrors:
-
-- **Shadow Buffers & Guards (`shadow.rs`, `watch.rs`, `titlewrite.rs`, `victory-simd`)**: Tracks CPU modifications via OS write-watch (`VICTORY_ASK_FAST=1` offloads reset IPIs to a background helper) and guarded virtual mappings (`VICTORY_SOFT_VIEWS`), diffing changed chunks using AVX2 kernels and preserving GPU-written `64 KiB` pages (`gpu_written_pages`) across host refreshes.
-- **Graphics Heap Twin (`heap_twin.rs`)**: Reserves the title's graphics heap as write-watched private memory and mirrors dirty `4 KiB` spans in parallel into a `D3D12_HEAP_TYPE_GPU_UPLOAD` buffer, with optional aligned direct CBV binding (`VICTORY_CBV_ALIGN`).
-- **Class 2 GPU-Resident Blocks (`gpu_owned.rs`, opt-in)**: Tracks GPU-written `64 KiB` sub-blocks in VRAM without periodic hashing/readback, protecting host mirror pages via `PAGE_NOACCESS` VEH pull-on-fault and adaptive re-promotion (`lazy_back.rs`).
-- **Texture Detiling & Upload Scheduling (`gpudetile.rs`, `texture.rs`)**: Computes RDNA2 surface detiling on the GPU via compute shaders (`VICTORY_GPU_DETILE=1`) and batches upload/readback transfers asynchronously (`VICTORY_RELAY`, `VICTORY_SEND_THREAD`).
-
-## Shaders (`victory-shader`)
-
-`victory_shader::ir::build` decodes RDNA2/GFX10 machine instructions into SSA form. `victory_shader::structure` eliminates explicit `EXEC` mask control flow by converting wave masks to per-lane predicates and guarded vector operations. `victory_shader::resource` traces descriptor reads and raw 40-bit addresses back to root parameters, lifting divergent waterfall loops into non-uniform indexable accesses. Wave64 shaders targeting Wave32 hosts undergo safe LDS/barrier lowering in `emit::lower`, producing validated Shader Model 6.6 DXIL containers. Run `victory translate --validate --pipelines` to test shader translation offline without launching a title.
+- All external executables, shader caches, save data, and third-party SDK DLLs live outside the repository tree (`VICTORY_DATA_DIR`, `VICTORY_CACHE_DIR`, `victory.toml`).
+- `cargo xtask policy` enforces strict allowlists, file size caps, and binary bans on every commit.
