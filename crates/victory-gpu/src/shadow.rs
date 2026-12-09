@@ -1763,8 +1763,16 @@ unsafe impl Sync for Shadow {}
 
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
+    #[inline]
     pub(crate) fn gpu(&self, address: u64) -> u64 {
         self.gpu + (address - self.start)
+    }
+
+    /// The byte offset of a title address from the start of the host buffer
+    /// (`self.gpu(address) - self.buffer.GetGPUVirtualAddress()`, avoiding the COM call).
+    #[inline]
+    pub(crate) fn buffer_offset(&self, address: u64) -> u64 {
+        address - self.start
     }
 
     /// The title memory the copy is of: its start and length.

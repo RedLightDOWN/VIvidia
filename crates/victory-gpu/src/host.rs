@@ -506,11 +506,20 @@ type SmallList = (
 );
 static SMALL_LISTS: Mutex<Vec<SmallList>> = Mutex::new(Vec::new());
 
+/// A pooled copy-queue command list with pre-queried `ID3D12CommandList` and
+/// optional `ID3D12GraphicsCommandList7` interfaces to avoid per-submit COM
+/// `QueryInterface` calls.
+struct CopyCmd {
+    list: ID3D12GraphicsCommandList,
+    cmd: ID3D12CommandList,
+    list7: Option<ID3D12GraphicsCommandList7>,
+}
+
 /// The copy queue's lists ([`Host::copy_send`]), each with the submission
 /// it went ahead of and the lease of the allocator it was recorded from:
 /// given back, and the list used again, once that submission has finished
 /// ([`FINISHED`]), which its queue ran behind the list's copies.
-type CopyList = (u64, Option<crate::allocators::Lease>, ID3D12GraphicsCommandList);
+type CopyList = (u64, Option<crate::allocators::Lease>, CopyCmd);
 static COPY_LISTS: Mutex<Vec<CopyList>> = Mutex::new(Vec::new());
 
 /// Keeps `small`, closed and sent ahead of submission `number`, with the
@@ -522,9 +531,9 @@ fn keep_small(number: u64, (lease, list): Small, held: Vec<std::sync::Arc<crate:
 
 /// Keeps `copy`, closed and sent ahead of submission `number` on the copy
 /// queue ([`COPY_LISTS`]).
-fn keep_copy(number: u64, (lease, list): Small) {
+fn keep_copy(number: u64, (lease, cmd): (crate::allocators::Lease, CopyCmd)) {
     lease.closed();
-    COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list));
+    COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), cmd));
 }
 
 /// Copies were sent to the copy queue ([`Host::copy_send`]) that its fence
@@ -706,7 +715,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
             }
             items.push((to, at, at.saturating_add(len), i as u32));
         }
-        if n >= 16 && ordered_copies(items) {
+        if ordered_copies(items) {
             return vec![(0..n).collect()];
         }
         // Sort by (buffer, start offset) so overlapping intervals on the same
@@ -1958,8 +1967,16 @@ static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
 /// Optional per-phase breakdown of `Host::submit` preparing time (`VICTORY_PREPARE_BREAKDOWN=1`).
 /// Slots: 0=ask_once, 1=steps, 2=preludes, 3=flush, 4=snapshots, 5=sends, 6=sparse, 7=card_before,
 /// 8=sends_tex, 9=sends_open, 10=sends_small, 11=sends_sig,
-/// 12=tex_mips, 13=tex_take, 14=tex_drain, 15=tex_due_linger.
-static PREPARE_PHASES_US: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+/// 12=tex_mips, 13=tex_take, 14=tex_drain, 15=tex_due_linger,
+/// 16=small_take, 17=small_copy, 18=small_retire, 19=small_readback.
+static PREPARE_PHASES_US: [std::sync::atomic::AtomicU64; 20] = [const { std::sync::atomic::AtomicU64::new(0) }; 20];
+
+/// Per-reason `relay_wait` GPU wait microseconds since the last frame-rate line (independent of `LATE_WAITED`).
+static GPU_WAIT_US: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+
+/// Sub-timers inside `small_and_heap_send`'s copy phase (`cp`):
+/// 0=sparse, 1=copy_runs_prepare, 2=copy_list_open, 3=copy_emit_exec, 4=copy_exec_calls.
+static COPY_SUB_US: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 #[inline]
 fn prepare_breakdown_on() -> bool {
@@ -5281,7 +5298,21 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
-const LATE_MOST: usize = 256;
+const LATE_MOST: usize = 384;
+
+/// Maximum in-flight host command lists before `relay_wait(WHY_MOST)` pauses
+/// submission (`VICTORY_LATE_MOST`, clamped to `64..=1024`, default `384`).
+#[inline]
+fn late_most() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_LATE_MOST")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|v| v.clamp(64, 1024))
+            .unwrap_or(LATE_MOST)
+    })
+}
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -7206,6 +7237,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     let us = waiting.elapsed().as_micros() as u64;
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
+    GPU_WAIT_US[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
 }
 
@@ -7244,6 +7276,7 @@ fn relay_worker() {
         fail(format_args!("no event for the thread that lands submissions sent ahead"));
     };
     let mut fetch: Option<RelayFetch> = None;
+    let mut fences: Vec<Option<(usize, u64)>> = Vec::new();
     loop {
         let next = {
             let mut line = line();
@@ -7253,14 +7286,11 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
+                fences.clear();
+                fences.extend(line.line.iter().map(|l| match l {
+                    Late::Run(flight) => Some((flight.queue, flight.fence)),
+                    _ => None,
+                }));
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
                 let n = landable(&fences, completed);
@@ -8012,14 +8042,27 @@ impl Host {
     /// it is closed and sent.
     fn small_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
+        let mut dropped_leases = Vec::new();
+        let mut dropped_held = Vec::new();
         let kept = {
             let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back.
+            // Those whose submission has finished give their allocators back
+            // (dropped outside SMALL_LISTS so allocator.Reset() and Arc drops do not hold the lock).
             for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                *lease = None;
+                if let Some(l) = lease.take() {
+                    dropped_leases.push(l);
+                }
             }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+            pool.iter().position(|(n, ..)| *n <= finished).map(|i| {
+                let (_, _, list, held) = pool.swap_remove(i);
+                if !held.is_empty() {
+                    dropped_held.push(held);
+                }
+                list
+            })
         };
+        drop(dropped_leases);
+        drop(dropped_held);
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(crate::allocators::DIRECT)?,
@@ -8087,25 +8130,34 @@ impl Host {
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
     fn small_and_heap_send(&self, number: u64) {
         let _zone = victory_tracy::zone!("small_and_heap_send");
+        let t_take = std::time::Instant::now();
         let pieces = crate::pieces::take();
         let owned_all = if crate::shadow::owned_sends_waiting() {
             crate::shadow::owned_sends(number)
         } else {
             Vec::new()
         };
-        let (owned, up): (Vec<_>, Vec<_>) = owned_all
-            .into_iter()
-            .partition(|send| send.copy.readback().is_some());
+        let (owned, up): (Vec<_>, Vec<_>) = if owned_all.iter().any(|send| send.copy.readback().is_some()) {
+            owned_all
+                .into_iter()
+                .partition(|send| send.copy.readback().is_some())
+        } else {
+            (Vec::new(), owned_all)
+        };
         let heap = if crate::heapfeed::queued() {
             crate::heapfeed::take_for_send(number)
         } else {
             None
         };
+        PREPARE_PHASES_US[16].fetch_add(t_take.elapsed().as_micros() as u64, Ordering::Relaxed);
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
+            let t_copy = std::time::Instant::now();
             if !pieces.is_empty() {
+                let t_sp = std::time::Instant::now();
                 crate::sparse::send(self);
                 self.copies_behind_tiles();
+                COPY_SUB_US[0].fetch_add(t_sp.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
             for c in &pieces {
@@ -8142,6 +8194,8 @@ impl Host {
             }
             self.copy_send_refs(number, &copies);
             drop(copies);
+            PREPARE_PHASES_US[17].fetch_add(t_copy.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let t_retire = std::time::Instant::now();
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
             }
@@ -8169,10 +8223,12 @@ impl Host {
             if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
                 retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
             }
+            PREPARE_PHASES_US[18].fetch_add(t_retire.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if owned.is_empty() {
             return;
         }
+        let t_rb = std::time::Instant::now();
         self.graphics_send(crate::queues::SEND_READBACK, |t| {
             owned
                 .iter()
@@ -8220,6 +8276,7 @@ impl Host {
             retire_release(retired_bytes, retired_up);
         }
         keep_small(number, (lease, list), held);
+        PREPARE_PHASES_US[19].fetch_add(t_rb.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
     fn small_send(&self, number: u64) {
@@ -8299,7 +8356,7 @@ impl Host {
     /// A list of the copy queue's for [`Host::copy_send`], open on one of
     /// this thread's copy allocators: one whose submission has finished, or
     /// a new one. [`keep_copy`] keeps it once it is closed and sent.
-    fn copy_list(&self) -> Option<Small> {
+    fn copy_list(&self) -> Option<(crate::allocators::Lease, CopyCmd)> {
         let finished = FINISHED.load(Ordering::Acquire);
         let mut dropped_leases = Vec::new();
         let kept = {
@@ -8314,12 +8371,20 @@ impl Host {
             pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
         };
         drop(dropped_leases);
-        let list = match kept {
-            Some(list) => list,
-            None => self.closed_list(crate::allocators::COPY)?,
+        let cmd = match kept {
+            Some(cmd) => cmd,
+            None => {
+                let list = self.closed_list(crate::allocators::COPY)?;
+                let Ok(base) = list.cast::<ID3D12CommandList>() else {
+                    tracing::warn!("copy queue: list did not cast to ID3D12CommandList");
+                    return None;
+                };
+                let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
+                CopyCmd { list, cmd: base, list7 }
+            }
         };
-        match crate::submitzones::host(|| crate::allocators::open(crate::allocators::COPY, &list)) {
-            Ok(lease) => Some((lease, list)),
+        match crate::submitzones::host(|| crate::allocators::open(crate::allocators::COPY, &cmd.list)) {
+            Ok(lease) => Some((lease, cmd)),
             Err(e) => {
                 tracing::warn!(error = %e, "copy queue: no list");
                 None
@@ -8368,7 +8433,9 @@ impl Host {
             let c = &copies[i];
             (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
         };
+        let t_prep = std::time::Instant::now();
         let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
+        COPY_SUB_US[1].fetch_add(t_prep.elapsed().as_micros() as u64, Ordering::Relaxed);
         let count = runs.len();
         if count == 0 {
             return;
@@ -8383,12 +8450,14 @@ impl Host {
                 local[2 * c.class as usize + 1] += len;
             });
         };
-        let mut first_list: Option<Small> = None;
+        let mut first_list: Option<(crate::allocators::Lease, CopyCmd)> = None;
         if opt && count > 1 {
-            let Some((lease, list)) = self.copy_list() else {
+            let t_open = std::time::Instant::now();
+            let Some((lease, cmd)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
-            if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+            COPY_SUB_US[2].fetch_add(t_open.elapsed().as_micros() as u64, Ordering::Relaxed);
+            if let Some(ref list7) = cmd.list7 {
                 let global = D3D12_GLOBAL_BARRIER {
                     SyncBefore: D3D12_BARRIER_SYNC_COPY,
                     SyncAfter: D3D12_BARRIER_SYNC_COPY,
@@ -8401,7 +8470,8 @@ impl Host {
                     Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
                 };
                 let mut local = [0u64; 2 * COPY_CLASSES];
-                // SAFETY: `list` is open on this thread's copy allocator; buffers
+                let t_exec = std::time::Instant::now();
+                // SAFETY: `cmd.list` is open on this thread's copy allocator; buffers
                 // stay live until `number` finishes; global COPY_DEST->COPY_DEST
                 // enhanced barrier orders overlapping runs on a COPY queue.
                 let sent = unsafe {
@@ -8410,17 +8480,19 @@ impl Host {
                             if r_idx > 0 {
                                 list7.Barrier(&[group]);
                             }
-                            emit_run(&list, r_idx, &mut local);
+                            emit_run(&cmd.list, r_idx, &mut local);
                         }
-                        list.Close()?;
-                        self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        cmd.list.Close()?;
+                        self.copy_queue.ExecuteCommandLists(&[Some(cmd.cmd.clone())]);
                         Ok(())
                     })
                 };
+                COPY_SUB_US[3].fetch_add(t_exec.elapsed().as_micros() as u64, Ordering::Relaxed);
+                COPY_SUB_US[4].fetch_add(1, Ordering::Relaxed);
                 if let Err(e) = sent {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
-                keep_copy(number, (lease, list));
+                keep_copy(number, (lease, cmd));
                 for (idx, val) in local.into_iter().enumerate() {
                     if val != 0 {
                         COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -8431,27 +8503,38 @@ impl Host {
                 return;
             }
             // Reuse the already-open base list for the first fallback run.
-            first_list = Some((lease, list));
+            first_list = Some((lease, cmd));
         }
         for r_idx in 0..count {
-            let Some((lease, list)) = first_list.take().or_else(|| self.copy_list()) else {
-                fail(format_args!("no list for the copy queue"));
+            let (lease, cmd) = match first_list.take() {
+                Some(pair) => pair,
+                None => {
+                    let t_open = std::time::Instant::now();
+                    let Some(pair) = self.copy_list() else {
+                        fail(format_args!("no list for the copy queue"));
+                    };
+                    COPY_SUB_US[2].fetch_add(t_open.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    pair
+                }
             };
             let mut local = [0u64; 2 * COPY_CLASSES];
+            let t_exec = std::time::Instant::now();
             // SAFETY: the list's last submission finished; live buffers (the
             // caller keeps them until this one has).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    emit_run(&list, r_idx, &mut local);
-                    list.Close()?;
-                    self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    emit_run(&cmd.list, r_idx, &mut local);
+                    cmd.list.Close()?;
+                    self.copy_queue.ExecuteCommandLists(&[Some(cmd.cmd.clone())]);
                     Ok(())
                 })
             };
+            COPY_SUB_US[3].fetch_add(t_exec.elapsed().as_micros() as u64, Ordering::Relaxed);
+            COPY_SUB_US[4].fetch_add(1, Ordering::Relaxed);
             if let Err(e) = sent {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
-            keep_copy(number, (lease, list));
+            keep_copy(number, (lease, cmd));
             for (idx, val) in local.into_iter().enumerate() {
                 if val != 0 {
                     COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -10755,14 +10838,15 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= LATE_MOST
+            *flying >= late_most()
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
+            let limit = late_most();
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(WHY_MOST, |line| line.lists < limit);
         } else {
             LINE_MOVED.notify_one();
         }
@@ -15170,11 +15254,20 @@ impl Meter {
                 busy = busy_text(busy),
             );
             let lf = line_frames.max(1.0) * 1000.0;
-            let ph: [f64; 16] = std::array::from_fn(|i| PREPARE_PHASES_US[i].swap(0, Ordering::Relaxed) as f64 / lf);
-            if prepare_breakdown_on() || cpu >= 12.0 {
+            let ph: [f64; 20] = std::array::from_fn(|i| PREPARE_PHASES_US[i].swap(0, Ordering::Relaxed) as f64 / lf);
+            let cs: [f64; 4] = std::array::from_fn(|i| COPY_SUB_US[i].swap(0, Ordering::Relaxed) as f64 / lf);
+            let cp_calls = COPY_SUB_US[4].swap(0, Ordering::Relaxed) as f64 / line_frames.max(1.0);
+            if prepare_breakdown_on() || cpu >= 8.5 {
                 tracing::info!(
-                    "  prepare breakdown (ms/frame): ask_once={:.2} steps={:.2} preludes={:.2} flush={:.2} snap={:.2} sends={:.2} (tex={:.2} [mips={:.2} take={:.2} drain={:.2} due={:.2}] open={:.2} small={:.2} sig={:.2}) sparse={:.2} card_before={:.2}",
-                    ph[0], ph[1], ph[2], ph[3], ph[4], ph[5], ph[8], ph[12], ph[13], ph[14], ph[15], ph[9], ph[10], ph[11], ph[6], ph[7]
+                    "  prepare breakdown (ms/frame): ask_once={:.2} steps={:.2} preludes={:.2} flush={:.2} snap={:.2} sends={:.2} (tex={:.2} [mips={:.2} take={:.2} drain={:.2} due={:.2}] open={:.2} small={:.2} [tk={:.2} cp={:.2} (sp={:.2} pr={:.2} op={:.2} ex={:.2} n={:.1}) rt={:.2} rb={:.2}] sig={:.2}) sparse={:.2} card_before={:.2}",
+                    ph[0], ph[1], ph[2], ph[3], ph[4], ph[5], ph[8], ph[12], ph[13], ph[14], ph[15], ph[9], ph[10], ph[16], ph[17], cs[0], cs[1], cs[2], cs[3], cp_calls, ph[18], ph[19], ph[11], ph[6], ph[7]
+                );
+            }
+            let gw: [f64; 11] = std::array::from_fn(|i| GPU_WAIT_US[i].swap(0, Ordering::Relaxed) as f64 / lf);
+            if prepare_breakdown_on() || gpu >= 1.5 {
+                tracing::info!(
+                    "  gpu wait breakdown (ms/frame): sync={:.2} value={:.2} stale={:.2} read={:.2} run={:.2} most={:.2} fence={:.2}",
+                    gw[WHY_SYNC], gw[WHY_VALUE], gw[WHY_STALE], gw[WHY_READ], gw[WHY_RUN], gw[WHY_MOST], gw[WHY_FENCE]
                 );
             }
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {

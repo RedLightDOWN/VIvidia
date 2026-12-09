@@ -2612,6 +2612,7 @@ pub(crate) fn handle_sent_batch(shows: &[(u64, Arc<Hosted>)]) {
 
 /// The title slots whose host slot shows a texture of the entry at
 /// `address` (a mip handle's, `crate::mips`).
+#[allow(dead_code)]
 pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
     with_registry(|r| r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default())
 }

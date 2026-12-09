@@ -225,6 +225,43 @@ fn sync_active_hooks() {
     victory_loader::ps5_rumble::set_active(active);
 }
 
+/// Updates PlayStation pad connection state from an external input backend
+/// (such as SDL3) without opening a second HID handle to the controller.
+pub(super) fn set_external_connected(connected: bool) {
+    use std::sync::atomic::Ordering;
+    let was = CONNECTED_NOW.swap(connected, Ordering::AcqRel);
+    #[cfg(windows)]
+    sync_active_hooks();
+    if connected {
+        if !was {
+            super::haptics::on_playstation_connected();
+            if enabled() {
+                tracing::info!(
+                    "PlayStation pad active (SDL3): DualSense adaptive triggers, light bar, R2 notch, and PS5 rumble curve enabled"
+                );
+            }
+        }
+    } else if !enabled() {
+        clear_effects();
+    }
+}
+
+/// Builds the 47-byte DualSense `DS5EffectsState_t` payload expected by
+/// `SDL_SendGamepadEffect` (trigger effects only; rumble and LED stay managed
+/// by SDL's own APIs).
+pub(super) fn dualsense_effect_state(triggers: Triggers) -> [u8; 47] {
+    let mut state = [0u8; 47];
+    if triggers.right[0] != 0 {
+        state[0] |= 0x04;
+        state[10..21].copy_from_slice(&triggers.right);
+    }
+    if triggers.left[0] != 0 {
+        state[0] |= 0x08;
+        state[21..32].copy_from_slice(&triggers.left);
+    }
+    state
+}
+
 fn clear_effects() {
     *HOOKED
         .lock()

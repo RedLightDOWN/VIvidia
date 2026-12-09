@@ -547,8 +547,8 @@ class LauncherApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("1040x660")
-        self.minsize(920, 600)
+        self.geometry("1280x720")
+        self.minsize(1024, 576)
         self.configure(bg="#0B0E14")
         ico_file = resolve_asset(LOGO_ICO, "vividia_logo.ico")
         png_file = resolve_asset(LOGO_PNG, "vividia_logo.png")
