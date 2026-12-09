@@ -3679,13 +3679,25 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
 /// the next submission ([`owned_sends`]); before its first use nothing
 /// does (that use reads title memory).
 pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufobj::Closed {
-    let start = object.start as u64;
-    let shadow = {
-        let map = buffers();
-        map.range((start, 0)..=(start, usize::MAX))
-            .find(|(_, e)| e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, object)))
-            .and_then(|(_, e)| e.shadow.clone())
-            .filter(|s| s.uploaded.is_some())
+    let shadow = if object.in_class()
+        && let Some(cached) = object.cached_shadow().filter(|s| s.uploaded.is_some())
+    {
+        Some(cached)
+    } else {
+        let start = object.start as u64;
+        let found = {
+            let map = buffers();
+            map.range((start, 0)..=(start, usize::MAX))
+                .find(|(_, e)| e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, object)))
+                .and_then(|(_, e)| e.shadow.clone())
+                .filter(|s| s.uploaded.is_some())
+        };
+        if let Some(ref s) = found
+            && object.in_class()
+        {
+            object.cache_shadow(s);
+        }
+        found
     };
     match shadow {
         Some(shadow) => {

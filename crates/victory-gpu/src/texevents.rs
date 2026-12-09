@@ -956,24 +956,33 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// Hands `late` to the texture worker pool, started at the first one. Without
+/// workers the drain reads it.
 fn send_late(late: &Arc<Late>) {
     static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
         let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
+        let shared = Arc::new(Mutex::new(receive));
+        let mut spawned = 0usize;
+        for idx in 0..4 {
+            let rx = shared.clone();
+            let work = move || {
+                crate::host::frame_thread();
+                loop {
+                    let item = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(late) = item else { break };
+                    read_late(&late, false);
+                }
+            };
+            if std::thread::Builder::new().name(format!("victory-textures-{idx}")).spawn(work).is_ok() {
+                spawned += 1;
             }
-        };
-        match std::thread::Builder::new().name("victory-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
-            }
+        }
+        if spawned > 0 {
+            Some(Mutex::new(send))
+        } else {
+            tracing::warn!("texture events: no texture thread, the drains read the textures' bytes");
+            None
         }
     });
     if let Some(send) = thread {
@@ -2561,30 +2570,42 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
 /// ([`handle_shows`]), it is the entry from now on, and those that waited
 /// before it, exchanged earlier and never shown, are passed over. One
 /// that waits behind it stays, for the drain that sends it.
+#[allow(dead_code)]
 pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
-    let made = with_registry(|r| {
-        let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
-        let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
-        let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
-        if waiting.is_empty() {
-            r.waiting.remove(&handle);
+    handle_sent_batch(std::slice::from_ref(&(handle, hosted.clone())));
+}
+
+/// Batch version of [`handle_sent`] acquiring `REGISTRY` once for all handles.
+pub(crate) fn handle_sent_batch(shows: &[(u64, Arc<Hosted>)]) {
+    if shows.is_empty() {
+        return;
+    }
+    let made: Vec<u64> = with_registry(|r| {
+        let mut out = Vec::new();
+        for (handle, hosted) in shows {
+            let handle = *handle;
+            let Some(waiting) = r.waiting.get_mut(&handle) else { continue };
+            let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { continue };
+            let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
+            if waiting.is_empty() {
+                r.waiting.remove(&handle);
+            }
+            let Some(entry) = ahead.pop() else { continue };
+            add(HANDLE_PASSED, ahead.len() as u64);
+            for e in ahead {
+                e.hosted.leave();
+            }
+            let Some(shown) = r.entries.get_mut(&handle) else {
+                entry.hosted.leave();
+                continue;
+            };
+            std::mem::replace(shown, entry).hosted.leave();
+            add(HANDLE_SENT, 1);
+            out.push(handle);
         }
-        let Some(entry) = ahead.pop() else { return false };
-        add(HANDLE_PASSED, ahead.len() as u64);
-        for e in ahead {
-            e.hosted.leave();
-        }
-        // (The handle's entry leaves only at its release, which takes
-        // those waiting with it.)
-        let Some(shown) = r.entries.get_mut(&handle) else {
-            entry.hosted.leave();
-            return false;
-        };
-        std::mem::replace(shown, entry).hosted.leave();
-        add(HANDLE_SENT, 1);
-        true
+        out
     });
-    if made {
+    for handle in made {
         told(handle);
     }
 }
@@ -2593,6 +2614,22 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
 /// `address` (a mip handle's, `crate::mips`).
 pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
     with_registry(|r| r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default())
+}
+
+/// Batch version of [`slots_showing`] collecting all slots under a single `REGISTRY` lock.
+pub(crate) fn slots_showing_batch(shows: &[(u64, Arc<Hosted>)]) -> Vec<u64> {
+    if shows.is_empty() {
+        return Vec::new();
+    }
+    with_registry(|r| {
+        let mut out = Vec::new();
+        for &(address, _) in shows {
+            if let Some(v) = r.by_address.get(&address) {
+                out.extend(v.iter().map(|(h, _)| *h));
+            }
+        }
+        out
+    })
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
@@ -3634,26 +3671,60 @@ pub(crate) fn take() -> Option<Drained> {
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
     let (pending, mirrors, unbind) = loop {
-        let unread: Vec<Arc<Late>> = with_queue(|q| {
-            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
-        });
-        for late in &unread {
-            read_late(late, true);
+        enum TakeStep {
+            Empty,
+            Ready((Vec<Pending>, Vec<u64>, Vec<(u64, Arc<Hosted>)>)),
+            Read { waiting: Vec<Arc<Late>>, reading: Vec<Arc<Late>> },
         }
-        let taken = with_queue(|q| {
-            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
-                return None;
-            }
+        let step = with_queue(|q| {
             if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
-                return Some(None);
+                return TakeStep::Empty;
             }
-            q.bytes = 0;
-            Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
+            let mut waiting = Vec::new();
+            let mut reading = Vec::new();
+            for p in &q.uploads {
+                match *p.late.state() {
+                    Bytes::Waiting => waiting.push(p.late.clone()),
+                    Bytes::Reading => reading.push(p.late.clone()),
+                    _ => {}
+                }
+            }
+            if waiting.is_empty() && reading.is_empty() {
+                q.bytes = 0;
+                TakeStep::Ready((
+                    std::mem::take(&mut q.uploads),
+                    std::mem::take(&mut q.mirrors),
+                    std::mem::take(&mut q.unbind),
+                ))
+            } else {
+                TakeStep::Read { waiting, reading }
+            }
         });
-        match taken {
-            Some(taken) => break taken?,
-            None => continue,
+        match step {
+            TakeStep::Empty => return None,
+            TakeStep::Ready(taken) => break taken,
+            TakeStep::Read { mut waiting, reading } => {
+                if waiting.len() >= 2 {
+                    let workers = waiting.len().min(8);
+                    let chunk_size = waiting.len().div_ceil(workers);
+                    let mut jobs: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(workers);
+                    while !waiting.is_empty() {
+                        let take_n = chunk_size.min(waiting.len());
+                        let chunk: Vec<Arc<Late>> = waiting.drain(..take_n).collect();
+                        jobs.push(Box::new(move || {
+                            for late in &chunk {
+                                read_late(late, true);
+                            }
+                        }));
+                    }
+                    crate::shadow::wide_run(jobs);
+                } else if let Some(late) = waiting.first() {
+                    read_late(late, true);
+                }
+                for late in &reading {
+                    read_late(late, true);
+                }
+            }
         }
     };
     add(DRAINS, 1);

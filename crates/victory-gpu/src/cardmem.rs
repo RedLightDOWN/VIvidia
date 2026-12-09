@@ -135,8 +135,8 @@ const MARGIN_LEAST: u64 = 256 << 20;
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
 
-/// How long figures are held when no frame begins (a load).
-const HELD: Duration = Duration::from_millis(50);
+/// How long figures are held before querying DXGI again (unless >= 64 MiB placed).
+const HELD: Duration = Duration::from_millis(120);
 
 /// The last look at the system: the frame and the time of it, what it
 /// gave, and the bytes of the streamed textures' heaps then.
@@ -161,7 +161,7 @@ fn look() -> (Option<Figures>, u64) {
     };
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
+    if l.at.is_some_and(|at| at.elapsed() < HELD && PLACED_SINCE.load(Relaxed) < (64 << 20)) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);

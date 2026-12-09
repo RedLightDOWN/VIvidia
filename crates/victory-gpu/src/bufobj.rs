@@ -157,6 +157,8 @@ pub(crate) struct Object {
     /// Its copy was made (its first use).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     used: AtomicBool,
+    /// Cached weak reference to this object's live uploaded shadow copy.
+    shadow: std::sync::OnceLock<std::sync::Weak<crate::shadow::Shadow>>,
     /// The title's frames above the creation.
     #[cfg(feature = "diagnostics")]
     chain: [u64; crate::writers::DEPTH],
@@ -192,6 +194,7 @@ impl Object {
             by_api,
             borrowed,
             used: AtomicBool::new(false),
+            shadow: std::sync::OnceLock::new(),
             #[cfg(feature = "diagnostics")]
             chain: crate::writers::title_chain(),
             #[cfg(feature = "diagnostics")]
@@ -202,6 +205,16 @@ impl Object {
     /// Whether it is in the class still.
     pub(crate) fn in_class(&self) -> bool {
         self.left.load(Relaxed) == 0
+    }
+
+    /// Cached shadow copy for this object while it remains in class.
+    pub(crate) fn cached_shadow(&self) -> Option<Arc<crate::shadow::Shadow>> {
+        self.shadow.get().and_then(std::sync::Weak::upgrade)
+    }
+
+    /// Caches the uploaded shadow copy for fast repeat lookups.
+    pub(crate) fn cache_shadow(&self, shadow: &Arc<crate::shadow::Shadow>) {
+        let _ = self.shadow.set(Arc::downgrade(shadow));
     }
 
     /// Whether a write lock on it is open now.

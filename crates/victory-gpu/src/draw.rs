@@ -439,6 +439,8 @@ pub(crate) struct State {
     /// asked the list about: a bind of the same takes no lock of the list's.
     /// Cached `(list_id, heaps, gpu)` for `heap_buffers` ([0]) and `view_shifts` ([1]).
     heap_tables: [(u64, [usize; 2], u64); 2],
+    /// Root descriptor table start offsets for `crate::ambient` stand-ins.
+    ambient_tables: Vec<(u8, u32)>,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -2307,6 +2309,7 @@ impl State {
             sent: _,
             host_heaps,
             heap_tables,
+            ambient_tables,
             dynamic,
             held,
             live,
@@ -2368,6 +2371,7 @@ impl State {
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
+        ambient_tables.reuse();
         dynamic.reuse();
         held.reuse();
         live.end();
@@ -3407,6 +3411,10 @@ impl State {
                 unsafe { self.sent.constants(list, compute, param, &values) };
                 self.scratch.values = values;
             }
+            if stage.shader.ambient.is_some() {
+                self.ambient_tables.clear();
+                self.ambient_tables.extend(made.iter().copied());
+            }
             self.scratch.made = made;
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; victory_shader::emit::sites::RTAS_VIEWS as usize];
@@ -4258,6 +4266,385 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+            && crate::ambient::on()
+            && self.ambient(list, p, role)
+        {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
+    }
+
+    /// The stand-in for the indirect light after a dispatch of `p`
+    /// (`crate::ambient`). Whether it recorded anything.
+    fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
+        use crate::ambient::{
+            AIR, DEPTH, EXPOSURE_RATIO_AT, LIGHT, LIGHTMIX_EMIT_CB, LIGHTMIX_EMIT_COUNTS, LIGHTMIX_EMIT_DESC_A,
+            LIGHTMIX_EMIT_DESC_B, LIGHTMIX_EMIT_OUT_A, LIGHTMIX_EMIT_OUT_B, LIGHTMIXER_SH, MISS_DEPTH, MISS_LIGHT,
+            MissNote, RADIANCE, Role, Views,
+        };
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return false;
+        };
+        if role == Role::Radiance
+            && let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(EXPOSURE_RATIO_AT.0))
+            && let Some((va, sz)) = crate::descriptor::view(table + u64::from(EXPOSURE_RATIO_AT.1) * 4)
+                .and_then(|v| crate::descriptor::host::buffer_range(&v))
+            && sz >= 16
+        {
+            let mut f = [0f32; 4];
+            if crate::host::read_into(va as *const u8, unsafe {
+                std::slice::from_raw_parts_mut(f.as_mut_ptr().cast::<u8>(), 16)
+            }) {
+                crate::ambient::note_exposure_ratio(f[0], f[2]);
+            }
+        }
+        // Which surfaces the miss program's rays are of (its first root
+        // constant): water's reflections are left as they are (the depth
+        // here is of what lies under it).
+        let (layer, alpha_too) = match t.host.user_data.iter().find(|u| u.index == 0) {
+            Some(u) => (
+                match u.root {
+                    RootType::Other(k) => self.host_word(true, k, u.slot, u.dword, None),
+                    _ => self.user_value(true, u.slot, u.root, u.dword),
+                },
+                true,
+            ),
+            None => (crate::ambient::MISS_OPAQUE, false),
+        };
+        if role == Role::Miss
+            && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
+        {
+            crate::ambient::note_miss(MissNote::Water);
+            return false;
+        }
+        let Some(heap) = (self.heaps[0] != 0)
+            .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
+            .flatten()
+        else {
+            return false;
+        };
+        if role == Role::LightMixer {
+            let has_sh = t.used.iter().any(|u| {
+                u.kind == ResourceType::Uav && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == LIGHTMIXER_SH
+            });
+            if !has_sh {
+                return false;
+            }
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(LIGHTMIXER_SH.0)) else {
+                return false;
+            };
+            let Some((_va, byte_len)) = crate::descriptor::view(table + u64::from(LIGHTMIXER_SH.1) * 4)
+                .and_then(|v| crate::descriptor::host::buffer_range(&v))
+            else {
+                return false;
+            };
+            let max_probes = (byte_len / 56) as u32;
+            let count = t
+                .host
+                .user_data
+                .iter()
+                .find(|u| u.index == 6)
+                .map_or(0, |u| match u.root {
+                    RootType::Other(k) => self.host_word(true, k, u.slot, u.dword, None),
+                    _ => self.user_value(true, u.slot, u.root, u.dword),
+                })
+                .min(max_probes);
+            if count == 0 {
+                return false;
+            }
+            let start = match self.ambient_tables.iter().find(|m| m.0 == LIGHTMIXER_SH.0) {
+                Some(m) => m.1,
+                None => self.user_value(true, LIGHTMIXER_SH.0, RootType::Table, 0),
+            };
+            let handle = heap.gpu_handle((start + LIGHTMIXER_SH.1 * 4) / 32);
+            return crate::ambient::after(list, role, &Views {
+                image: handle,
+                depth: handle,
+                size: [count, 1],
+                slices: 1,
+                depth_size: [count, 1],
+                auto_bright: [0.0; 5],
+            });
+        }
+        if role == Role::LightMixEmitters {
+            let Some(Root::Table(table1)) = self.roots_ref(true).get(usize::from(LIGHTMIX_EMIT_COUNTS.0)).cloned()
+            else {
+                return false;
+            };
+            let mut counts = [0u32; 2];
+            let count_ok = crate::descriptor::view(table1 + u64::from(LIGHTMIX_EMIT_COUNTS.1) * 4)
+                .and_then(|v| crate::descriptor::host::buffer_range(&v))
+                .is_some_and(|(va, byte_len)| {
+                    byte_len >= 8
+                        && crate::host::read_into(va as *const u8, unsafe {
+                            std::slice::from_raw_parts_mut(counts.as_mut_ptr().cast::<u8>(), 8)
+                        })
+                });
+            let mut cb_floats = [0f32; 5];
+            let cb_ok = crate::descriptor::view(table1 + u64::from(LIGHTMIX_EMIT_CB.1) * 4).is_some_and(|v| {
+                let range = match v {
+                    View::Constant(va, sz) => Some((va, u64::from(sz))),
+                    _ => crate::descriptor::host::buffer_range(&v),
+                };
+                range.is_some_and(|(va, sz)| {
+                    sz >= 20
+                        && crate::host::read_into(va as *const u8, unsafe {
+                            std::slice::from_raw_parts_mut(cb_floats.as_mut_ptr().cast::<u8>(), 20)
+                        })
+                })
+            });
+            if !count_ok || !cb_ok {
+                return false;
+            }
+            let start = match self.ambient_tables.iter().find(|m| m.0 == LIGHTMIX_EMIT_COUNTS.0) {
+                Some(m) => m.1,
+                None => self.user_value(true, LIGHTMIX_EMIT_COUNTS.0, RootType::Table, 0),
+            };
+            let mut any_ran = false;
+            for (desc_at, out_at, raw_count) in [
+                (LIGHTMIX_EMIT_DESC_A, LIGHTMIX_EMIT_OUT_A, counts[0]),
+                (LIGHTMIX_EMIT_DESC_B, LIGHTMIX_EMIT_OUT_B, counts[1]),
+            ] {
+                let has_out = t.used.iter().any(|u| {
+                    u.kind == ResourceType::Uav
+                        && u.root == RootType::Table
+                        && (u.slot, u.table_offset_dwords) == out_at
+                });
+                let has_desc = t.used.iter().any(|u| {
+                    u.kind == ResourceType::Srv
+                        && u.root == RootType::Table
+                        && (u.slot, u.table_offset_dwords) == desc_at
+                });
+                let max_emitters = crate::descriptor::view(table1 + u64::from(out_at.1) * 4)
+                    .and_then(|v| crate::descriptor::host::buffer_range(&v))
+                    .map_or(0, |(_, byte_len)| (byte_len / 16) as u32);
+                let count = raw_count.min(max_emitters);
+                if has_out && has_desc && count > 0 {
+                    let desc_handle = heap.gpu_handle((start + desc_at.1 * 4) / 32);
+                    let out_handle = heap.gpu_handle((start + out_at.1 * 4) / 32);
+                    any_ran |= crate::ambient::after(list, role, &Views {
+                        image: out_handle,
+                        depth: desc_handle,
+                        size: [count, 1],
+                        slices: 1,
+                        depth_size: [count, 1],
+                        auto_bright: cb_floats,
+                    });
+                }
+            }
+            return any_ran;
+        }
+        let entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
+            t.used.iter().find(|u| {
+                u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+            })?;
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return None;
+            };
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            let resource = match view {
+                View::Shader(r, _) | View::Unordered(r, ..) => r,
+                _ => return None,
+            };
+            let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
+                Some(m) => m.1,
+                None => self.user_value(true, slot, RootType::Table, 0),
+            };
+            let host = crate::resource::host_resource(resource as This)?;
+            // SAFETY: a live resource.
+            let desc = unsafe { host.GetDesc() };
+            Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
+        };
+        let at = match role {
+            Role::Resolve => LIGHT,
+            Role::Radiance => RADIANCE,
+            Role::Air => AIR,
+            Role::Miss => MISS_LIGHT,
+            Role::LightMixer | Role::LightMixEmitters => return false,
+        };
+        fn stencil_view(view: Option<View>) -> bool {
+            let view = view.map(|v| crate::descriptor::host::placed_texture(&v).unwrap_or(v));
+            match view {
+                Some(View::Shader(_, Some(d))) => {
+                    matches!(crate::resource::pc_format(d[0]), 22 | 47) || (d[1] == 4 && d[6] == 1)
+                }
+                _ => false,
+            }
+        }
+        let stencil_at = |(slot, offset): (u8, u32)| {
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return false;
+            };
+            stencil_view(crate::descriptor::view(table + u64::from(offset) * 4))
+        };
+        let depth_like = |d: &D3D12_RESOURCE_DESC| {
+            use windows::Win32::Graphics::Dxgi::Common::{
+                DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+                DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
+            };
+            d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && matches!(
+                    d.Format,
+                    DXGI_FORMAT_R32_TYPELESS
+                        | DXGI_FORMAT_D32_FLOAT
+                        | DXGI_FORMAT_R32G8X24_TYPELESS
+                        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                        | DXGI_FORMAT_R24G8_TYPELESS
+                        | DXGI_FORMAT_D24_UNORM_S8_UINT
+                )
+        };
+        let scan = |kind: ResourceType, fits: &dyn Fn(&D3D12_RESOURCE_DESC) -> bool| {
+            t.used
+                .iter()
+                .filter(|u| u.kind == kind && u.root == RootType::Table)
+                .filter(|u| kind != ResourceType::Srv || !stencil_at((u.slot, u.table_offset_dwords)))
+                .filter_map(|u| entry(kind, (u.slot, u.table_offset_dwords)))
+                .find(|(desc, _)| fits(desc))
+        };
+        let image = match role {
+            Role::Miss => entry(ResourceType::Uav, at).or_else(|| {
+                scan(ResourceType::Uav, &|d| {
+                    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26
+                })
+            }),
+            _ => entry(ResourceType::Uav, at),
+        };
+        let usual_depth = |at: (u8, u32)| {
+            if stencil_at(at) {
+                static STENCIL: AtomicU64 = AtomicU64::new(0);
+                if STENCIL.fetch_add(1, Ordering::Relaxed) == 0 {
+                    tracing::info!(?role, ?at, "stand-in: the depth place names a stencil plane; another depth view of the tables is taken (counted once)");
+                }
+                None
+            } else {
+                entry(ResourceType::Srv, at)
+            }
+        };
+        let depth = match role {
+            Role::Resolve => usual_depth(DEPTH).or_else(|| {
+                let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
+                scan(ResourceType::Srv, &|d| depth_like(d) && size == Some((d.Width, d.Height)))
+            }),
+            Role::Miss => usual_depth(MISS_DEPTH)
+                .filter(|(d, _)| {
+                    image.as_ref().is_some_and(|(i, _)| {
+                        d.Width.abs_diff(i.Width * 2) <= 1 && u64::from(d.Height).abs_diff(u64::from(i.Height) * 2) <= 1
+                    })
+                })
+                .or_else(|| {
+                let half = image.as_ref().map(|(d, _)| (d.Width, d.Height));
+                scan(ResourceType::Srv, &|d| {
+                    use windows::Win32::Graphics::Dxgi::Common::{
+                        DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_TYPELESS,
+                        DXGI_FORMAT_R32G8X24_TYPELESS,
+                    };
+                    depth_like(d)
+                        && matches!(
+                            d.Format,
+                            DXGI_FORMAT_R32_TYPELESS
+                                | DXGI_FORMAT_D32_FLOAT
+                                | DXGI_FORMAT_R32G8X24_TYPELESS
+                                | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                        )
+                        && half.is_some_and(|(w, h)| {
+                            d.Width.abs_diff(w * 2) <= 1 && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1
+                        })
+                })
+            })
+            .or_else(|| {
+                use windows::Win32::Graphics::Dxgi::Common::{
+                    DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_TYPELESS,
+                    DXGI_FORMAT_R32G8X24_TYPELESS,
+                };
+                let (w, h) = image.as_ref().map(|(d, _)| (d.Width, d.Height))?;
+                let Some(Root::Table(table)) = self.roots_ref(true).first() else { return None };
+                let start = match self.ambient_tables.iter().find(|m| m.0 == 0) {
+                    Some(m) => m.1,
+                    None => self.user_value(true, 0, RootType::Table, 0),
+                };
+                let mut plain = None;
+                for offset in (0..1600u32).step_by(8) {
+                    let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else { continue };
+                    if stencil_view(Some(view.clone())) {
+                        continue;
+                    }
+                    let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+                    let View::Shader(resource, _) = view else { continue };
+                    let Some(host) = crate::resource::host_resource(resource as This) else { continue };
+                    // SAFETY: a live resource.
+                    let d = unsafe { host.GetDesc() };
+                    let fits = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                        && d.Width.abs_diff(w * 2) <= 1
+                        && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1;
+                    if !fits {
+                        continue;
+                    }
+                    let found = (d, heap.gpu_handle((start + offset * 4) / 32));
+                    match d.Format {
+                        DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => {
+                            static WIDE: AtomicU64 = AtomicU64::new(0);
+                            if WIDE.fetch_add(1, Ordering::Relaxed) == 0 {
+                                tracing::info!(offset, "reflections stand-in: the picture's depth taken from the frame's table, a place the miss program does not read (counted once)");
+                            }
+                            return Some(found);
+                        }
+                        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT if plain.is_none() => plain = Some(found),
+                        _ => {}
+                    }
+                }
+                plain
+            }),
+            Role::Radiance | Role::Air | Role::LightMixer | Role::LightMixEmitters => image,
+        };
+        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
+            once!(?role, "no stand-in for the indirect light: other tables");
+            if role == Role::Miss {
+                crate::ambient::note_miss(MissNote::NotReady);
+            }
+            return false;
+        };
+        let format = if role == Role::Resolve { 42 } else { 26 };
+        let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        let sizes = match role {
+            Role::Miss => {
+                use windows::Win32::Graphics::Dxgi::Common::{
+                    DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_FLOAT,
+                    DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
+                };
+                matches!(
+                    seen.Format,
+                    DXGI_FORMAT_R32_TYPELESS
+                        | DXGI_FORMAT_R32_FLOAT
+                        | DXGI_FORMAT_D32_FLOAT
+                        | DXGI_FORMAT_R32G8X24_TYPELESS
+                        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                ) && seen.Width >= of.Width
+                    && seen.Height >= of.Height
+                    && seen.Width <= of.Width * 4
+            }
+            _ => (seen.Width, seen.Height) == (of.Width, of.Height),
+        };
+        if of.Format.0 != format || !sizes || volume != (role == Role::Air) {
+            once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
+            if role == Role::Miss {
+                crate::ambient::note_miss(MissNote::NotReady);
+            }
+            return false;
+        }
+        let ran = crate::ambient::after(list, role, &Views {
+            image,
+            depth,
+            size: [of.Width as u32, of.Height],
+            slices: u32::from(of.DepthOrArraySize),
+            depth_size: [seen.Width as u32, seen.Height],
+            auto_bright: [0.0; 5],
+        });
+        if ran && role == Role::Miss {
+            crate::ambient::note_miss(MissNote::Ran(layer));
+        }
+        ran
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -6994,6 +7381,17 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            if let Some(
+                role @ (crate::ambient::Role::Miss
+                | crate::ambient::Role::LightMixer
+                | crate::ambient::Role::LightMixEmitters),
+            ) = p.stages.first().and_then(|s| s.shader.ambient)
+                && crate::ambient::on()
+                && self.ambient(list, p, role)
+            {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }

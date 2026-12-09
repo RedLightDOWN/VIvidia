@@ -1385,6 +1385,7 @@ fn detile(
         }
     }
     if !copies.is_empty() {
+        let _ = hosted.texture(crate::texevents::Maker::Thread);
         d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
         d.base = data.wrapping_sub(at as usize).cast_const();
     }
@@ -2255,6 +2256,7 @@ thread_local! {
 /// (`Host::mips_send`, after its list is on the graphics queue): a loaded
 /// handle's levels are read on the card from here on ([`level_image`]),
 /// and its upload memory goes.
+#[allow(dead_code)]
 pub(crate) fn sent(handle: u64) {
     with_mips(|m| {
         if let Ok(r) = record(m, handle)
@@ -2262,6 +2264,23 @@ pub(crate) fn sent(handle: u64) {
         {
             l.unsent = None;
             l.sent = true;
+        }
+    });
+}
+
+/// Batch version of [`sent`] to mark all handles under a single `MIPS` lock.
+pub(crate) fn sent_batch(handles: &[(u64, Arc<Hosted>)]) {
+    if handles.is_empty() {
+        return;
+    }
+    with_mips(|m| {
+        for &(handle, _) in handles {
+            if let Ok(r) = record(m, handle)
+                && let Some(l) = r.loaded.as_mut()
+            {
+                l.unsent = None;
+                l.sent = true;
+            }
         }
     });
 }
