@@ -258,6 +258,7 @@ pub(crate) struct Play {
 }
 
 /// What a preload is, said before it begins.
+#[allow(dead_code)]
 pub(crate) fn explain_preload() {
     println!();
     println!("Preloading shaders: every shader of the title is translated, then the pipelines the game");
@@ -572,6 +573,7 @@ fn fetch(to: &Path) -> Result<()> {
 }
 
 /// `victory get-dlss`.
+#[allow(dead_code)]
 pub(crate) fn get_dlss() -> Result<()> {
     let to = nvidia_home()?;
     let _ = std::fs::remove_file(to.join("declined"));
@@ -635,6 +637,7 @@ fn fetch_fsr(to: &Path) -> Result<()> {
 }
 
 /// `victory get-fsr`.
+#[allow(dead_code)]
 pub(crate) fn get_fsr() -> Result<()> {
     let to = amd_home()?;
     let _ = std::fs::remove_file(to.join("declined"));
@@ -712,6 +715,7 @@ fn fetch_mfg(to: &Path) -> Result<()> {
 }
 
 /// `victory get-mfg`: fetches it (F1's MFG UNLOCKER turns it on).
+#[allow(dead_code)]
 pub(crate) fn get_mfg() -> Result<()> {
     let to = mfg_home()?;
     let _ = std::fs::remove_file(to.join("declined"));
@@ -829,6 +833,7 @@ fn fetch_d3d12(to: &Path) -> Result<()> {
 }
 
 /// `victory get-d3d12`.
+#[allow(dead_code)]
 pub(crate) fn get_d3d12() -> Result<()> {
     fetch_d3d12(&d3d12_dir()?)
 }

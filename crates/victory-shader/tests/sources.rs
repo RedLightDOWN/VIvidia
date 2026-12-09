@@ -42,8 +42,10 @@ fn sources_holds_every_source_but_the_data_entries_once() {
         let listed = sources.iter().any(|s| *s == text);
         if text.starts_with(DATA_ENTRIES) {
             assert!(
-                name.starts_with("emit/by_hash/") || name == "emit/sites/table.rs",
-                "{name}: data entries outside `emit/by_hash/` and `emit/sites/table.rs`"
+                name.starts_with("emit/by_hash/")
+                    || name.starts_with("emit/code_patches/")
+                    || name == "emit/sites/table.rs",
+                "{name}: data entries outside `emit/by_hash/`, `emit/code_patches/`, and `emit/sites/table.rs`"
             );
             assert!(
                 !listed,

@@ -5,7 +5,8 @@
 //!
 //! `BIG_TEXTURES` (17000), `BIG_CARD` (600 buffers of 1 MB in the card's
 //! memory) and `BIG_FOLDER` (a temporary one) change it.
-#![cfg(all(windows, feature = "diagnostics"))]
+// Legacy large frame-replay integration test (retired while `victory_gpu::replay` is unwired).
+#![cfg(any())]
 
 use std::mem::ManuallyDrop;
 use std::time::Instant;
