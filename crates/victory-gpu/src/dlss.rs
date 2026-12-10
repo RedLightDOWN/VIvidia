@@ -1089,16 +1089,33 @@ struct Feature {
 
 /// Only the dispatch following a successful evaluation can reproject from
 /// this feature's history. The title's motion vectors span one frame.
+/// How long without an evaluation makes a feature's history old: longer
+/// than any hitch in play, shorter than a pause or a loading screen.
+const HISTORY_KEPT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether a feature's history is too old to build on: `since` its last
+/// good evaluation (`None`: it has none, which is a reset by itself).
+fn history_is_old(since: Option<std::time::Duration>) -> bool {
+    since.is_some_and(|gap| gap > HISTORY_KEPT)
+}
+
 #[derive(Default)]
 struct History {
     /// Context dispatches start at one. Zero means the feature has no history.
     next_dispatch: AtomicU64,
+    /// When the last good evaluation ran; history older than [`HISTORY_KEPT`]
+    /// (pause / loading screen) is reset.
+    last_good: Mutex<Option<std::time::Instant>>,
 }
 
 impl History {
     /// Called under the NGX lock, together with the evaluation.
     fn needs_reset(&self, dispatch: u64, title_reset: bool) -> bool {
-        title_reset || self.next_dispatch.load(Relaxed) != dispatch
+        if title_reset || self.next_dispatch.load(Relaxed) != dispatch {
+            return true;
+        }
+        let last = self.last_good.lock().unwrap_or_else(|e| e.into_inner());
+        history_is_old(last.map(|at| at.elapsed()))
     }
 
     /// Whether the feature has a history that `dispatch` does not follow:
@@ -1109,7 +1126,10 @@ impl History {
     }
 
     fn evaluated(&self, dispatch: u64, result: u32) {
-        self.next_dispatch.store(if succeeded(result) { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
+        let ok = succeeded(result);
+        self.next_dispatch.store(if ok { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
+        let mut last = self.last_good.lock().unwrap_or_else(|e| e.into_inner());
+        *last = ok.then(std::time::Instant::now);
     }
 }
 
@@ -1925,4 +1945,20 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::{HISTORY_KEPT, history_is_old};
+    use std::time::Duration;
+
+    #[test]
+    fn history_is_old_after_a_break_and_not_after_a_hitch() {
+        assert!(!history_is_old(None));
+        assert!(!history_is_old(Some(Duration::from_millis(7))));
+        assert!(!history_is_old(Some(Duration::from_millis(520))));
+        assert!(!history_is_old(Some(HISTORY_KEPT)));
+        assert!(history_is_old(Some(HISTORY_KEPT + Duration::from_millis(1))));
+        assert!(history_is_old(Some(Duration::from_secs(30))));
+    }
 }

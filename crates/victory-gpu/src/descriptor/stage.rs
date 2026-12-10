@@ -268,6 +268,7 @@ unsafe impl Sync for Staged {}
 impl Drop for Staged {
     fn drop(&mut self) {
         if let Some(heap) = heap() {
+            super::host::null_view(cpu(heap, self.slot));
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
         }
         // A running submission may still read it.
@@ -467,6 +468,7 @@ impl Drop for Ended {
             && !slots.is_empty()
         {
             for &slot in &slots {
+                super::host::null_view(cpu(heap, slot));
                 heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);

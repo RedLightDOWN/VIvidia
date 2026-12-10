@@ -15,7 +15,10 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
+import time
 import tkinter as tk
+import tkinter.font as tkfont
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -282,6 +285,8 @@ I18N = {
         "rt_off": "光追关",
         "fg_off": "无超帧",
         "fg_x": "{fg}x超帧",
+        "wp_active": "使用中",
+        "hw_ready": "就绪 · 点击右侧一键启动",
         "presets": ["推荐平衡", "画质优先", "高帧流畅", "4K 体验", "省显存模式"],
         "console_opts": ["Xbox Series X（高画质）", "Xbox Series S（低显存）"],
         "res_opts": ["2560 × 1440 (1440p)", "1080p 渲染升频 1440p", "3840 × 2160 (4K)"],
@@ -345,6 +350,8 @@ I18N = {
         "rt_off": "RT Off",
         "fg_off": "FG Off",
         "fg_x": "{fg}x FG",
+        "wp_active": "ACTIVE",
+        "hw_ready": "Ready · Click Launch to Play",
         "presets": ["Balanced", "Quality", "High FPS", "4K Mode", "Low VRAM"],
         "console_opts": ["Xbox Series X (High Quality)", "Xbox Series S (Low VRAM)"],
         "res_opts": ["2560 × 1440 (1440p)", "1080p Upscaled to 1440p", "3840 × 2160 (4K)"],
@@ -472,6 +479,315 @@ def build_command(cfg: dict) -> list[str]:
     return cmd
 
 
+_MASK_CACHE: dict[tuple[int, int, int], Image.Image] = {}
+_ICON_CACHE: dict[tuple[int, int, str], Image.Image] = {}
+
+
+def _smoothstep(t: float) -> float:
+    t = max(0.0, min(1.0, t))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _rounded_mask(w: int, h: int, r: int) -> Image.Image:
+    """锐利直角（或按需圆角）矩形蒙版（按尺寸缓存）。"""
+    w, h = max(2, int(w)), max(2, int(h))
+    r = max(0, min(int(r), w // 2, h // 2))
+    key = (w, h, r)
+    mask = _MASK_CACHE.get(key)
+    if mask is None:
+        if len(_MASK_CACHE) > 300:
+            _MASK_CACHE.clear()
+        if r == 0:
+            mask = Image.new("L", (w, h), 255)
+        else:
+            ss = 4
+            big = Image.new("L", (w * ss, h * ss), 0)
+            ImageDraw.Draw(big).rounded_rectangle((0, 0, w * ss - 1, h * ss - 1), radius=r * ss, fill=255)
+            mask = big.resize((w, h), Image.Resampling.LANCZOS)
+        _MASK_CACHE[key] = mask
+    return mask
+
+
+def pill_image(w: int, h: int, r: int, rgba: tuple[int, int, int, int]) -> Image.Image:
+    mask = _rounded_mask(w, h, r)
+    if rgba[3] < 255:
+        mask = mask.point(lambda p, f=rgba[3]: p * f // 255)
+    img = Image.new("RGBA", mask.size, (rgba[0], rgba[1], rgba[2], 255))
+    img.putalpha(mask)
+    return img
+
+
+def pill_gradient_image(w: int, h: int, r: int, c1: tuple[int, int, int], c2: tuple[int, int, int]) -> Image.Image:
+    mask = _rounded_mask(w, h, r)
+    grad = Image.new("RGB", (2, 1))
+    grad.putpixel((0, 0), c1)
+    grad.putpixel((1, 0), c2)
+    img = grad.resize(mask.size, Image.Resampling.BILINEAR).convert("RGBA")
+    img.putalpha(mask)
+    return img
+
+
+def _icon_mask(w: int, h: int, icon: str) -> Image.Image:
+    key = (w, h, icon)
+    mask = _ICON_CACHE.get(key)
+    if mask is None:
+        ss = 4
+        big = Image.new("L", (w * ss, h * ss), 0)
+        d = ImageDraw.Draw(big)
+        cx, cy, s, lw = w * ss / 2, h * ss / 2, 5.0 * ss, int(1.7 * ss)
+        if icon == "close":
+            d.line((cx - s, cy - s, cx + s, cy + s), fill=255, width=lw)
+            d.line((cx - s, cy + s, cx + s, cy - s), fill=255, width=lw)
+        else:
+            d.line((cx - s, cy, cx + s, cy), fill=255, width=lw)
+        mask = big.resize((w, h), Image.Resampling.LANCZOS)
+        _ICON_CACHE[key] = mask
+    return mask
+
+
+def bake_topbar(img: Image.Image) -> Image.Image:
+    """把磨砂玻璃顶栏（模糊+染色+锐利直角+微光描边）直接烘焙进壁纸，零运行开销。"""
+    w, h = img.size
+    x0, y0, x1, y1 = 14, 10, w - 14, 62
+    bw, bh = x1 - x0, y1 - y0
+    if bw < 200 or h < 80:
+        return img
+    region = img.crop((x0, y0, x1, y1)).filter(ImageFilter.GaussianBlur(9))
+    region = Image.blend(region, Image.new("RGB", region.size, (12, 16, 24)), 0.62)
+    out = img.copy()
+    out.paste(region, (x0, y0))
+    ring = Image.new("L", (bw, bh), 0)
+    ImageDraw.Draw(ring).rectangle((0, 0, bw - 1, bh - 1), outline=40, width=1)
+    out.paste((255, 255, 255), (x0, y0, x1, y1), ring)
+    return out
+
+
+def bake_frosted_crop(bg: Image.Image, x: int, y: int, w: int, h: int, tint_hex: str) -> tuple[Image.Image, str]:
+    """裁剪壁纸对应区域生成真毛玻璃底图（高斯模糊+局部染色+顶部高光折射边），并返回局部平均色。"""
+    bw, bh = bg.size
+    x0 = max(0, min(bw - 2, int(x)))
+    y0 = max(0, min(bh - 2, int(y)))
+    x1 = max(x0 + 2, min(bw, x0 + int(w)))
+    y1 = max(y0 + 2, min(bh, y0 + int(h)))
+    cw, ch = x1 - x0, y1 - y0
+    region = bg.crop((x0, y0, x1, y1)).filter(ImageFilter.GaussianBlur(14))
+    tint_rgb = hex_to_rgb(tint_hex)
+    frosted = Image.blend(region, Image.new("RGB", (cw, ch), tint_rgb), 0.64)
+    # 顶部 1px 玻璃高光折射边
+    edge = Image.new("L", (cw, ch), 0)
+    ImageDraw.Draw(edge).line((0, 0, cw - 1, 0), fill=64, width=1)
+    frosted.paste((255, 255, 255), (0, 0, cw, ch), edge)
+    avg = frosted.resize((1, 1), Image.Resampling.BILINEAR).getpixel((0, 0))
+    return frosted, rgb_to_hex((int(avg[0]), int(avg[1]), int(avg[2])))
+
+
+class BarButton:
+    """顶栏画布按钮：抗锯齿胶囊底 + 文字/图标，悬停按真实时间缓动渐变。"""
+
+    def __init__(self, app: "LauncherApp", key: str, text: str, command, font, kind: str = "ghost", icon: str | None = None, h: int = 32, radius: int = 0, padx: int = 14) -> None:
+        self.app, self.cv = app, app.canvas
+        self.key, self.text, self.command = key, text, command
+        self.kind, self.icon, self.h, self.radius, self.padx = kind, icon, h, radius, padx
+        self.font = tkfont.Font(font=font)
+        self.tag = f"bb_{key}"
+        self.w = 34 if icon else self.font.measure(text) + 2 * padx
+        self.cx = self.cy = 0.0
+        self.t = self.target = 0.0
+        self.cover = 0.0
+        self.job = None
+        self.last = 0.0
+        self.pressed = False
+        self._q: tuple[int, int] | None = None
+        self._photo: ImageTk.PhotoImage | None = None
+        self.img_item = self.cv.create_image(-200, -200, anchor="center", tags=("barbtn", self.tag))
+        self.txt_item = None if icon else self.cv.create_text(-200, -200, text=text, font=self.font, anchor="center", tags=("barbtn", self.tag))
+        for ev, fn in (("<Enter>", self._enter), ("<Leave>", self._leave), ("<ButtonPress-1>", self._press), ("<ButtonRelease-1>", self._release)):
+            self.cv.tag_bind(self.tag, ev, fn)
+        self.render(force=True)
+
+    def configure(self, **kw) -> None:
+        if "text" in kw and self.txt_item is not None:
+            self.text = kw["text"]
+            self.w = self.font.measure(self.text) + 2 * self.padx
+            self.cv.itemconfigure(self.txt_item, text=self.text)
+            self.render(force=True)
+
+    def place(self, cx: float, cy: float) -> None:
+        self.cx, self.cy = cx, cy
+        self.cv.coords(self.img_item, cx, cy)
+        if self.txt_item is not None:
+            self.cv.coords(self.txt_item, cx, cy)
+        self.render(force=True)
+
+    def set_cover(self, c: float) -> None:
+        c = round(max(0.0, min(1.0, c)) * 12) / 12
+        if c != self.cover:
+            self.cover = c
+            self.render()
+
+    def _palette(self):
+        if self.kind == "nav":
+            return (255, 255, 255, 0), (255, 255, 255, 30), "#CBD5E1", "#FFFFFF"
+        if self.kind == "close":
+            return (255, 255, 255, 22), (220, 38, 38, 235), "#E2E8F0", "#FFFFFF"
+        return (255, 255, 255, 22), (255, 255, 255, 56), "#E2E8F0", "#FFFFFF"
+
+    def render(self, force: bool = False) -> None:
+        e = _smoothstep(self.t)
+        q = (round(e * 12), round(self.cover * 12))
+        if q == self._q and not force:
+            return
+        self._q = q
+        k = q[0] / 12
+        base, hover, tb, tt = self._palette()
+        rgba = [int(base[i] + (hover[i] - base[i]) * k) for i in range(4)]
+        rgba[3] = int(rgba[3] * (1.0 - self.cover))
+        tcol = mix_rgb(hex_to_rgb(tb), hex_to_rgb(tt), k)
+        if self.kind == "nav" and self.cover > 0.0:
+            tcol = mix_rgb(tcol, hex_to_rgb(self.app.theme["accent_fg"]), self.cover)
+        img = pill_image(self.w, self.h, self.radius, (rgba[0], rgba[1], rgba[2], rgba[3]))
+        if self.icon:
+            glyph = Image.new("RGBA", img.size, (*tcol, 255))
+            glyph.putalpha(_icon_mask(img.size[0], img.size[1], self.icon))
+            img = Image.alpha_composite(img, glyph)
+        elif self.txt_item is not None:
+            self.cv.itemconfigure(self.txt_item, fill=rgb_to_hex(tcol))
+        self._photo = ImageTk.PhotoImage(img)
+        self.cv.itemconfigure(self.img_item, image=self._photo)
+
+    def _enter(self, _e=None) -> None:
+        self.cv.configure(cursor="hand2")
+        self._go(1.0)
+
+    def _leave(self, _e=None) -> None:
+        self.cv.configure(cursor="")
+        self.pressed = False
+        self._go(0.0)
+
+    def _press(self, _e=None) -> None:
+        self.pressed = True
+
+    def _release(self, _e=None) -> None:
+        if self.pressed:
+            self.pressed = False
+            self.command()
+
+    def _go(self, target: float) -> None:
+        self.target = target
+        if self.job is None:
+            self.last = time.perf_counter()
+            self.job = self.cv.after(8, self._step)
+
+    def _step(self) -> None:
+        self.job = None
+        now = time.perf_counter()
+        delta = (now - self.last) / 0.16
+        self.last = now
+        if self.t < self.target:
+            self.t = min(self.target, self.t + delta)
+        else:
+            self.t = max(self.target, self.t - delta)
+        self.render()
+        if self.t != self.target:
+            self.job = self.cv.after(8, self._step)
+
+
+class PillButton(tk.Canvas):
+    """面板内抗锯齿圆角按钮（可直接替代 tk.Button）：支持 bg/fg/text/state 动态修改、按下缩放反馈。"""
+
+    def __init__(self, parent, text: str, command=None, bg: str = "#1E293B", fg: str = "#F8FAFC", font=("Microsoft YaHei UI", 9, "bold"), radius: int = 0, padx: int = 14, pady: int = 7, surface: str | None = None) -> None:
+        surface = surface or str(parent.cget("bg"))
+        super().__init__(parent, bg=surface, highlightthickness=0, bd=0, cursor="hand2")
+        self._surface, self._fill, self._fg, self._text, self._command = surface, bg, fg, text, command
+        self._font = tkfont.Font(font=font)
+        self._radius, self._padx, self._pady = radius, padx, pady
+        self._state = "normal"
+        self._pressed = False
+        self._photo: ImageTk.PhotoImage | None = None
+        self._remeasure()
+        self.bind("<Configure>", lambda _e: self._draw())
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
+
+    def _remeasure(self) -> None:
+        tw = self._font.measure(self._text)
+        lh = self._font.metrics("linespace")
+        tk.Canvas.configure(self, width=tw + 2 * self._padx, height=lh + 2 * self._pady)
+        self._draw()
+
+    def set_surface(self, color: str) -> None:
+        self._surface = color
+        tk.Canvas.configure(self, bg=color)
+
+    def configure(self, cnf=None, **kw):
+        if cnf:
+            kw.update(cnf)
+        remeasure = redraw = False
+        for key in list(kw):
+            val = kw[key]
+            if key == "text":
+                self._text, remeasure = val, True
+            elif key == "bg":
+                self._fill, redraw = val, True
+            elif key == "fg":
+                self._fg, redraw = val, True
+            elif key == "state":
+                self._state, redraw = val, True
+            elif key == "command":
+                self._command = val
+            elif key == "padx":
+                self._padx, remeasure = int(val), True
+            elif key == "pady":
+                self._pady, remeasure = int(val), True
+            elif key in ("activebackground", "activeforeground"):
+                pass
+            else:
+                continue
+            kw.pop(key)
+        if kw:
+            tk.Canvas.configure(self, **kw)
+        if remeasure:
+            self._remeasure()
+        elif redraw:
+            self._draw()
+
+    config = configure
+
+    def cget(self, key: str):
+        return {"bg": self._fill, "fg": self._fg, "state": self._state, "text": self._text}.get(key) or tk.Canvas.cget(self, key)
+
+    def __getitem__(self, key: str):
+        return self.cget(key)
+
+    def _draw(self) -> None:
+        w = self.winfo_width() if self.winfo_width() > 4 else self.winfo_reqwidth()
+        h = self.winfo_height() if self.winfo_height() > 4 else self.winfo_reqheight()
+        enabled = self._state != "disabled"
+        fill, fg = hex_to_rgb(self._fill), hex_to_rgb(self._fg)
+        if not enabled:
+            surf = hex_to_rgb(self._surface)
+            fill, fg = mix_rgb(fill, surf, 0.55), mix_rgb(fg, surf, 0.45)
+        inset = 2 if (self._pressed and enabled) else 0
+        img = pill_image(w - 2 * inset, h - 2 * inset, self._radius, (*fill, 255))
+        self._photo = ImageTk.PhotoImage(img)
+        self.delete("all")
+        self.create_image(w / 2, h / 2, image=self._photo, anchor="center")
+        self.create_text(w / 2, h / 2, text=self._text, fill=rgb_to_hex(fg), font=self._font, anchor="center")
+
+    def _on_press(self, _e) -> None:
+        if self._state != "disabled":
+            self._pressed = True
+            self._draw()
+
+    def _on_release(self, e) -> None:
+        was = self._pressed
+        self._pressed = False
+        if was:
+            self._draw()
+            if 0 <= e.x <= self.winfo_width() and 0 <= e.y <= self.winfo_height() and self._command:
+                self._command()
+
+
 class SmoothHoverMixin:
     """为任意 tk.Button 提供 60fps 平滑悬停颜色渐变动画。"""
 
@@ -505,10 +821,10 @@ class SmoothHoverMixin:
 
 
 class AnimatedToggle(tk.Canvas):
-    """平滑滑动动画胶囊开关。"""
+    """锐利直角抗锯齿滑动开关（无圆角，高对比度）。"""
 
     def __init__(self, parent: tk.Widget, var: tk.BooleanVar, theme: dict[str, str], command=None, bg: str = "#141923") -> None:
-        super().__init__(parent, width=44, height=22, bg=bg, highlightthickness=0, cursor="hand2")
+        super().__init__(parent, width=44, height=22, bg=bg, highlightthickness=0, bd=0, cursor="hand2")
         self.var = var
         self.theme = theme
         self.command = command
@@ -539,27 +855,136 @@ class AnimatedToggle(tk.Canvas):
             return
         self.pos += diff * 0.35
         self._draw()
-        self.anim_id = self.after(16, lambda: self._animate_to(target))
+        self.anim_id = self.after(8, lambda: self._animate_to(target))
 
     def _draw(self) -> None:
         self.delete("all")
-        off_col = (45, 55, 72)
+        off_col = (30, 41, 59)
         on_col = hex_to_rgb(self.theme["accent"])
         track = rgb_to_hex(mix_rgb(off_col, on_col, self.pos))
-        knob = rgb_to_hex(mix_rgb((160, 174, 192), (255, 255, 255), self.pos))
-        self.create_oval(1, 1, 21, 21, fill=track, outline="")
-        self.create_oval(23, 1, 43, 21, fill=track, outline="")
-        self.create_rectangle(11, 1, 33, 21, fill=track, outline="")
-        kx = 4 + self.pos * 22
-        self.create_oval(kx, 4, kx + 14, 18, fill=knob, outline="")
+        border = rgb_to_hex(mix_rgb((71, 85, 105), on_col, self.pos))
+        knob = rgb_to_hex(mix_rgb((203, 213, 225), (255, 255, 255), self.pos))
+        self.create_rectangle(1, 1, 42, 20, fill=track, outline=border, width=1)
+        kx = int(round(4 + self.pos * 22))
+        self.create_rectangle(kx, 4, kx + 14, 17, fill=knob, outline="")
+
+
+class ModernScrollbar(tk.Canvas):
+    """细长深色直角现代滚动条（无箭头，悬停/拖动平滑高亮，兼容 yscrollcommand/yview）。"""
+
+    def __init__(self, parent: tk.Widget, command, theme_fn, bg: str = "#121722", width: int = 8) -> None:
+        super().__init__(parent, width=width, bg=bg, highlightthickness=0, bd=0, cursor="hand2")
+        self._command = command
+        self._theme_fn = theme_fn
+        self._first = 0.0
+        self._last = 1.0
+        self._hover = False
+        self._dragging = False
+        self._drag_offset = 0.0
+        self._hover_t = 0.0
+        self._anim = None
+        self.bind("<Configure>", lambda _e: self._draw())
+        self.bind("<Enter>", lambda _e: self._set_hover(True))
+        self.bind("<Leave>", lambda _e: self._set_hover(False))
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<ButtonRelease-1>", self._on_release)
+
+    def set(self, first, last) -> None:
+        self._first = max(0.0, min(1.0, float(first)))
+        self._last = max(self._first, min(1.0, float(last)))
+        self._draw()
+
+    def set_surface(self, bg: str) -> None:
+        self.configure(bg=bg)
+        self._draw()
+
+    def _set_hover(self, on: bool) -> None:
+        self._hover = on
+        self._kick_anim()
+
+    def _kick_anim(self) -> None:
+        if self._anim is None:
+            self._anim = self.after(12, self._step_anim)
+
+    def _step_anim(self) -> None:
+        self._anim = None
+        target = 1.0 if (self._hover or self._dragging) else 0.0
+        diff = target - self._hover_t
+        if abs(diff) < 0.08:
+            self._hover_t = target
+        else:
+            self._hover_t += diff * 0.35
+            self._anim = self.after(12, self._step_anim)
+        self._draw()
+
+    def _thumb_span(self) -> tuple[float, float, float]:
+        h = max(20.0, float(self.winfo_height() if self.winfo_height() > 10 else 200))
+        if self._last - self._first >= 0.999:
+            return h, 0.0, h
+        thumb_h = max(28.0, (self._last - self._first) * h)
+        travel = max(1.0, h - thumb_h)
+        y0 = (self._first / max(1e-6, 1.0 - (self._last - self._first))) * travel
+        return h, y0, min(h, y0 + thumb_h)
+
+    def _draw(self) -> None:
+        self.delete("all")
+        w = max(4, self.winfo_width() if self.winfo_width() > 2 else 8)
+        h = max(20, self.winfo_height() if self.winfo_height() > 10 else 200)
+        t = self._theme_fn()
+        track_col = rgb_to_hex(mix_rgb(hex_to_rgb(t["glass_tint"]), (10, 14, 22), 0.55))
+        self.create_rectangle(1, 0, w - 1, h, fill=track_col, outline="")
+        if self._last - self._first >= 0.999:
+            return
+        _, y0, y1 = self._thumb_span()
+        idle_rgb = (68, 80, 102)
+        active_rgb = hex_to_rgb(t["accent"])
+        thumb_col = rgb_to_hex(mix_rgb(idle_rgb, active_rgb, 0.15 + 0.85 * self._hover_t))
+        self.create_rectangle(1, int(round(y0)), w - 1, int(round(y1)), fill=thumb_col, outline="")
+
+    def _on_press(self, event) -> None:
+        if self._last - self._first >= 0.999:
+            return
+        h, y0, y1 = self._thumb_span()
+        if y0 <= event.y <= y1:
+            self._dragging = True
+            self._drag_offset = event.y - y0
+        else:
+            self._dragging = True
+            self._drag_offset = (y1 - y0) / 2.0
+            self._move_to(event.y - self._drag_offset, h, y1 - y0)
+        self._kick_anim()
+
+    def _on_drag(self, event) -> None:
+        if not self._dragging:
+            return
+        h, y0, y1 = self._thumb_span()
+        self._move_to(event.y - self._drag_offset, h, y1 - y0)
+
+    def _on_release(self, _event) -> None:
+        self._dragging = False
+        self._kick_anim()
+
+    def _move_to(self, top_y: float, h: float, thumb_h: float) -> None:
+        travel = max(1.0, h - thumb_h)
+        frac_travel = max(0.0, min(1.0, top_y / travel))
+        span = max(0.0, self._last - self._first)
+        pos = frac_travel * max(0.0, 1.0 - span)
+        if self._command:
+            self._command("moveto", f"{pos:.6f}")
 
 
 class LauncherApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("1280x720")
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+        wx = max(0, (sw - 1280) // 2)
+        wy = max(0, (sh - 720) // 2)
+        self.geometry(f"1280x720+{wx}+{wy}")
         self.minsize(1024, 576)
+        self.overrideredirect(True)
         self.configure(bg="#0B0E14")
         ico_file = resolve_asset(LOGO_ICO, "vividia_logo.ico")
         png_file = resolve_asset(LOGO_PNG, "vividia_logo.png")
@@ -569,9 +994,12 @@ class LauncherApp(tk.Tk):
             except Exception:
                 pass
         self._logo_photo: ImageTk.PhotoImage | None = None
+        self._logo_pil: Image.Image | None = None
         if png_file.is_file():
             try:
-                lim = Image.open(png_file).convert("RGBA").resize((30, 30), Image.Resampling.LANCZOS)
+                raw_logo = Image.open(png_file).convert("RGBA")
+                self._logo_pil = raw_logo.resize((256, 256), Image.Resampling.LANCZOS)
+                lim = raw_logo.resize((30, 30), Image.Resampling.LANCZOS)
                 self._logo_photo = ImageTk.PhotoImage(lim)
             except Exception:
                 pass
@@ -591,6 +1019,8 @@ class LauncherApp(tk.Tk):
 
         self._raw_bg: Image.Image | None = None
         self._fitted_bg: Image.Image | None = None
+        self._baked_bg: Image.Image | None = None
+        self._baked_src: Image.Image | None = None
         self._fitted_size = (0, 0)
         self._prev_bg: Image.Image | None = None
         self._bg_photo: ImageTk.PhotoImage | None = None
@@ -600,22 +1030,355 @@ class LauncherApp(tk.Tk):
         self._launch_hover = False
         self._launch_hover_t = 0.0
         self._tab_slide = 0.0
+        self._tab_slide_start = 0.0
+        self._tab_slide_dist = 0.0
+        self._tab_slide_dur = 0.24
+        self._tab_slide_gen = 0
         self._card_items: list[tuple[int, int, int]] = []
         self._disclaimer_active = False
         self._disclaimer_panel: tk.Frame | None = None
         self._win_size = (0, 0)
         self._thumb_photos: list[ImageTk.PhotoImage] = []
+        self._thumb_pil_cache: dict[Path, Image.Image] = {}
+        self._thumb_labels: dict[Path, tk.Label] = {}
+        self._thumb_preloading = False
+        self._wp_cells: dict[Path, tuple[tk.Frame, tk.Label | None]] = {}
+        self._panel_glass_photos: dict[tk.Widget, ImageTk.PhotoImage] = {}
+        self._panel_glass_labels: dict[tk.Widget, tk.Label] = {}
+        self._hw_info: tuple[str, str, str] | None = None
         self._toggles: list[AnimatedToggle] = []
+        self._wp_grid_populated = False
 
+        # 极简 60 FPS VIvidia Logo 开屏动画：无文字/进度条/圆环，预烘焙帧零卡顿
+        self._splash_canvas: tk.Canvas | None = tk.Canvas(self, bg="#0B0E14", highlightthickness=0, bd=0)
+        self._splash_canvas.place(relx=0.0, rely=0.0, relwidth=1.0, relheight=1.0)
+        self._splash_start = time.perf_counter()
+        self._splash_ready = False
+        self._splash_shell_ready = False
+        self._splash_bg_ready = False
+        self._splash_bg_result: tuple[
+            Image.Image | None,
+            dict[str, str] | None,
+            Image.Image | None,
+            list[Image.Image] | None,
+        ] = (None, None, None, None)
+        self._splash_skip = False
+        self._splash_outro_start: float | None = None
+        self._splash_done = False
+        self._splash_frames = 0
+        self._splash_bg_fade_photos: list[ImageTk.PhotoImage] = []
+        (
+            self._splash_enter_photos,
+            self._splash_sheen_photos,
+            self._splash_outro_logo_photos,
+        ) = self._build_splash_assets()
+        self._splash_bg_item = self._splash_canvas.create_image(0, 0, anchor="nw")
+        self._splash_logo_item = self._splash_canvas.create_image(
+            640,
+            360,
+            image=self._splash_enter_photos[0],
+            anchor="center",
+        )
+        self._splash_last_bg_idx = -1
+        self._splash_last_logo_photo: ImageTk.PhotoImage | None = self._splash_enter_photos[0]
+
+        self.update_idletasks()
+        self._enable_appwindow_taskbar()
+        self._preload_wallpaper_async()
+        self.after(10, self._init_shell_under_splash)
+        self._start_splash()
+
+    def _enable_appwindow_taskbar(self) -> None:
+        try:
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetParent(self.winfo_id()) or self.winfo_id()
+            gwl_exstyle = -20
+            ws_ex_appwindow = 0x00040000
+            ws_ex_toolwindow = 0x00000080
+            style = user32.GetWindowLongW(hwnd, gwl_exstyle)
+            style = (style & ~ws_ex_toolwindow) | ws_ex_appwindow
+            user32.SetWindowLongW(hwnd, gwl_exstyle, style)
+            try:
+                pref = ctypes.c_int(1)  # DWMWCP_DONOTROUND：Win11 锐利直角
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), ctypes.sizeof(pref))
+            except Exception:
+                pass
+            self.withdraw()
+            self.after(10, self.deiconify)
+        except Exception:
+            pass
+
+    def _minimize_window(self) -> None:
+        try:
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetParent(self.winfo_id()) or self.winfo_id()
+            user32.ShowWindow(hwnd, 6)
+        except Exception:
+            self.iconify()
+
+    def _start_drag(self, event) -> None:
+        current = self.canvas.find_withtag("current")
+        on_button = bool(current) and "barbtn" in self.canvas.gettags(current[0])
+        if event.y <= 64 and not on_button:
+            self._drag_origin = (event.x_root - self.winfo_x(), event.y_root - self.winfo_y())
+        else:
+            self._drag_origin = None
+
+    def _on_drag(self, event) -> None:
+        origin = getattr(self, "_drag_origin", None)
+        if origin is not None:
+            nx = event.x_root - origin[0]
+            ny = event.y_root - origin[1]
+            self.geometry(f"+{nx}+{ny}")
+
+    def _build_splash_assets(
+        self,
+    ) -> tuple[list[ImageTk.PhotoImage], list[ImageTk.PhotoImage], list[ImageTk.PhotoImage]]:
+        size = 220
+        glow = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        gd = ImageDraw.Draw(glow)
+        gd.ellipse((18, 36, 134, 174), fill=(255, 90, 168, 72))
+        gd.ellipse((54, 24, 166, 172), fill=(155, 92, 255, 64))
+        gd.ellipse((86, 36, 202, 174), fill=(62, 198, 255, 72))
+        glow = glow.filter(ImageFilter.GaussianBlur(28))
+
+        if self._logo_pil is not None:
+            logo_base = self._logo_pil.resize((136, 136), Image.Resampling.LANCZOS)
+        else:
+            logo_base = Image.new("RGBA", (136, 136), (0, 0, 0, 0))
+            ld = ImageDraw.Draw(logo_base)
+            ld.polygon([(16, 20), (44, 20), (68, 98), (92, 20), (120, 20), (80, 122), (56, 122)], fill=(155, 92, 255, 255))
+
+        enter_photos: list[ImageTk.PhotoImage] = []
+        n_enter = 24
+        for i in range(n_enter):
+            t = i / (n_enter - 1)
+            ease = 1.0 - (1.0 - t) ** 3
+            scale = 0.82 + 0.18 * ease
+            alpha_l = 0.08 + 0.92 * min(1.0, t / 0.72)
+            alpha_g = (0.12 + 0.88 * ease) * 0.85
+
+            frame = Image.new("RGBA", (size, size), (11, 14, 20, 255))
+            g = glow.copy()
+            g.putalpha(g.getchannel("A").point(lambda p, f=alpha_g: int(p * f)))
+            frame = Image.alpha_composite(frame, g)
+
+            lw = max(8, int(136 * scale))
+            lg = logo_base.resize((lw, lw), Image.Resampling.LANCZOS)
+            if alpha_l < 0.99:
+                lg.putalpha(lg.getchannel("A").point(lambda p, f=alpha_l: int(p * f)))
+            off = (size - lw) // 2
+            frame.alpha_composite(lg, (off, off))
+            enter_photos.append(ImageTk.PhotoImage(frame))
+
+        sheen_photos: list[ImageTk.PhotoImage] = []
+        n_sheen = 18
+        lw = 136
+        logo_mask = logo_base.getchannel("A")
+        zero_l = Image.new("L", (lw, lw), 0)
+        off = (size - lw) // 2
+        for i in range(n_sheen):
+            st = i / (n_sheen - 1)
+            alpha_g = 0.85 + 0.15 * math.sin(st * math.pi)
+            frame = Image.new("RGBA", (size, size), (11, 14, 20, 255))
+            g = glow.copy()
+            g.putalpha(g.getchannel("A").point(lambda p, f=alpha_g: int(p * f)))
+            frame = Image.alpha_composite(frame, g)
+
+            sheen_x = -lw * 0.55 + st * (lw * 2.1)
+            sheen_layer = Image.new("RGBA", (lw, lw), (0, 0, 0, 0))
+            sd = ImageDraw.Draw(sheen_layer)
+            bw = lw * 0.20
+            sd.polygon(
+                [
+                    (sheen_x - bw, 0),
+                    (sheen_x + bw, 0),
+                    (sheen_x - lw * 0.45 + bw, lw),
+                    (sheen_x - lw * 0.45 - bw, lw),
+                ],
+                fill=(255, 255, 255, 115),
+            )
+            clipped_a = Image.composite(sheen_layer.getchannel("A"), zero_l, logo_mask)
+            sheen_layer.putalpha(clipped_a)
+            lg = Image.alpha_composite(logo_base, sheen_layer)
+            frame.alpha_composite(lg, (off, off))
+            sheen_photos.append(ImageTk.PhotoImage(frame))
+
+        # 透明背景淡出序列：直接叠加在渐亮壁纸上，无任何矩形黑框
+        outro_photos: list[ImageTk.PhotoImage] = []
+        n_outro = 12
+        for i in range(n_outro):
+            ot = i / (n_outro - 1)
+            fade = max(0.0, 1.0 - ot) ** 1.5
+            scale = 1.0 + 0.04 * ot
+            frame = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+            if fade > 0.02:
+                lw_o = max(8, int(136 * scale))
+                lg = logo_base.resize((lw_o, lw_o), Image.Resampling.BILINEAR)
+                lg.putalpha(lg.getchannel("A").point(lambda p, f=fade: int(p * f)))
+                off_o = (size - lw_o) // 2
+                frame.alpha_composite(lg, (off_o, off_o))
+            outro_photos.append(ImageTk.PhotoImage(frame))
+
+        return enter_photos, sheen_photos, outro_photos
+
+    def _preload_wallpaper_async(self) -> None:
+        def worker() -> None:
+            wp = Path(self.cfg.get("wallpaper", "")) if self.cfg.get("wallpaper") else None
+            if not wp or not wp.is_file():
+                wp = self.wallpapers[0] if self.wallpapers else None
+            if wp and wp.is_file():
+                self.cfg["wallpaper"] = str(wp)
+                try:
+                    img = Image.open(wp).convert("RGB")
+                    theme = extract_theme_colors(img)
+                    w, h = 1280, 720
+                    sw, sh = img.size
+                    scale = max(w / sw, h / sh)
+                    nw, nh = max(1, int(sw * scale)), max(1, int(sh * scale))
+                    resized = img.resize((nw, nh), Image.Resampling.BILINEAR)
+                    left, top = max(0, (nw - w) // 2), max(0, (nh - h) // 2)
+                    fitted = ImageEnhance.Brightness(resized.crop((left, top, left + w, top + h))).enhance(0.92)
+                    dark = Image.new("RGB", (w, h), (11, 14, 20))
+                    fitted_baked = bake_topbar(fitted)
+                    fade_frames: list[Image.Image] = []
+                    n_fade = 12
+                    for i in range(n_fade):
+                        t = (i + 1) / n_fade
+                        ease = t * t * (3.0 - 2.0 * t)
+                        fade_frames.append(Image.blend(dark, fitted_baked, ease))
+                    self._splash_bg_result = (img, theme, fitted, fade_frames)
+                    self._splash_bg_ready = True
+                    return
+                except Exception:
+                    pass
+            self._splash_bg_result = (None, None, None, None)
+            self._splash_bg_ready = True
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _init_shell_under_splash(self) -> None:
         self._setup_ttk()
         self._build_shell()
-        self._load_active_wallpaper(animate=False)
         self._sync_from_cfg()
-        self._show_tab("home")
+        self.current_tab = "home"
+        self._tab_slide = 34.0
+        self._refresh_nav_styles()
+        self._render_background(relayout=True)
+        self._splash_shell_ready = True
+        self._splash_start = time.perf_counter()
+        if self._splash_canvas is not None and not self._splash_done:
+            tk.Misc.lift(self._splash_canvas)
+
+    def _apply_preloaded_wallpaper(self) -> None:
+        if self._splash_ready:
+            return
+        img, theme, fitted, fade_frames = self._splash_bg_result
+        if img is not None and theme is not None:
+            self._raw_bg = img
+            self.theme = theme
+            self._apply_theme_to_ui()
+            if fitted is not None:
+                self._fitted_bg = fitted
+                self._fitted_size = fitted.size
+            else:
+                self._fitted_size = (0, 0)
+            if fade_frames:
+                self._splash_bg_fade_photos = [ImageTk.PhotoImage(f) for f in fade_frames]
+        self._render_background(relayout=True)
+        if self._splash_canvas is not None and not self._splash_done:
+            tk.Misc.lift(self._splash_canvas)
+        self._splash_ready = True
+
+    def _start_splash(self) -> None:
+        if self._splash_canvas is None:
+            return
+        for seq in ("<Button-1>", "<Escape>", "<space>"):
+            self._splash_canvas.bind(seq, lambda _e: setattr(self, "_splash_skip", True))
+        self.bind("<Escape>", lambda _e: setattr(self, "_splash_skip", True))
+        self.after(8, self._tick_splash)
+
+    def _finish_splash(self) -> None:
+        if self._splash_done:
+            return
+        self._splash_done = True
+        self.unbind("<Escape>")
+        self._splash_bg_fade_photos.clear()
+        self._splash_enter_photos.clear()
+        self._splash_sheen_photos.clear()
+        self._splash_outro_logo_photos.clear()
+        self._splash_last_logo_photo = None
+        if self._splash_canvas is not None:
+            try:
+                self._splash_canvas.destroy()
+            except Exception:
+                pass
+            self._splash_canvas = None
+        self._start_tab_slide(distance=24.0, duration=0.26)
+        self.after(320, self._detect_hw_and_last_run_async)
+        self.after(360, self._prewarm_wallpaper_thumbs_async)
         self.after(1000, self._poll_process)
         self.after(33, self._tick_pulse)
         if not self.cfg.get("disclaimer_accepted", False):
-            self.after(120, lambda: self._show_disclaimer(required=True))
+            self.after(80, lambda: self._show_disclaimer(required=True))
+
+    def _tick_splash(self) -> None:
+        sc = self._splash_canvas
+        if sc is None or self._splash_done:
+            return
+        tk.Misc.lift(sc)
+
+        if self._splash_shell_ready and self._splash_bg_ready and not self._splash_ready:
+            self._apply_preloaded_wallpaper()
+
+        now = time.perf_counter()
+        elapsed = now - self._splash_start
+
+        if self._splash_ready and self._splash_outro_start is None:
+            if elapsed >= 0.85 or self._splash_skip:
+                self._splash_outro_start = now
+
+        outro_t = 0.0
+        if self._splash_outro_start is not None:
+            outro_t = min(1.0, (now - self._splash_outro_start) / 0.30)
+            if outro_t >= 1.0:
+                self._finish_splash()
+                return
+
+        self._render_splash_frame(elapsed, outro_t)
+        self.after(8, self._tick_splash)
+
+    def _render_splash_frame(self, elapsed: float, outro_t: float) -> None:
+        sc = self._splash_canvas
+        if sc is None or self._splash_done:
+            return
+        self._splash_frames += 1
+
+        w = sc.winfo_width() if sc.winfo_width() > 100 else 1280
+        h = sc.winfo_height() if sc.winfo_height() > 100 else 720
+        sc.coords(self._splash_logo_item, w // 2, h // 2)
+
+        if outro_t > 0.0:
+            if self._splash_bg_fade_photos:
+                b_idx = min(len(self._splash_bg_fade_photos) - 1, int(outro_t * (len(self._splash_bg_fade_photos) - 1)))
+                if b_idx != self._splash_last_bg_idx:
+                    self._splash_last_bg_idx = b_idx
+                    sc.itemconfigure(self._splash_bg_item, image=self._splash_bg_fade_photos[b_idx])
+            lt = min(1.0, outro_t / 0.65)
+            l_idx = min(len(self._splash_outro_logo_photos) - 1, int(lt * (len(self._splash_outro_logo_photos) - 1)))
+            target_logo = self._splash_outro_logo_photos[l_idx]
+        elif elapsed < 0.45:
+            t = max(0.0, min(1.0, elapsed / 0.45))
+            idx = min(len(self._splash_enter_photos) - 1, int(t * (len(self._splash_enter_photos) - 1)))
+            target_logo = self._splash_enter_photos[idx]
+        else:
+            st = max(0.0, min(1.0, (elapsed - 0.45) / 0.40))
+            idx = min(len(self._splash_sheen_photos) - 1, int(st * (len(self._splash_sheen_photos) - 1)))
+            target_logo = self._splash_sheen_photos[idx]
+
+        if target_logo is not self._splash_last_logo_photo:
+            self._splash_last_logo_photo = target_logo
+            sc.itemconfigure(self._splash_logo_item, image=target_logo)
 
     def _load_config(self) -> dict:
         cfg = dict(DEFAULT_CONFIG)
@@ -676,60 +1439,34 @@ class LauncherApp(tk.Tk):
         self.canvas = tk.Canvas(self, bg="#0B0E14", highlightthickness=0, bd=0)
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", self._on_resize)
+        self.canvas.bind("<ButtonPress-1>", self._start_drag)
+        self.canvas.bind("<B1-Motion>", self._on_drag)
 
-        # 悬浮顶栏控件 (创建一次，布局在 _layout_canvas)
-        self.nav_buttons: dict[str, tk.Button] = {}
+        # 悬浮顶栏：画布内抗锯齿胶囊按钮 + 滑动高亮指示器（创建一次，布局在 _layout_topbar）
+        self._nav_item = self.canvas.create_image(-300, -300, anchor="center")
+        self._nav_photo: ImageTk.PhotoImage | None = None
+        self._nav_ind: tuple[float, float] | None = None
+        self._nav_anim: tuple[float, tuple[float, float], tuple[float, float]] | None = None
+        self._nav_gen = 0
+        self.nav_buttons: dict[str, BarButton] = {}
         for key, label_key in [("home", "nav_home"), ("settings", "nav_settings"), ("wallpapers", "nav_wallpapers"), ("tools", "nav_tools")]:
-            b = tk.Button(
-                self.canvas,
-                text=self._t(label_key),
-                command=lambda k=key: self._show_tab(k),
-                relief="flat",
-                bd=0,
-                cursor="hand2",
-                font=("Microsoft YaHei UI", 10, "bold"),
-                padx=12,
-                pady=6,
+            self.nav_buttons[key] = BarButton(
+                self, f"nav_{key}", self._t(label_key).strip(), lambda k=key: self._show_tab(k),
+                ("Microsoft YaHei UI", 10, "bold"), kind="nav", padx=18,
             )
-            SmoothHoverMixin.attach(
-                b,
-                lambda k=key: self.theme["accent"] if k == self.current_tab else self.theme["glass_tint"],
-                lambda k=key: self.theme["accent_hover"] if k == self.current_tab else self.theme["accent_dark"],
-            )
-            self.nav_buttons[key] = b
-
-        self.next_wp_btn = tk.Button(
-            self.canvas,
-            text=self._t("next_wp"),
-            command=self._next_wallpaper,
-            relief="flat",
-            bd=0,
-            cursor="hand2",
-            font=("Microsoft YaHei UI", 9),
-            padx=10,
-            pady=5,
-        )
-        SmoothHoverMixin.attach(self.next_wp_btn, lambda: self.theme["glass_tint"], lambda: self.theme["accent_dark"])
-
-        self.lang_btn = tk.Button(
-            self.canvas,
-            text=self._t("lang_btn"),
-            command=self._toggle_language,
-            relief="flat",
-            bd=0,
-            cursor="hand2",
-            font=("Microsoft YaHei UI", 9, "bold"),
-            padx=10,
-            pady=5,
-        )
-        SmoothHoverMixin.attach(self.lang_btn, lambda: self.theme["glass_tint"], lambda: self.theme["accent_dark"])
+        self.next_wp_btn = BarButton(self, "next_wp", self._t("next_wp"), self._next_wallpaper, ("Microsoft YaHei UI", 9), kind="ghost", padx=14)
+        self.lang_btn = BarButton(self, "lang", self._t("lang_btn"), self._toggle_language, ("Microsoft YaHei UI", 9, "bold"), kind="ghost", padx=14)
+        self.min_btn = BarButton(self, "min", "", self._minimize_window, ("Microsoft YaHei UI", 9), kind="ghost", icon="min")
+        self.close_btn = BarButton(self, "close", "", self.destroy, ("Microsoft YaHei UI", 9), kind="close", icon="close")
+        self._bar_buttons = [*self.nav_buttons.values(), self.next_wp_btn, self.lang_btn, self.min_btn, self.close_btn]
+        self.canvas.tag_raise("barbtn")
 
         # 各页容器 Frame：自带像素级精确边框 (highlightthickness=2)，绝不错位
-        self.home_left = tk.Frame(self.canvas, bg=self.theme["glass_tint"], padx=18, pady=16, highlightthickness=2, highlightbackground=self.theme["border"])
-        self.home_right = tk.Frame(self.canvas, bg=self.theme["glass_tint"], padx=18, pady=14, highlightthickness=2, highlightbackground=self.theme["border"])
-        self.settings_panel = tk.Frame(self.canvas, bg=self.theme["glass_tint"], padx=22, pady=18, highlightthickness=2, highlightbackground=self.theme["border"])
-        self.wp_panel = tk.Frame(self.canvas, bg=self.theme["glass_tint"], padx=20, pady=16, highlightthickness=2, highlightbackground=self.theme["border"])
-        self.tools_panel = tk.Frame(self.canvas, bg=self.theme["glass_tint"], padx=22, pady=18, highlightthickness=2, highlightbackground=self.theme["border"])
+        self.home_left = tk.Frame(self.canvas, bg=self.theme["glass_tint"], padx=18, pady=16, highlightthickness=1, highlightbackground=self.theme["border"])
+        self.home_right = tk.Frame(self.canvas, bg=self.theme["glass_tint"], padx=18, pady=14, highlightthickness=1, highlightbackground=self.theme["border"])
+        self.settings_panel = tk.Frame(self.canvas, bg=self.theme["glass_tint"], padx=22, pady=18, highlightthickness=1, highlightbackground=self.theme["border"])
+        self.wp_panel = tk.Frame(self.canvas, bg=self.theme["glass_tint"], padx=20, pady=16, highlightthickness=1, highlightbackground=self.theme["border"])
+        self.tools_panel = tk.Frame(self.canvas, bg=self.theme["glass_tint"], padx=22, pady=18, highlightthickness=1, highlightbackground=self.theme["border"])
 
         self._build_home_widgets()
         self._build_settings_widgets()
@@ -763,16 +1500,15 @@ class LauncherApp(tk.Tk):
         self.home_preset_btns: dict[str, tk.Button] = {}
         preset_labels = self._t("presets")
         for idx, (name, _, _) in enumerate(PRESETS):
-            b = tk.Button(
+            b = PillButton(
                 self.preset_row,
                 text=preset_labels[idx],
                 command=lambda n=name: self._apply_preset(n),
-                relief="flat",
-                bd=0,
-                cursor="hand2",
                 font=("Microsoft YaHei UI", 9, "bold"),
-                padx=10,
-                pady=5,
+                radius=0,
+                padx=12,
+                pady=6,
+                surface=t["glass_tint"],
             )
             b.pack(side="left", padx=(0, 6))
             SmoothHoverMixin.attach(
@@ -806,27 +1542,33 @@ class LauncherApp(tk.Tk):
         )
         self.home_scale_lbl.pack(fill="x", pady=(8, 0))
 
+        self.home_hw_var = tk.StringVar(value=self._format_hw_summary())
+        self.home_hw_lbl = tk.Label(
+            self.home_left,
+            textvariable=self.home_hw_var,
+            bg=t["glass_tint"],
+            fg="#94A3B8",
+            font=("Microsoft YaHei UI", 8),
+            anchor="w",
+        )
+        self.home_hw_lbl.pack(fill="x", pady=(6, 0))
+
         # 右下主启动卡片
-        self.launch_btn = tk.Button(
+        self.launch_btn = PillButton(
             self.home_right,
             text=self._t("launch"),
             command=self._launch,
             bg=t["accent"],
             fg=t["accent_fg"],
-            activebackground=t["accent_hover"],
-            activeforeground=t["accent_fg"],
-            relief="flat",
-            bd=0,
-            cursor="hand2",
             font=("Microsoft YaHei UI", 14, "bold"),
+            radius=0,
             padx=34,
-            pady=12,
+            pady=13,
+            surface=t["glass_tint"],
         )
         self.launch_btn.pack(fill="x")
         self.launch_btn.bind("<Enter>", lambda _e: setattr(self, "_launch_hover", True))
         self.launch_btn.bind("<Leave>", lambda _e: setattr(self, "_launch_hover", False))
-        self.launch_btn.bind("<ButtonPress-1>", lambda _e: self.launch_btn.configure(pady=13, padx=32) if str(self.launch_btn["state"]) != "disabled" else None)
-        self.launch_btn.bind("<ButtonRelease-1>", lambda _e: self.launch_btn.configure(pady=12, padx=34) if str(self.launch_btn["state"]) != "disabled" else None)
 
         self.home_status_var = tk.StringVar(value=self._t("home_hint"))
         self.home_status_lbl = tk.Label(
@@ -851,7 +1593,9 @@ class LauncherApp(tk.Tk):
         for r, (lbl, var, cb) in enumerate([(self._t("victory_exe"), self.victory_var, self._browse_victory), (self._t("game_exe"), self.game_var, self._browse_game)]):
             tk.Label(path_f, text=lbl, bg=t["glass_tint"], fg="#CBD5E1", font=("Microsoft YaHei UI", 9)).grid(row=r, column=0, sticky="w", pady=4, padx=(0, 10))
             tk.Entry(path_f, textvariable=var, bg="#0E131B", fg="#F8FAFC", insertbackground="#FFFFFF", relief="flat", highlightthickness=1, highlightbackground=t["border"], font=("Consolas", 9)).grid(row=r, column=1, sticky="ew", pady=4, ipady=4)
-            tk.Button(path_f, text=self._t("browse"), command=cb, bg="#1E293B", fg="#F8FAFC", relief="flat", bd=0, cursor="hand2", padx=10, pady=4).grid(row=r, column=2, padx=(8, 0), pady=4)
+            browse_btn = PillButton(path_f, text=self._t("browse"), command=cb, bg="#1E293B", fg="#F8FAFC", font=("Microsoft YaHei UI", 9), radius=0, padx=12, pady=5, surface=t["glass_tint"])
+            browse_btn.grid(row=r, column=2, padx=(8, 0), pady=4)
+            SmoothHoverMixin.attach(browse_btn, lambda: "#1E293B", lambda: self.theme["accent_dark"])
 
         grid = tk.Frame(self.settings_panel, bg=t["glass_tint"])
         grid.pack(fill="x", pady=(4, 8))
@@ -917,49 +1661,191 @@ class LauncherApp(tk.Tk):
         tk.Label(head, text=self._t("wp_title"), bg=t["glass_tint"], fg="#FFFFFF", font=("Microsoft YaHei UI", 13, "bold")).pack(side="left")
         self.wp_theme_badge = tk.Label(head, text=self._t("wp_badge"), bg=t["accent"], fg=t["accent_fg"], font=("Microsoft YaHei UI", 9, "bold"), padx=8, pady=3)
         self.wp_theme_badge.pack(side="right", padx=(8, 0))
-        tk.Button(head, text=self._t("wp_add"), command=self._add_custom_wallpaper, bg="#1E293B", fg="#FFFFFF", relief="flat", bd=0, cursor="hand2", font=("Microsoft YaHei UI", 9), padx=12, pady=4).pack(side="right")
+        wp_add_btn = PillButton(head, text=self._t("wp_add"), command=self._add_custom_wallpaper, bg="#1E293B", fg="#FFFFFF", font=("Microsoft YaHei UI", 9), radius=0, padx=12, pady=5, surface=t["glass_tint"])
+        wp_add_btn.pack(side="right")
+        SmoothHoverMixin.attach(wp_add_btn, lambda: "#1E293B", lambda: self.theme["accent_dark"])
 
         # 可滚动缩略图容器
         wrap = tk.Frame(self.wp_panel, bg=t["glass_tint"])
         wrap.pack(fill="both", expand=True)
         self.wp_scroll = tk.Canvas(wrap, bg=t["glass_tint"], highlightthickness=0, bd=0, height=380)
-        sb = ttk.Scrollbar(wrap, orient="vertical", command=self.wp_scroll.yview)
+        sb = ModernScrollbar(wrap, command=self.wp_scroll.yview, theme_fn=lambda: self.theme, bg=t["glass_tint"], width=8)
         self.wp_grid = tk.Frame(self.wp_scroll, bg=t["glass_tint"])
         self.wp_grid.bind("<Configure>", lambda _e: self.wp_scroll.configure(scrollregion=self.wp_scroll.bbox("all")))
         self.wp_scroll.create_window((0, 0), window=self.wp_grid, anchor="nw")
         self.wp_scroll.configure(yscrollcommand=sb.set)
         self.wp_scroll.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-        self.wp_scroll.bind("<MouseWheel>", lambda e: self.wp_scroll.yview_scroll(int(-1 * (e.delta / 120)), "units"))
-        self._populate_wallpaper_grid()
+        sb.pack(side="right", fill="y", padx=(8, 0))
+        self._on_wp_wheel = lambda e: self.wp_scroll.yview_scroll(int(-1 * (e.delta / 120)), "units")
+        self.wp_scroll.bind("<MouseWheel>", self._on_wp_wheel)
+        self.wp_grid.bind("<MouseWheel>", self._on_wp_wheel)
+        self._wp_grid_populated = False
+
+    def _detect_hw_and_last_run_async(self) -> None:
+        def worker() -> None:
+            import re
+            logs_dir = VICTORY_HOME / "logs"
+            gpu = ""
+            fps_txt = ""
+            vram_txt = ""
+            try:
+                if logs_dir.is_dir():
+                    logs = sorted(logs_dir.glob("victory-play-*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+                    if logs:
+                        lp = logs[0]
+                        size = lp.stat().st_size
+                        with lp.open("rb") as f:
+                            head = f.read(min(size, 12288)).decode("utf-8", errors="ignore")
+                            if size > 32768:
+                                f.seek(size - 32768)
+                            tail = f.read().decode("utf-8", errors="ignore")
+                        m_gpu = re.search(r'adapter="([^"]+)"', head)
+                        if m_gpu:
+                            gpu = m_gpu.group(1).replace("NVIDIA GeForce ", "").strip()
+                        fps_matches = re.findall(r"(\d+\.\d+)\s+fps,", tail)
+                        if fps_matches:
+                            vals = [float(x) for x in fps_matches[-8:] if float(x) > 5.0]
+                            if vals:
+                                avg_fps = sum(vals) / len(vals)
+                                fg_on = "VICTORY_FRAMEGEN=1" in head
+                                if fg_on:
+                                    fps_txt = f"{avg_fps:.1f} FPS (2x FG ~{avg_fps * 2:.0f})"
+                                else:
+                                    fps_txt = f"{avg_fps:.1f} FPS"
+                        m_vram = re.findall(r"the card's own in use (\d+) MB", tail)
+                        if m_vram:
+                            vram_gb = int(m_vram[-1]) / 1024.0
+                            vram_txt = f"{vram_gb:.1f} GB"
+            except Exception:
+                pass
+            self._hw_info = (gpu, fps_txt, vram_txt)
+            self.after(0, self._refresh_hw_label)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _format_hw_summary(self) -> str:
+        info = getattr(self, "_hw_info", None)
+        if not info or not any(info):
+            return self._t("hw_ready")
+        gpu, fps_txt, vram_txt = info
+        lang = self.cfg.get("lang", "zh")
+        parts: list[str] = []
+        if gpu:
+            parts.append(gpu)
+        if fps_txt:
+            parts.append(("上局 " if lang == "zh" else "Last ") + fps_txt)
+        if vram_txt:
+            parts.append(("显存 " if lang == "zh" else "VRAM ") + vram_txt)
+        return " · ".join(parts) if parts else self._t("hw_ready")
+
+    def _refresh_hw_label(self) -> None:
+        if hasattr(self, "home_hw_var"):
+            self.home_hw_var.set(self._format_hw_summary())
+
+    def _prewarm_wallpaper_thumbs_async(self) -> None:
+        if self._thumb_preloading:
+            return
+        self._thumb_preloading = True
+        paths = list(self.wallpapers or list_wallpapers())
+
+        def worker() -> None:
+            try:
+                for p in paths:
+                    if p in self._thumb_pil_cache:
+                        continue
+                    try:
+                        im = Image.open(p).convert("RGB")
+                        im.thumbnail((176, 99), Image.Resampling.BILINEAR)
+                        self._thumb_pil_cache[p] = im
+                        if self._thumb_labels:
+                            self.after(0, lambda path=p, image=im: self._apply_thumb(path, image))
+                    except Exception:
+                        pass
+            finally:
+                self._thumb_preloading = False
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_thumb(self, path: Path, im: Image.Image) -> None:
+        lbl = self._thumb_labels.pop(path, None)
+        if lbl is None or not lbl.winfo_exists():
+            return
+        ph = ImageTk.PhotoImage(im)
+        self._thumb_photos.append(ph)
+        lbl.configure(image=ph, text="", width=0, height=0)
+
+    def _is_active_wallpaper(self, path: Path) -> bool:
+        cur = self.cfg.get("wallpaper", "")
+        if not cur:
+            return False
+        try:
+            return Path(cur).resolve() == path.resolve()
+        except Exception:
+            return str(cur) == str(path)
+
+    def _refresh_wallpaper_selection(self) -> None:
+        t = self.theme
+        for path, (cell, badge) in list(self._wp_cells.items()):
+            if not cell.winfo_exists():
+                continue
+            active = self._is_active_wallpaper(path)
+            cell.configure(bg=t["accent"] if active else t["border"])
+            if badge is not None and badge.winfo_exists():
+                if active:
+                    badge.configure(text=self._t("wp_active"), bg=t["accent"], fg=t["accent_fg"])
+                    badge.place(relx=1.0, rely=0.0, x=-4, y=4, anchor="ne")
+                else:
+                    badge.place_forget()
 
     def _populate_wallpaper_grid(self) -> None:
         for w in self.wp_grid.winfo_children():
             w.destroy()
         self._thumb_photos.clear()
+        self._thumb_labels.clear()
+        self._wp_cells.clear()
         self.wallpapers = list_wallpapers()
         cols = 4
+        missing = False
         for idx, p in enumerate(self.wallpapers):
             r, c = divmod(idx, cols)
-            cell = tk.Frame(self.wp_grid, bg=self.theme["border"], padx=1, pady=1, cursor="hand2")
-            cell.grid(row=r, column=c, padx=6, pady=6)
+            active = self._is_active_wallpaper(p)
+            cell = tk.Frame(self.wp_grid, bg=self.theme["accent"] if active else self.theme["border"], padx=2, pady=2, cursor="hand2")
+            cell.grid(row=r, column=c, padx=5, pady=5)
             inner = tk.Frame(cell, bg="#0E131B", padx=4, pady=4, cursor="hand2")
             inner.pack()
-            try:
-                im = Image.open(p).convert("RGB")
-                im.thumbnail((176, 99), Image.Resampling.LANCZOS)
-                ph = ImageTk.PhotoImage(im)
+            cached = self._thumb_pil_cache.get(p)
+            if cached is not None:
+                ph = ImageTk.PhotoImage(cached)
                 self._thumb_photos.append(ph)
                 lbl = tk.Label(inner, image=ph, bg="#0E131B", cursor="hand2")
                 lbl.pack()
-            except Exception:
-                lbl = tk.Label(inner, text=p.stem[:14], width=22, height=6, bg="#0E131B", fg="#94A3B8")
+            else:
+                missing = True
+                lbl = tk.Label(inner, text="...", width=22, height=6, bg="#0E131B", fg="#64748B", cursor="hand2")
                 lbl.pack()
+                self._thumb_labels[p] = lbl
+            badge = tk.Label(
+                inner,
+                text=self._t("wp_active"),
+                bg=self.theme["accent"],
+                fg=self.theme["accent_fg"],
+                font=("Microsoft YaHei UI", 7, "bold"),
+                padx=5,
+                pady=1,
+            )
+            if active:
+                badge.place(relx=1.0, rely=0.0, x=-4, y=4, anchor="ne")
             short = p.stem.replace("_landscape", "").replace("_", " ")
             txt = tk.Label(inner, text=short[:22], bg="#0E131B", fg="#CBD5E1", font=("Microsoft YaHei UI", 8), cursor="hand2")
             txt.pack(pady=(3, 0))
-            for w in (cell, inner, lbl, txt):
+            self._wp_cells[p] = (cell, badge)
+            for w in (cell, inner, lbl, txt, badge):
                 w.bind("<Button-1>", lambda *_args, path=p: self._select_wallpaper(path))
+                w.bind("<MouseWheel>", self._on_wp_wheel)
+            cell.bind("<Enter>", lambda _e, path=p, cl=cell: cl.configure(bg=self.theme["accent_hover"]) if not self._is_active_wallpaper(path) else None)
+            cell.bind("<Leave>", lambda _e, path=p, cl=cell: cl.configure(bg=self.theme["accent"] if self._is_active_wallpaper(path) else self.theme["border"]))
+        if missing:
+            self._prewarm_wallpaper_thumbs_async()
 
     def _build_tools_widgets(self) -> None:
         t = self.theme
@@ -974,7 +1860,7 @@ class LauncherApp(tk.Tk):
             (self._t("btn_save"), self._save_clicked),
             (self._t("btn_disclaimer"), lambda: self._show_disclaimer(required=False)),
         ]:
-            tb = tk.Button(row, text=txt, command=cb, bg="#1E293B", fg="#F8FAFC", relief="flat", bd=0, cursor="hand2", font=("Microsoft YaHei UI", 9, "bold"), padx=14, pady=8)
+            tb = PillButton(row, text=txt, command=cb, bg="#1E293B", fg="#F8FAFC", font=("Microsoft YaHei UI", 9, "bold"), radius=0, padx=14, pady=8, surface=t["glass_tint"])
             tb.pack(side="left", padx=(0, 8))
             SmoothHoverMixin.attach(tb, lambda: "#1E293B", lambda: self.theme["accent_dark"])
 
@@ -1025,8 +1911,8 @@ class LauncherApp(tk.Tk):
     def _apply_theme_to_ui(self) -> None:
         t = self.theme
         self._apply_ttk_theme()
-        self.next_wp_btn.configure(bg=t["glass_tint"], fg="#E2E8F0", activebackground=t["accent_dark"])
-        self.lang_btn.configure(bg=t["glass_tint"], fg="#E2E8F0", activebackground=t["accent_dark"])
+        if hasattr(self, "nav_buttons"):
+            self._restyle_topbar()
         if self._disclaimer_active and self._disclaimer_panel is not None:
             self._disclaimer_panel.configure(highlightbackground=t["border"])
             self._recolor_tree(self._disclaimer_panel, t["glass_tint"])
@@ -1040,11 +1926,21 @@ class LauncherApp(tk.Tk):
             sw.set_theme(t, t["glass_tint"])
         self._refresh_nav_styles()
         self._refresh_preset_buttons()
+        self._refresh_wallpaper_selection()
+        if hasattr(self, "canvas") and self._fitted_bg is not None:
+            w = max(200, self.canvas.winfo_width() if self.canvas.winfo_width() > 10 else 1280)
+            h = max(200, self.canvas.winfo_height() if self.canvas.winfo_height() > 10 else 720)
+            self._apply_panel_frosted_glass(w, h)
 
     def _recolor_tree(self, widget: tk.Widget, bg: str) -> None:
+        if widget in self._panel_glass_labels.values() or widget is getattr(self, "wp_grid", None):
+            return
+        if isinstance(widget, (PillButton, ModernScrollbar)):
+            widget.set_surface(bg)
+            return
         if isinstance(widget, (tk.Frame, tk.Label)):
             cur = str(widget.cget("bg"))
-            if cur not in ("#0E131B", self.theme["accent"], self.theme["accent_dark"]):
+            if cur not in ("#0E131B", self.theme["accent"], self.theme["accent_dark"], self.theme["border"]):
                 try:
                     widget.configure(bg=bg)
                 except Exception:
@@ -1071,9 +1967,12 @@ class LauncherApp(tk.Tk):
                 self._fitted_size = (w, h)
 
             if self._prev_bg is not None and self._prev_bg.size == self._fitted_bg.size and self._fade_step < 1.0:
-                shown = Image.blend(self._prev_bg, self._fitted_bg, self._fade_step)
+                shown = bake_topbar(Image.blend(self._prev_bg, self._fitted_bg, self._fade_step))
             else:
-                shown = self._fitted_bg
+                if self._baked_src is not self._fitted_bg or self._baked_bg is None:
+                    self._baked_bg = bake_topbar(self._fitted_bg)
+                    self._baked_src = self._fitted_bg
+                shown = self._baked_bg
 
             self._bg_photo = ImageTk.PhotoImage(shown)
             if self._bg_item is None:
@@ -1089,34 +1988,24 @@ class LauncherApp(tk.Tk):
         w, h = int(event.width), int(event.height)
         if (w, h) != self._win_size:
             self._win_size = (w, h)
+            if not hasattr(self, "nav_buttons"):
+                return
             self._render_background()
+            if getattr(self, "_splash_canvas", None) is not None and not getattr(self, "_splash_done", True):
+                tk.Misc.lift(self._splash_canvas)
 
     def _layout_canvas(self, w: int, h: int) -> None:
         self.canvas.delete("chrome")
         t = self.theme
-        # 顶部半透明条与左侧品牌 Logo
-        self.canvas.create_rectangle(0, 0, w, 54, fill="#0D1119", stipple="gray50", outline="", tags="chrome")
+        # 顶栏品牌（顶栏底板已烘焙进壁纸：磨砂玻璃 + 圆角 + 高光描边）
+        bar_y = 36
         if self._logo_photo is not None:
-            self.canvas.create_image(36, 27, image=self._logo_photo, anchor="center", tags="chrome")
+            self.canvas.create_image(42, bar_y, image=self._logo_photo, anchor="center", tags="chrome")
         else:
-            self.canvas.create_rectangle(20, 14, 52, 40, fill=t["accent"], outline="", tags="chrome")
-            self.canvas.create_text(36, 27, text="VI", fill=t["accent_fg"], font=("Microsoft YaHei UI", 10, "bold"), tags="chrome")
-        self.canvas.create_text(64, 27, text="VIvidia", fill="#FFFFFF", font=("Microsoft YaHei UI", 14, "bold"), anchor="w", tags="chrome")
-
-        # 动态居中导航按钮（使用 place 定位，不销毁重建，绝不闪烁或错位）
-        gap = 8
-        widths = [btn.winfo_reqwidth() for btn in self.nav_buttons.values()]
-        total_nav_w = sum(widths) + gap * (len(widths) - 1)
-        left_bound = 155
-        right_bound = w - 215
-        cur_x = max(left_bound, (left_bound + right_bound - total_nav_w) // 2)
-        for btn, bw in zip(self.nav_buttons.values(), widths):
-            btn.place(in_=self.canvas, x=cur_x + bw // 2, y=27, anchor="center")
-            cur_x += bw + gap
-
-        nwp_w = self.next_wp_btn.winfo_reqwidth()
-        self.next_wp_btn.place(in_=self.canvas, relx=1.0, x=-16, y=27, anchor="e")
-        self.lang_btn.place(in_=self.canvas, relx=1.0, x=-24 - nwp_w, y=27, anchor="e")
+            self.canvas.create_rectangle(26, bar_y - 13, 58, bar_y + 13, fill=t["accent"], outline="", tags="chrome")
+            self.canvas.create_text(42, bar_y, text="VI", fill=t["accent_fg"], font=("Microsoft YaHei UI", 10, "bold"), tags="chrome")
+        self.canvas.create_text(66, bar_y, text="VIvidia", fill="#FFFFFF", font=("Microsoft YaHei UI", 14, "bold"), anchor="w", tags="chrome")
+        self._layout_topbar(w)
 
         # 先隐藏所有卡片，再按 relx/rely 精确定位当前页卡片
         all_panels = [self.home_left, self.home_right, self.settings_panel, self.wp_panel, self.tools_panel]
@@ -1149,6 +2038,51 @@ class LauncherApp(tk.Tk):
             kw = {"in_": self.canvas, "relx": 0.5, "rely": 0.5, "y": 27 + dy, "anchor": "center", "width": min(840, max(640, w - 80))}
             self.tools_panel.place(**kw)
             self._active_places.append((self.tools_panel, kw))
+
+        self._apply_panel_frosted_glass(w, h)
+
+    def _apply_panel_frosted_glass(self, w: int, h: int) -> None:
+        """为当前显示卡片烘焙对应坐标的真毛玻璃背景（高斯模糊+局部色彩自适应+顶部折射高光）。"""
+        bg = self._fitted_bg
+        if bg is None or bg.size != (w, h):
+            return
+        t = self.theme
+        for panel, kw in getattr(self, "_active_places", []):
+            if not panel.winfo_exists():
+                continue
+            panel.update_idletasks()
+            pw = max(120, kw.get("width") or panel.winfo_reqwidth())
+            ph = max(80, panel.winfo_reqheight())
+            relx = float(kw.get("relx", 0.0))
+            rely = float(kw.get("rely", 0.0))
+            ox = int(kw.get("x", 0))
+            oy = int(kw.get("y", 0)) - (int(self._tab_slide) if panel is not self._disclaimer_panel else 0)
+            anchor = kw.get("anchor", "nw")
+            ax = int(relx * w + ox)
+            ay = int(rely * h + oy)
+            if anchor == "center":
+                px, py = ax - pw // 2, ay - ph // 2
+            elif anchor == "sw":
+                px, py = ax, ay - ph
+            elif anchor == "se":
+                px, py = ax - pw, ay - ph
+            else:
+                px, py = ax, ay
+            frosted, local_tint = bake_frosted_crop(bg, px, py, pw, ph, t["glass_tint"])
+            photo = ImageTk.PhotoImage(frosted)
+            self._panel_glass_photos[panel] = photo
+            lbl = self._panel_glass_labels.get(panel)
+            if lbl is None or not lbl.winfo_exists():
+                lbl = tk.Label(panel, image=photo, bd=0, highlightthickness=0)
+                self._panel_glass_labels[panel] = lbl
+            else:
+                lbl.configure(image=photo)
+            pad_x = int(panel.cget("padx") or 0)
+            pad_y = int(panel.cget("pady") or 0)
+            lbl.place(x=-pad_x, y=-pad_y, width=pw, height=ph)
+            lbl.lower()
+            panel.configure(bg=local_tint)
+            self._recolor_tree(panel, local_tint)
 
     def _t(self, key: str) -> str:
         lang = self.cfg.get("lang", "zh")
@@ -1280,7 +2214,7 @@ class LauncherApp(tk.Tk):
             bd=10,
             highlightthickness=0,
         )
-        sb = ttk.Scrollbar(inner, orient="vertical", command=txt.yview)
+        sb = ModernScrollbar(inner, command=txt.yview, theme_fn=lambda: self.theme, bg="#0E131B", width=8)
 
         def unlock_if_bottom(*_args) -> None:
             if not required or not txt.winfo_exists():
@@ -1322,7 +2256,7 @@ class LauncherApp(tk.Tk):
     def _rebuild_panels_for_language(self) -> None:
         t = self.theme
         for k, key in [("home", "nav_home"), ("settings", "nav_settings"), ("wallpapers", "nav_wallpapers"), ("tools", "nav_tools")]:
-            self.nav_buttons[k].configure(text=self._t(key))
+            self.nav_buttons[k].configure(text=self._t(key).strip())
         self.next_wp_btn.configure(text=self._t("next_wp"))
         self.lang_btn.configure(text=self._t("lang_btn"))
 
@@ -1330,6 +2264,8 @@ class LauncherApp(tk.Tk):
         for panel in (self.home_left, self.home_right, self.settings_panel, self.wp_panel, self.tools_panel):
             for ch in panel.winfo_children():
                 ch.destroy()
+        self._panel_glass_labels.clear()
+        self._panel_glass_photos.clear()
         self._build_home_widgets()
         self._build_settings_widgets()
         self._build_wallpapers_widgets()
@@ -1340,35 +2276,132 @@ class LauncherApp(tk.Tk):
             self._disclaimer_panel.configure(highlightbackground=t["border"])
             self._recolor_tree(self._disclaimer_panel, t["glass_tint"])
         self._render_background(relayout=True)
+        if self.current_tab == "wallpapers":
+            self._populate_wallpaper_grid()
+            self._wp_grid_populated = True
+        self._refresh_hw_label()
 
     def _show_tab(self, tab: str) -> None:
         if self._disclaimer_active:
             return
         self.current_tab = tab
-        self._tab_slide = 14.0
+        if tab == "wallpapers" and not self._wp_grid_populated:
+            self._populate_wallpaper_grid()
+            self._wp_grid_populated = True
+        self._tab_slide = 20.0
         self._refresh_nav_styles()
         self._render_background(relayout=True)
-        self._animate_tab_slide()
+        self._start_tab_slide(distance=20.0, duration=0.22)
 
-    def _animate_tab_slide(self) -> None:
-        if self._tab_slide <= 0.5:
-            self._tab_slide = 0.0
-            for p, _ in getattr(self, "_active_places", []):
-                p.place_configure(y=-28 if self.current_tab == "home" else 27)
-            return
-        self._tab_slide *= 0.65
-        dy = int(self._tab_slide)
+    def _start_tab_slide(self, distance: float = 18.0, duration: float = 0.22) -> None:
+        self._tab_slide_gen += 1
+        self._tab_slide_dist = distance
+        self._tab_slide_dur = max(0.05, duration)
+        self._tab_slide_start = time.perf_counter()
+        self._tab_slide = distance
+        base_y = -28 if self.current_tab == "home" else 27
+        dy0 = int(round(distance))
         for p, _ in getattr(self, "_active_places", []):
-            p.place_configure(y=(-28 if self.current_tab == "home" else 27) + dy)
-        self.after(16, self._animate_tab_slide)
+            p.place_configure(y=base_y + dy0)
+        self.after(8, lambda g=self._tab_slide_gen: self._animate_tab_slide(g))
+
+    def _animate_tab_slide(self, gen: int) -> None:
+        if gen != self._tab_slide_gen:
+            return
+        t = min(1.0, (time.perf_counter() - self._tab_slide_start) / self._tab_slide_dur)
+        base_y = -28 if self.current_tab == "home" else 27
+        places = getattr(self, "_active_places", [])
+        if t >= 1.0:
+            self._tab_slide = 0.0
+            for p, _ in places:
+                p.place_configure(y=base_y)
+            return
+        ease = 1.0 - (1.0 - t) ** 3
+        dy = int(round(self._tab_slide_dist * (1.0 - ease)))
+        self._tab_slide = float(dy)
+        for p, _ in places:
+            p.place_configure(y=base_y + dy)
+        self.after(8, lambda g=gen: self._animate_tab_slide(g))
+
+    def _nav_target(self) -> tuple[float, float] | None:
+        b = self.nav_buttons.get(self.current_tab)
+        if b is None or b.w <= 0 or b.cx <= 0:
+            return None
+        return (b.cx - b.w / 2, b.cx + b.w / 2)
+
+    def _draw_nav_indicator(self) -> None:
+        if self._nav_ind is None:
+            return
+        left, right = self._nav_ind
+        t = self.theme
+        img = pill_gradient_image(max(8, int(round(right - left))), 32, 0, hex_to_rgb(t["accent"]), hex_to_rgb(t["accent_hover"]))
+        self._nav_photo = ImageTk.PhotoImage(img)
+        self.canvas.itemconfigure(self._nav_item, image=self._nav_photo)
+        self.canvas.coords(self._nav_item, (left + right) / 2, 36)
+        for b in self.nav_buttons.values():
+            bl, br = b.cx - b.w / 2, b.cx + b.w / 2
+            b.set_cover(max(0.0, min(right, br) - max(left, bl)) / max(1.0, br - bl))
+
+    def _nav_animate(self, snap: bool = False) -> None:
+        target = self._nav_target()
+        if target is None:
+            return
+        if snap or self._nav_ind is None:
+            self._nav_anim = None
+            self._nav_gen += 1
+            self._nav_ind = target
+            self._draw_nav_indicator()
+            return
+        self._nav_gen += 1
+        self._nav_anim = (time.perf_counter(), self._nav_ind, target)
+        self.after(8, lambda g=self._nav_gen: self._nav_step(g))
+
+    def _nav_step(self, gen: int) -> None:
+        if gen != self._nav_gen or self._nav_anim is None:
+            return
+        start, src, dst = self._nav_anim
+        dst = self._nav_target() or dst
+        t = min(1.0, (time.perf_counter() - start) / 0.38)
+        u = t - 1.0
+        e = 1.0 + 2.1 * u ** 3 + 1.1 * u ** 2
+        self._nav_ind = (src[0] + (dst[0] - src[0]) * e, src[1] + (dst[1] - src[1]) * e)
+        if t >= 1.0:
+            self._nav_ind = dst
+            self._nav_anim = None
+        self._draw_nav_indicator()
+        if t < 1.0:
+            self.after(8, lambda g=gen: self._nav_step(g))
+
+    def _restyle_topbar(self) -> None:
+        for b in self._bar_buttons:
+            b.render(force=True)
+        self._draw_nav_indicator()
+
+    def _layout_topbar(self, w: int) -> None:
+        bar_y = 36
+        right = w - 30
+        self.close_btn.place(right - self.close_btn.w / 2, bar_y)
+        x = right - self.close_btn.w - 8
+        self.min_btn.place(x - self.min_btn.w / 2, bar_y)
+        x -= self.min_btn.w + 16
+        self.next_wp_btn.place(x - self.next_wp_btn.w / 2, bar_y)
+        x -= self.next_wp_btn.w + 8
+        self.lang_btn.place(x - self.lang_btn.w / 2, bar_y)
+        x -= self.lang_btn.w
+        navs = list(self.nav_buttons.values())
+        gap = 6
+        total = sum(b.w for b in navs) + gap * (len(navs) - 1)
+        left_bound, right_bound = 176, x - 16
+        cur = max(left_bound, (left_bound + right_bound - total) / 2)
+        for b in navs:
+            b.place(cur + b.w / 2, bar_y)
+            cur += b.w + gap
+        if self._nav_anim is None:
+            self._nav_animate(snap=True)
 
     def _refresh_nav_styles(self) -> None:
-        t = self.theme
-        for k, b in self.nav_buttons.items():
-            if k == self.current_tab:
-                b.configure(bg=t["accent"], fg=t["accent_fg"], activebackground=t["accent_hover"])
-            else:
-                b.configure(bg=t["glass_tint"], fg="#CBD5E1", activebackground=t["accent_dark"])
+        if hasattr(self, "nav_buttons"):
+            self._nav_animate()
 
     def _refresh_preset_buttons(self) -> None:
         t = self.theme
@@ -1411,6 +2444,7 @@ class LauncherApp(tk.Tk):
         self.cfg["wallpaper"] = str(path)
         self._save_config()
         self._load_active_wallpaper(animate=True)
+        self._refresh_wallpaper_selection()
 
     def _add_custom_wallpaper(self) -> None:
         path = filedialog.askopenfilename(title="选择本地壁纸", filetypes=[("Image", "*.jpg *.jpeg *.png *.webp *.bmp"), ("All", "*.*")])
