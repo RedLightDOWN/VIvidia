@@ -33,6 +33,10 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# D3D12 Memory Allocator (`d3d12ma/`, `build.rs`).
+[build-dependencies]
+cc = "1"
+
 [dev-dependencies]
 tempfile.workspace = true
 victory-shader = { workspace = true, features = ["host"] }

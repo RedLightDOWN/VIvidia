@@ -218,6 +218,15 @@ impl Shader {
                         samplers = t.host.samplers.len(),
                         "shader: translated"
                     ),
+                    Err(e) if known::harmless(self.stage, &self.hash, e) => {
+                        tracing::debug!(
+                            stage = self.stage,
+                            hash = %self.hash,
+                            error = %e,
+                            "shader: does not translate, its pipelines' draws are dropped (known, harmless, said once)"
+                        );
+                        known::met();
+                    }
                     Err(e) => tracing::warn!(
                         stage = self.stage,
                         hash = %self.hash,
@@ -954,6 +963,7 @@ mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
+mod known;
 mod make;
 mod manifest;
 pub(crate) mod samplers;
