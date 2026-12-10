@@ -219,6 +219,7 @@ DEFAULT_CONFIG = {
     "dlss": "balanced",
     "framegen": "2",
     "fg_type": "auto",
+    "fg_backend": "streamline",
     "ray_tracing": True,
     "copy_top": True,
     "fast_warmup": False,
@@ -253,6 +254,7 @@ I18N = {
         "dlss": "DLSS 画质增强",
         "fg": "帧生成（超帧）",
         "fg_type": "超帧引擎",
+        "fg_backend": "超帧步调后端",
         "sw_autofit": "防超帧缩放（自动适配屏幕/客户区）",
         "sw_rt": "启用光线追踪（关闭可显著减少掉帧）",
         "sw_copytop": "置顶拷贝优化 (COPY_TOP)",
@@ -288,6 +290,7 @@ I18N = {
         "dlss_opts": ["平衡 Balanced（推荐）", "质量 Quality（高画质）", "性能 Performance（高帧）", "DLAA 原生抗锯齿", "关闭（原生缩放）"],
         "fg_opts": ["2x 超帧（推荐）", "3x 超帧", "4x 超帧", "5x 超帧", "6x 超帧（需支持 MVFG）", "关闭超帧"],
         "fg_type_opts": ["自动（RTX 40/50 用 DLSS）", "NVIDIA DLSS 帧生成", "AMD FSR 3 帧生成"],
+        "fg_backend_opts": ["Streamline 硬件步调（推荐）", "NGX 软步调（兼容回退）"],
     },
     "en": {
         "nav_home": "  Launch  ",
@@ -314,6 +317,7 @@ I18N = {
         "dlss": "DLSS Upscaling",
         "fg": "Frame Generation",
         "fg_type": "Frame Generator",
+        "fg_backend": "FG Pacing Backend",
         "sw_autofit": "Anti-Scaling (Auto-fit display / client area)",
         "sw_rt": "Ray Tracing (disable to reduce frame drops)",
         "sw_copytop": "Copy Top Optimization (COPY_TOP)",
@@ -349,6 +353,7 @@ I18N = {
         "dlss_opts": ["Balanced (Recommended)", "Quality (Sharper)", "Performance (Faster)", "DLAA (Native AA)", "Off (Title Scaler)"],
         "fg_opts": ["2x FG (Recommended)", "3x FG", "4x FG", "5x FG", "6x FG (MVFG)", "Off"],
         "fg_type_opts": ["Auto (DLSS on RTX 40/50)", "NVIDIA DLSS Frame Gen", "AMD FSR 3 Frame Gen"],
+        "fg_backend_opts": ["Streamline Hardware Pacing (Recommended)", "NGX Software Pacing (Fallback)"],
     },
 }
 
@@ -384,6 +389,7 @@ FPS_MAP = [("60 FPS（推荐）", "60"), ("40 FPS", "40"), ("30 FPS（原版）"
 DLSS_MAP = [("平衡 Balanced（推荐）", "balanced"), ("质量 Quality（高画质）", "quality"), ("性能 Performance（高帧）", "performance"), ("DLAA 原生抗锯齿", "dlaa"), ("关闭（原生缩放）", "off")]
 FG_MAP = [("2x 超帧（推荐）", "2"), ("3x 超帧", "3"), ("4x 超帧", "4"), ("5x 超帧", "5"), ("6x 超帧", "6"), ("关闭超帧", "off")]
 FG_TYPE_MAP = [("自动（RTX 40/50 用 DLSS）", "auto"), ("NVIDIA DLSS 帧生成", "dlss"), ("AMD FSR 3 帧生成", "fsr")]
+FG_BACKEND_MAP = [("Streamline 硬件步调（推荐）", "streamline"), ("NGX 软步调（兼容回退）", "ngx")]
 
 
 def label_for(mapping: list[tuple[str, str]], value: str) -> str:
@@ -430,7 +436,12 @@ def build_command(cfg: dict) -> list[str]:
 
     fg = cfg.get("framegen", "2")
     if fg != "off" and cfg.get("dlss", "balanced") != "off":
-        cmd.extend(["--framegen", str(fg), "--fg-type", cfg.get("fg_type", "auto")])
+        fg_type = cfg.get("fg_type", "auto")
+        cmd.extend(["--framegen", str(fg), "--fg-type", fg_type])
+        if fg_type in ("auto", "dlss"):
+            fg_backend = cfg.get("fg_backend", "streamline")
+            if fg_backend in ("streamline", "ngx"):
+                cmd.extend(["--set", f"VICTORY_FG_BACKEND={fg_backend}"])
 
     cmd.extend(["--fps", str(cfg.get("fps", "60"))])
 
@@ -854,6 +865,7 @@ class LauncherApp(tk.Tk):
         self.dlss_var = tk.StringVar()
         self.fg_var = tk.StringVar()
         self.fg_type_var = tk.StringVar()
+        self.fg_backend_var = tk.StringVar()
 
         fields = [
             (0, 0, self._t("console"), self.console_var, self._t("console_opts")),
@@ -863,6 +875,7 @@ class LauncherApp(tk.Tk):
             (2, 0, self._t("dlss"), self.dlss_var, self._t("dlss_opts")),
             (2, 1, self._t("fg"), self.fg_var, self._t("fg_opts")),
             (3, 0, self._t("fg_type"), self.fg_type_var, self._t("fg_type_opts")),
+            (3, 1, self._t("fg_backend"), self.fg_backend_var, self._t("fg_backend_opts")),
         ]
         for r, c, title, var, vals in fields:
             cell = tk.Frame(grid, bg=t["glass_tint"])
@@ -1434,6 +1447,7 @@ class LauncherApp(tk.Tk):
         self.dlss_var.set(self._map_opt_label("dlss_opts", DLSS_MAP, self.cfg.get("dlss", "balanced")))
         self.fg_var.set(self._map_opt_label("fg_opts", FG_MAP, str(self.cfg.get("framegen", "2"))))
         self.fg_type_var.set(self._map_opt_label("fg_type_opts", FG_TYPE_MAP, self.cfg.get("fg_type", "auto")))
+        self.fg_backend_var.set(self._map_opt_label("fg_backend_opts", FG_BACKEND_MAP, self.cfg.get("fg_backend", "streamline")))
         self.auto_fit_var.set(bool(self.cfg.get("auto_fit_window", True)))
         self.rt_var.set(bool(self.cfg.get("ray_tracing", True)))
         self.copy_top_var.set(bool(self.cfg.get("copy_top", True)))
@@ -1452,6 +1466,7 @@ class LauncherApp(tk.Tk):
         self.cfg["dlss"] = self._map_opt_value("dlss_opts", DLSS_MAP, self.dlss_var.get())
         self.cfg["framegen"] = self._map_opt_value("fg_opts", FG_MAP, self.fg_var.get())
         self.cfg["fg_type"] = self._map_opt_value("fg_type_opts", FG_TYPE_MAP, self.fg_type_var.get())
+        self.cfg["fg_backend"] = self._map_opt_value("fg_backend_opts", FG_BACKEND_MAP, self.fg_backend_var.get())
         self.cfg["auto_fit_window"] = self.auto_fit_var.get()
         self.cfg["ray_tracing"] = self.rt_var.get()
         self.cfg["copy_top"] = self.copy_top_var.get()

@@ -3390,8 +3390,9 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
         })
 }
 
-/// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 8;
+/// Places of a list's `held_lately` and `kept_lately`.
+const HELD_LATELY: usize = 64;
+const KEPT_LATELY: usize = 64;
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
@@ -3407,6 +3408,10 @@ pub(crate) struct HostList {
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    /// Objects the list keeps (`Deferred::kept_ids`), each at the place its raw
+    /// pointer falls on, 0 for none: [`HostList::keep`] of one of them returns
+    /// with no lock. Written and emptied with `deferred` locked.
+    kept_lately: [std::sync::atomic::AtomicUsize; KEPT_LATELY],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -3582,6 +3587,7 @@ struct Named {
     /// with none yet; and the states of the uses since that last changed,
     /// together.
     last: u32,
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     seen: u32,
     /// A command of the list writes it, or a barrier of the title's in the
     /// list takes it to a layout the title writes it in.
@@ -7954,7 +7960,8 @@ impl Host {
                 list,
                 list7,
                 deferred: Mutex::default(),
-                held_lately: Default::default(),
+                held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+                kept_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -12190,6 +12197,9 @@ impl HostList {
             for held in &self.held_lately {
                 held.store(0, Ordering::Relaxed);
             }
+            for kept in &self.kept_lately {
+                kept.store(0, Ordering::Relaxed);
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
@@ -12259,11 +12269,17 @@ impl HostList {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
             let before = std::mem::replace(&mut n.last, class);
-            if before != class {
-                n.seen = 0;
-            }
-            let new = n.seen & wanted != wanted || wanted == 0 && before != class;
-            n.seen |= wanted;
+            #[cfg(feature = "diagnostics")]
+            let new = {
+                if before != class {
+                    n.seen = 0;
+                }
+                let new = n.seen & wanted != wanted || wanted == 0 && before != class;
+                n.seen |= wanted;
+                new
+            };
+            #[cfg(not(feature = "diagnostics"))]
+            let new = false;
             n.write |= write;
             (before, new)
         };
@@ -13452,14 +13468,20 @@ impl HostList {
 
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
+        let id = object.as_raw() as usize;
+        let lately = &self.kept_lately[(id >> 4) % KEPT_LATELY];
+        if lately.load(Ordering::Relaxed) == id {
+            return;
+        }
         let mut deferred = self.deferred();
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them.
-        if deferred.kept_ids.insert(object.as_raw() as usize)
+        if deferred.kept_ids.insert(id)
             && let Ok(object) = object.cast::<windows::core::IUnknown>()
         {
             deferred.kept.push(object);
         }
+        lately.store(id, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -19497,6 +19519,7 @@ pub(crate) mod pix_test_support {
             list7,
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+            kept_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),
             named: Mutex::default(),
             entries: Mutex::default(),
