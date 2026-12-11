@@ -313,7 +313,13 @@ fn submit_cut(this: This, lists: &[This]) {
         )
     });
     let late = first > 0 && crate::host::late();
-    if late {
+    let sent = late
+        && crate::host::sendprep::execute(
+            host,
+            &lists[..first],
+            crate::queues::for_kind(queue(this).kind),
+        );
+    if late && !sent {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.

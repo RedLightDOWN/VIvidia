@@ -234,6 +234,16 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
     list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
 }
 
+pub(crate) fn has_setup_sync(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: the title passes one of our lists, closed: nothing records
+    // into it.
+    let list = unsafe { &*this.cast::<List>() };
+    list.syncs.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
 
 /// Runs `f` on the host list and draw state of the title's list `this`, if it is one of
 /// ours (its function table is ours) and has a host list: for work of the layer's that a
