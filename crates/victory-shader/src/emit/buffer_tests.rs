@@ -814,9 +814,11 @@ mod gpu {
         }
 
         fn with_float_bits<R>(bits: u32, f: impl FnOnce() -> R) -> R {
-            let prev = crate::emit::lower::set_test_host_float_bits(Some(bits));
-            let _guard = ResetFloatBits(prev);
-            f()
+            crate::emit::with_shader_opt(crate::emit::bitcode::opt::ALL, || {
+                let prev = crate::emit::lower::set_test_host_float_bits(Some(bits));
+                let _guard = ResetFloatBits(prev);
+                f()
+            })
         }
 
         const fn vop2(op: u32, vdst: u8, vsrc1: u8, src0: u16) -> u32 {

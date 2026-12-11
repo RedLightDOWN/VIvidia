@@ -1,4 +1,4 @@
-//! The host GPU: one D3D12 device, two queues (`crate::queues`: the title's
+﻿//! The host GPU: one D3D12 device, two queues (`crate::queues`: the title's
 //! graphics queue and the layer's own work on one, the title's compute
 //! queues on the other), and a window to present on.
 //!
@@ -26,6 +26,7 @@ use windows::core::{Interface, PCWSTR, w};
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 use crate::pipeline::{WindowsIdentity, set_windows_identity};
+mod sweepfree;
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -1190,7 +1191,7 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 /// (`VICTORY_HOST_RAM_FLOOR_MB`, default 768; `0` turns the gate off).
 /// Ported from Kelvaroq's 0091 host RAM floor: a run there died
 /// `E_OUTOFMEMORY` with commit still showing 1,682 MB free but only
-/// 147 MB of RAM resident — commit charge is not the resource that ran
+/// 147 MB of RAM resident 鈥?commit charge is not the resource that ran
 /// out.
 fn host_ram_floor_mb() -> u64 {
     static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -1289,6 +1290,7 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
+    crate::drivercache::start();
     crate::shadow::let_go_idle();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
@@ -1594,6 +1596,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         drop(object);
         return;
     }
+    let Some(object) = sweepfree::capture(object) else { return };
     let started = {
         let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
         let last_token = REGISTERING.load(Ordering::SeqCst) & REG_TOKEN_MASK;
@@ -1627,8 +1630,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
 }
 
 /// Bounded background reaper for release-only GPU objects (upload buffers,
-/// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free —
-/// never completion side effects such as `rt::Remake`.
+/// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free 鈥?/// never completion side effects such as `rt::Remake`.
 type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
 static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
 /// Approximate upload bytes currently queued in `victory-reaper`; batches that
@@ -1644,6 +1646,7 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
         drop(object);
         return;
     }
+    let Some(object) = sweepfree::capture(object) else { return };
     let started = {
         let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
         let last_token = REGISTERING.load(Ordering::SeqCst) & REG_TOKEN_MASK;
@@ -1704,12 +1707,17 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
     .as_ref()
 }
 
+fn drop_retired(objects: impl IntoIterator<Item = Retired>) {
+    objects.into_iter().for_each(drop);
+}
+
 /// Drops what waited for submissions up to `finished`.
 /// `RETIRED` (which may hold completion actions like `rt::Remake`) is always
 /// dropped synchronously before returning; `RETIRED_RELEASE` (release-only COM
 /// uploads/shadows) is handed to the bounded `victory-reaper` worker when enabled
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
+    sweepfree::bury(finished);
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
@@ -10957,7 +10965,9 @@ impl Host {
         // retirement (`retire_release`).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let now = now_ms();
-        if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed)) {
+        if sweepfree::enabled() {
+            sweepfree::sweep();
+        } else if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed)) {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }

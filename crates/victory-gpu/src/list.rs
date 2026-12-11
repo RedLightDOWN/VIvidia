@@ -1,4 +1,4 @@
-//! Command allocators and command lists.
+﻿//! Command allocators and command lists.
 //!
 //! The title's inlined code writes packets into a list only while its put
 //! pointer is below a limit, and calls the list's method otherwise. Our
@@ -233,6 +233,7 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
     let list = unsafe { &*this.cast::<List>() };
     list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
 }
+
 
 /// Runs `f` on the host list and draw state of the title's list `this`, if it is one of
 /// ours (its function table is ours) and has a host list: for work of the layer's that a
@@ -3221,3 +3222,4 @@ mod pix_table_tests {
         assert_eq!(begins, ends);
     }
 }
+

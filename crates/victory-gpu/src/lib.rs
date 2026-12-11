@@ -25,6 +25,7 @@ mod texheap;
 mod barriers;
 mod byteviews;
 mod pix;
+mod cullfirst;
 mod made;
 mod heaps;
 mod sparse;
@@ -75,6 +76,7 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod drivercache;
 mod perf_flags;
 pub mod dxgi;
 pub mod fence;
@@ -217,3 +219,10 @@ pub mod hud_layout;
 pub mod save_share;
 
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn enabled_by_default(name: &str) -> bool {
+    !std::env::var(name).is_ok_and(|value| {
+        let value = value.trim();
+        value == "0" || value.eq_ignore_ascii_case("off")
+    })
+}
