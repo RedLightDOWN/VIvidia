@@ -3523,6 +3523,7 @@ pub(crate) struct HostList {
     /// other copy), kept closed until the flight lands ([`Closed`]). Set
     /// anew at each submission of the list.
     card_closed: Mutex<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, std::sync::Arc<crate::shadow::Shadow>)>>,
+    card_flags: std::sync::atomic::AtomicU8,
     /// The list's number ([`fresh_id`]), taken anew at every reset: two
     /// equal ones are the same list with no reset between.
     id: std::sync::atomic::AtomicU64,
@@ -7997,6 +7998,7 @@ impl Host {
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
                 card_closed: Mutex::default(),
+                card_flags: std::sync::atomic::AtomicU8::new(0),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
@@ -12561,6 +12563,9 @@ impl HostList {
     /// reads goes into `noted`.
     fn prelude(&self, noted: &mut PreludeNotes) -> Option<ID3D12CommandList> {
         let _zone = victory_tracy::zone!("list prelude");
+        if self.card_flags.fetch_and(!1, Ordering::AcqRel) & 1 == 0 {
+            return None;
+        }
         let fills = std::mem::take(&mut *self.card_fills.lock().unwrap_or_else(|e| e.into_inner()));
         noted.read.extend(fills.iter().map(|(_, _, shadow, _, _)| std::sync::Arc::as_ptr(shadow) as usize));
         if fills.is_empty() {
@@ -12819,6 +12824,9 @@ impl HostList {
 
     /// Notes a pipeline the list binds.
     pub(crate) fn used_pipeline(&self, name: &str) {
+        if !cfg!(feature = "diagnostics") && !dred_on() {
+            return;
+        }
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
@@ -12949,6 +12957,7 @@ impl HostList {
             dest.writing(dst, len);
         }
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).push((dest.clone(), dst, len));
+        self.card_flags.fetch_or(2, Ordering::Release);
         CARD_COPIES.with(|c| {
             c.borrow_mut().push(CardCopy {
                 src: source.clone(),
@@ -13623,8 +13632,13 @@ impl HostList {
         // submission (`crate::passrec`).
         #[cfg(feature = "diagnostics")]
         crate::passrec::submitted(self);
-        self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let flags = self.card_flags.fetch_and(!(2 | 4), Ordering::AcqRel);
+        if flags & 2 != 0 {
+            self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if flags & 4 != 0 {
+            self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         if !had_deferred {
             return false;
         }
@@ -13712,6 +13726,7 @@ impl HostList {
                         // ahead of the lists.
                         batch.add(&shadow, src, len, Ask::sized(Who::Fill, len as u64));
                         self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).push((chunk, at, shadow, from, len as u64));
+                        self.card_flags.fetch_or(1, Ordering::Release);
                         FILL_LATE[0].fetch_add(1, Ordering::Relaxed);
                         FILL_LATE[4].fetch_add(len as u64, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
@@ -13754,6 +13769,7 @@ impl HostList {
                                             b - a,
                                             source.clone(),
                                         ));
+                                        self.card_flags.fetch_or(4, Ordering::Release);
                                         CARD_COPIES.with(|c| {
                                             c.borrow_mut().push(CardCopy {
                                                 src: source.clone(),
@@ -19579,6 +19595,7 @@ pub(crate) mod pix_test_support {
             card_fills: Mutex::default(),
             card_declared: Mutex::default(),
             card_closed: Mutex::default(),
+            card_flags: std::sync::atomic::AtomicU8::new(0),
             id: std::sync::atomic::AtomicU64::new(fresh_id()),
             refresh_epoch: std::sync::atomic::AtomicU64::new(0),
             _alive: Counted::new(),

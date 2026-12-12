@@ -1,3 +1,4 @@
+
 """
 VIvidia PCL2 风格启动器 (全屏壁纸 + 真毛玻璃悬浮卡片 + 壁纸主色调自适应 + 平滑动画)
 配置与壁纸均保存在 %LOCALAPPDATA%\\victory\\ 下，不污染源码目录。
@@ -264,7 +265,7 @@ I18N = {
         "sw_fast": "加速首次管线编译",
         "sw_preload": "启动前完整预加载着色器",
         "wp_title": "壁纸库与动态主题配色",
-        "wp_badge": "  主题色  ",
+        "wp_badge": "主题色",
         "wp_add": "+ 添加本地图片",
         "tools_title": "工具、日志与高级命令行",
         "btn_logs": "打开日志目录",
@@ -329,7 +330,7 @@ I18N = {
         "sw_fast": "Fast First-Run Pipeline Compile",
         "sw_preload": "Full Shader Preload on Start",
         "wp_title": "Wallpaper Gallery & Dynamic Theme",
-        "wp_badge": "  Accent  ",
+        "wp_badge": "Accent",
         "wp_add": "+ Add Local Image",
         "tools_title": "Tools, Logs & Advanced CLI",
         "btn_logs": "Open Logs Folder",
@@ -570,15 +571,81 @@ def bake_frosted_crop(bg: Image.Image, x: int, y: int, w: int, h: int, tint_hex:
     x1 = max(x0 + 2, min(bw, x0 + int(w)))
     y1 = max(y0 + 2, min(bh, y0 + int(h)))
     cw, ch = x1 - x0, y1 - y0
-    region = bg.crop((x0, y0, x1, y1)).filter(ImageFilter.GaussianBlur(14))
+    region = bg.crop((x0, y0, x1, y1)).filter(ImageFilter.GaussianBlur(15))
     tint_rgb = hex_to_rgb(tint_hex)
-    frosted = Image.blend(region, Image.new("RGB", (cw, ch), tint_rgb), 0.64)
+    frosted = Image.blend(region, Image.new("RGB", (cw, ch), tint_rgb), 0.62)
     # 顶部 1px 玻璃高光折射边
     edge = Image.new("L", (cw, ch), 0)
     ImageDraw.Draw(edge).line((0, 0, cw - 1, 0), fill=64, width=1)
     frosted.paste((255, 255, 255), (0, 0, cw, ch), edge)
     avg = frosted.resize((1, 1), Image.Resampling.BILINEAR).getpixel((0, 0))
     return frosted, rgb_to_hex((int(avg[0]), int(avg[1]), int(avg[2])))
+
+
+class FrostedPanel(tk.Canvas):
+    """基于 Canvas 的真毛玻璃悬浮卡片：文字直接绘制在毛玻璃上，没有任何实心底框填充。"""
+
+    def __init__(self, master, border_color: str = "#334155", bg: str = "#121722", padx: int = 20, pady: int = 16) -> None:
+        super().__init__(master, bg=bg, highlightthickness=1, highlightbackground=border_color, bd=0)
+        self.padx = padx
+        self.pady = pady
+        self._bg_photo: ImageTk.PhotoImage | None = None
+        self._bg_item = self.create_image(0, 0, anchor="nw", tags="frosted_bg")
+        self._frosted_pil: Image.Image | None = None
+        self._local_tint = bg
+        self._backdrop_widgets: list[tuple[tk.Widget, int, int, int, int]] = []
+        self._layout_fn = None
+
+    def set_layout_fn(self, fn) -> None:
+        self._layout_fn = fn
+
+    def clear_backdrops(self) -> None:
+        self._backdrop_widgets.clear()
+
+    def register_backdrop(self, widget: tk.Widget, x: int, y: int, w: int, h: int) -> None:
+        self._backdrop_widgets.append((widget, int(x), int(y), int(w), int(h)))
+        if self._frosted_pil is not None and hasattr(widget, "set_backdrop"):
+            self._apply_widget_backdrop(widget, int(x), int(y), int(w), int(h))
+
+    def bind_var(self, item_id: int, var: tk.StringVar) -> None:
+        def _sync(*_args) -> None:
+            if self.winfo_exists():
+                try:
+                    self.itemconfigure(item_id, text=var.get())
+                except Exception:
+                    pass
+
+        _sync()
+        var.trace_add("write", _sync)
+
+    def reset(self) -> None:
+        for ch in self.winfo_children():
+            ch.destroy()
+        self.delete("all")
+        self._bg_item = self.create_image(0, 0, anchor="nw", tags="frosted_bg")
+        self._backdrop_widgets.clear()
+
+    def _apply_widget_backdrop(self, widget: tk.Widget, wx: int, wy: int, ww: int, wh: int) -> None:
+        if self._frosted_pil is None or not widget.winfo_exists():
+            return
+        fw, fh = self._frosted_pil.size
+        x0 = max(0, min(fw - 2, wx))
+        y0 = max(0, min(fh - 2, wy))
+        x1 = max(x0 + 2, min(fw, wx + ww))
+        y1 = max(y0 + 2, min(fh, wy + wh))
+        crop = self._frosted_pil.crop((x0, y0, x1, y1))
+        widget.set_backdrop(crop)  # type: ignore[attr-defined]
+
+    def set_frosted(self, frosted: Image.Image, local_tint: str) -> None:
+        self._frosted_pil = frosted
+        self._local_tint = local_tint
+        self._bg_photo = ImageTk.PhotoImage(frosted)
+        self.itemconfigure(self._bg_item, image=self._bg_photo)
+        self.tag_lower(self._bg_item)
+        self.configure(bg=local_tint)
+        for widget, wx, wy, ww, wh in self._backdrop_widgets:
+            if hasattr(widget, "set_backdrop"):
+                self._apply_widget_backdrop(widget, wx, wy, ww, wh)
 
 
 class BarButton:
@@ -693,7 +760,7 @@ class BarButton:
 
 
 class PillButton(tk.Canvas):
-    """面板内抗锯齿圆角按钮（可直接替代 tk.Button）：支持 bg/fg/text/state 动态修改、按下缩放反馈。"""
+    """面板内抗锯齿按钮：支持动态 bg/fg/text/state、按下反馈以及毛玻璃衬底融合。"""
 
     def __init__(self, parent, text: str, command=None, bg: str = "#1E293B", fg: str = "#F8FAFC", font=("Microsoft YaHei UI", 9, "bold"), radius: int = 0, padx: int = 14, pady: int = 7, surface: str | None = None) -> None:
         surface = surface or str(parent.cget("bg"))
@@ -703,6 +770,7 @@ class PillButton(tk.Canvas):
         self._radius, self._padx, self._pady = radius, padx, pady
         self._state = "normal"
         self._pressed = False
+        self._backdrop: Image.Image | None = None
         self._photo: ImageTk.PhotoImage | None = None
         self._remeasure()
         self.bind("<Configure>", lambda _e: self._draw())
@@ -718,6 +786,11 @@ class PillButton(tk.Canvas):
     def set_surface(self, color: str) -> None:
         self._surface = color
         tk.Canvas.configure(self, bg=color)
+        self._draw()
+
+    def set_backdrop(self, img: Image.Image) -> None:
+        self._backdrop = img
+        self._draw()
 
     def configure(self, cnf=None, **kw):
         if cnf:
@@ -760,16 +833,26 @@ class PillButton(tk.Canvas):
         return self.cget(key)
 
     def _draw(self) -> None:
-        w = self.winfo_width() if self.winfo_width() > 4 else self.winfo_reqwidth()
-        h = self.winfo_height() if self.winfo_height() > 4 else self.winfo_reqheight()
+        w = max(4, self.winfo_width() if self.winfo_width() > 4 else self.winfo_reqwidth())
+        h = max(4, self.winfo_height() if self.winfo_height() > 4 else self.winfo_reqheight())
         enabled = self._state != "disabled"
         fill, fg = hex_to_rgb(self._fill), hex_to_rgb(self._fg)
+        inset = 2 if (self._pressed and enabled) else 0
+        alpha = 255 if enabled else 140
         if not enabled:
             surf = hex_to_rgb(self._surface)
-            fill, fg = mix_rgb(fill, surf, 0.55), mix_rgb(fg, surf, 0.45)
-        inset = 2 if (self._pressed and enabled) else 0
-        img = pill_image(w - 2 * inset, h - 2 * inset, self._radius, (*fill, 255))
-        self._photo = ImageTk.PhotoImage(img)
+            fg = mix_rgb(fg, surf, 0.35)
+        img = pill_image(max(2, w - 2 * inset), max(2, h - 2 * inset), self._radius, (*fill, alpha))
+        if self._backdrop is not None:
+            out_img = self._backdrop.resize((w, h), Image.Resampling.BILINEAR).convert("RGBA")
+            out_img.alpha_composite(img, (inset, inset))
+        else:
+            if not enabled:
+                surf = hex_to_rgb(self._surface)
+                fill = mix_rgb(fill, surf, 0.55)
+                img = pill_image(max(2, w - 2 * inset), max(2, h - 2 * inset), self._radius, (*fill, 255))
+            out_img = img
+        self._photo = ImageTk.PhotoImage(out_img)
         self.delete("all")
         self.create_image(w / 2, h / 2, image=self._photo, anchor="center")
         self.create_text(w / 2, h / 2, text=self._text, fill=rgb_to_hex(fg), font=self._font, anchor="center")
@@ -789,10 +872,10 @@ class PillButton(tk.Canvas):
 
 
 class SmoothHoverMixin:
-    """为任意 tk.Button 提供 60fps 平滑悬停颜色渐变动画。"""
+    """为任意 PillButton / tk.Button 提供 60fps 平滑悬停颜色渐变动画。"""
 
     @staticmethod
-    def attach(btn: tk.Button, base_fn, hover_fn) -> None:
+    def attach(btn: tk.Widget, base_fn, hover_fn) -> None:
         state = {"t": 0.0, "target": 0.0, "anim": None}
 
         def step() -> None:
@@ -821,7 +904,7 @@ class SmoothHoverMixin:
 
 
 class AnimatedToggle(tk.Canvas):
-    """锐利直角抗锯齿滑动开关（无圆角，高对比度）。"""
+    """锐利直角抗锯齿滑动开关（支持毛玻璃衬底）。"""
 
     def __init__(self, parent: tk.Widget, var: tk.BooleanVar, theme: dict[str, str], command=None, bg: str = "#141923") -> None:
         super().__init__(parent, width=44, height=22, bg=bg, highlightthickness=0, bd=0, cursor="hand2")
@@ -830,6 +913,7 @@ class AnimatedToggle(tk.Canvas):
         self.command = command
         self.pos = 1.0 if var.get() else 0.0
         self.anim_id = None
+        self._backdrop_photo: ImageTk.PhotoImage | None = None
         self.bind("<Button-1>", self._toggle)
         self.var.trace_add("write", lambda *_: self._animate_to(1.0 if self.var.get() else 0.0))
         self._draw()
@@ -837,6 +921,10 @@ class AnimatedToggle(tk.Canvas):
     def set_theme(self, theme: dict[str, str], bg: str) -> None:
         self.theme = theme
         self.configure(bg=bg)
+        self._draw()
+
+    def set_backdrop(self, img: Image.Image) -> None:
+        self._backdrop_photo = ImageTk.PhotoImage(img.resize((44, 22), Image.Resampling.BILINEAR))
         self._draw()
 
     def _toggle(self, _e=None) -> None:
@@ -859,6 +947,8 @@ class AnimatedToggle(tk.Canvas):
 
     def _draw(self) -> None:
         self.delete("all")
+        if self._backdrop_photo is not None:
+            self.create_image(0, 0, image=self._backdrop_photo, anchor="nw")
         off_col = (30, 41, 59)
         on_col = hex_to_rgb(self.theme["accent"])
         track = rgb_to_hex(mix_rgb(off_col, on_col, self.pos))
@@ -1036,15 +1126,13 @@ class LauncherApp(tk.Tk):
         self._tab_slide_gen = 0
         self._card_items: list[tuple[int, int, int]] = []
         self._disclaimer_active = False
-        self._disclaimer_panel: tk.Frame | None = None
+        self._disclaimer_panel: FrostedPanel | None = None
         self._win_size = (0, 0)
         self._thumb_photos: list[ImageTk.PhotoImage] = []
         self._thumb_pil_cache: dict[Path, Image.Image] = {}
         self._thumb_labels: dict[Path, tk.Label] = {}
         self._thumb_preloading = False
         self._wp_cells: dict[Path, tuple[tk.Frame, tk.Label | None]] = {}
-        self._panel_glass_photos: dict[tk.Widget, ImageTk.PhotoImage] = {}
-        self._panel_glass_labels: dict[tk.Widget, tk.Label] = {}
         self._hw_info: tuple[str, str, str] | None = None
         self._toggles: list[AnimatedToggle] = []
         self._wp_grid_populated = False
@@ -1442,7 +1530,7 @@ class LauncherApp(tk.Tk):
         self.canvas.bind("<ButtonPress-1>", self._start_drag)
         self.canvas.bind("<B1-Motion>", self._on_drag)
 
-        # 悬浮顶栏：画布内抗锯齿胶囊按钮 + 滑动高亮指示器（创建一次，布局在 _layout_topbar）
+        # 悬浮顶栏：画布内抗锯齿胶囊按钮 + 滑动高亮指示器
         self._nav_item = self.canvas.create_image(-300, -300, anchor="center")
         self._nav_photo: ImageTk.PhotoImage | None = None
         self._nav_ind: tuple[float, float] | None = None
@@ -1461,12 +1549,13 @@ class LauncherApp(tk.Tk):
         self._bar_buttons = [*self.nav_buttons.values(), self.next_wp_btn, self.lang_btn, self.min_btn, self.close_btn]
         self.canvas.tag_raise("barbtn")
 
-        # 各页容器 Frame：自带像素级精确边框 (highlightthickness=2)，绝不错位
-        self.home_left = tk.Frame(self.canvas, bg=self.theme["glass_tint"], padx=18, pady=16, highlightthickness=1, highlightbackground=self.theme["border"])
-        self.home_right = tk.Frame(self.canvas, bg=self.theme["glass_tint"], padx=18, pady=14, highlightthickness=1, highlightbackground=self.theme["border"])
-        self.settings_panel = tk.Frame(self.canvas, bg=self.theme["glass_tint"], padx=22, pady=18, highlightthickness=1, highlightbackground=self.theme["border"])
-        self.wp_panel = tk.Frame(self.canvas, bg=self.theme["glass_tint"], padx=20, pady=16, highlightthickness=1, highlightbackground=self.theme["border"])
-        self.tools_panel = tk.Frame(self.canvas, bg=self.theme["glass_tint"], padx=22, pady=18, highlightthickness=1, highlightbackground=self.theme["border"])
+        # 各页真毛玻璃 Canvas 面板（所有文字直接绘制于毛玻璃之上，无实心底色遮挡）
+        t = self.theme
+        self.home_left = FrostedPanel(self.canvas, border_color=t["border"], bg=t["glass_tint"], padx=20, pady=16)
+        self.home_right = FrostedPanel(self.canvas, border_color=t["border"], bg=t["glass_tint"], padx=18, pady=14)
+        self.settings_panel = FrostedPanel(self.canvas, border_color=t["border"], bg=t["glass_tint"], padx=24, pady=18)
+        self.wp_panel = FrostedPanel(self.canvas, border_color=t["border"], bg=t["glass_tint"], padx=22, pady=16)
+        self.tools_panel = FrostedPanel(self.canvas, border_color=t["border"], bg=t["glass_tint"], padx=24, pady=18)
 
         self._build_home_widgets()
         self._build_settings_widgets()
@@ -1475,33 +1564,24 @@ class LauncherApp(tk.Tk):
 
     def _build_home_widgets(self) -> None:
         t = self.theme
-        # 左下磨砂信息卡：一键预设 + 状态
-        self.home_title_lbl = tk.Label(
-            self.home_left,
-            text="Grand Theft Auto VI",
-            bg=t["glass_tint"],
-            fg="#FFFFFF",
-            font=("Microsoft YaHei UI", 15, "bold"),
-            anchor="w",
-        )
-        self.home_title_lbl.pack(fill="x")
-        self.home_sub_lbl = tk.Label(
-            self.home_left,
-            text=self._t("home_sub"),
-            bg=t["glass_tint"],
-            fg="#94A3B8",
-            font=("Microsoft YaHei UI", 9),
-            anchor="w",
-        )
-        self.home_sub_lbl.pack(fill="x", pady=(2, 10))
+        p = self.home_left
+        p.clear_backdrops()
 
-        self.preset_row = tk.Frame(self.home_left, bg=t["glass_tint"])
-        self.preset_row.pack(fill="x", pady=(0, 10))
-        self.home_preset_btns: dict[str, tk.Button] = {}
+        f_title = tkfont.Font(font=("Microsoft YaHei UI", 15, "bold"))
+        f_sub = tkfont.Font(font=("Microsoft YaHei UI", 9))
+        f_scale = tkfont.Font(font=("Microsoft YaHei UI", 8, "bold"))
+        f_hw = tkfont.Font(font=("Microsoft YaHei UI", 8))
+
+        p.create_text(20, 16, text="Grand Theft Auto VI", fill="#FFFFFF", font=f_title, anchor="nw")
+        p.create_text(20, 48, text=self._t("home_sub"), fill="#CBD5E1", font=f_sub, anchor="nw")
+
+        self.home_preset_btns: dict[str, PillButton] = {}
         preset_labels = self._t("presets")
+        bx = 20
+        by = 78
         for idx, (name, _, _) in enumerate(PRESETS):
             b = PillButton(
-                self.preset_row,
+                p,
                 text=preset_labels[idx],
                 command=lambda n=name: self._apply_preset(n),
                 font=("Microsoft YaHei UI", 9, "bold"),
@@ -1510,52 +1590,38 @@ class LauncherApp(tk.Tk):
                 pady=6,
                 surface=t["glass_tint"],
             )
-            b.pack(side="left", padx=(0, 6))
+            bw, bh = b.winfo_reqwidth(), b.winfo_reqheight()
+            p.create_window(bx, by, window=b, width=bw, height=bh, anchor="nw")
+            p.register_backdrop(b, bx, by, bw, bh)
             SmoothHoverMixin.attach(
                 b,
                 lambda n=name: self.theme["accent"] if n == self._matched_preset() else "#1E293B",
                 lambda n=name: self.theme["accent_hover"] if n == self._matched_preset() else self.theme["accent_dark"],
             )
             self.home_preset_btns[name] = b
+            bx += bw + 6
 
         self.home_summary_var = tk.StringVar()
-        self.home_summary_lbl = tk.Label(
-            self.home_left,
-            textvariable=self.home_summary_var,
-            bg=t["glass_tint"],
-            fg="#E2E8F0",
-            font=("Microsoft YaHei UI", 9),
-            anchor="w",
-        )
-        self.home_summary_lbl.pack(fill="x")
+        summary_id = p.create_text(20, 118, text="", fill="#F1F5F9", font=f_sub, anchor="nw")
+        p.bind_var(summary_id, self.home_summary_var)
 
         self.home_scale_var = tk.StringVar()
-        self.home_scale_lbl = tk.Label(
-            self.home_left,
-            textvariable=self.home_scale_var,
-            bg=t["accent_dark"],
-            fg=t["accent"],
-            font=("Microsoft YaHei UI", 8, "bold"),
-            anchor="w",
-            padx=8,
-            pady=4,
-        )
-        self.home_scale_lbl.pack(fill="x", pady=(8, 0))
+        self._home_scale_item = p.create_text(20, 142, text="", fill=t["accent"], font=f_scale, anchor="nw")
+        p.bind_var(self._home_scale_item, self.home_scale_var)
 
         self.home_hw_var = tk.StringVar(value=self._format_hw_summary())
-        self.home_hw_lbl = tk.Label(
-            self.home_left,
-            textvariable=self.home_hw_var,
-            bg=t["glass_tint"],
-            fg="#94A3B8",
-            font=("Microsoft YaHei UI", 8),
-            anchor="w",
-        )
-        self.home_hw_lbl.pack(fill="x", pady=(6, 0))
+        hw_id = p.create_text(20, 164, text=self.home_hw_var.get(), fill="#CBD5E1", font=f_hw, anchor="nw")
+        p.bind_var(hw_id, self.home_hw_var)
+
+        left_w = max(480, bx - 6 + 20, f_title.measure("Grand Theft Auto VI") + 40, f_sub.measure(self._t("home_sub")) + 40)
+        left_h = 196
+        self._home_left_size = (left_w, left_h)
 
         # 右下主启动卡片
+        pr = self.home_right
+        pr.clear_backdrops()
         self.launch_btn = PillButton(
-            self.home_right,
+            pr,
             text=self._t("launch"),
             command=self._launch,
             bg=t["accent"],
@@ -1566,41 +1632,46 @@ class LauncherApp(tk.Tk):
             pady=13,
             surface=t["glass_tint"],
         )
-        self.launch_btn.pack(fill="x")
         self.launch_btn.bind("<Enter>", lambda _e: setattr(self, "_launch_hover", True))
         self.launch_btn.bind("<Leave>", lambda _e: setattr(self, "_launch_hover", False))
 
         self.home_status_var = tk.StringVar(value=self._t("home_hint"))
-        self.home_status_lbl = tk.Label(
-            self.home_right,
-            textvariable=self.home_status_var,
-            bg=t["glass_tint"],
-            fg="#94A3B8",
-            font=("Microsoft YaHei UI", 8),
-            anchor="center",
-        )
-        self.home_status_lbl.pack(fill="x", pady=(8, 0))
+        f_st = tkfont.Font(font=("Microsoft YaHei UI", 8))
+        btn_req_w, btn_req_h = self.launch_btn.winfo_reqwidth(), self.launch_btn.winfo_reqheight()
+        st_w = max(f_st.measure(self._t("home_hint")), f_st.measure(self._t("exited_code").format(code=0)))
+        right_w = max(270, btn_req_w + 36, st_w + 36)
+        btn_w = right_w - 36
+        right_h = 14 + btn_req_h + 10 + 18 + 14
+
+        pr.create_window(18, 14, window=self.launch_btn, width=btn_w, height=btn_req_h, anchor="nw")
+        pr.register_backdrop(self.launch_btn, 18, 14, btn_w, btn_req_h)
+        status_id = pr.create_text(right_w / 2, 14 + btn_req_h + 10, text=self.home_status_var.get(), fill="#CBD5E1", font=f_st, anchor="n")
+        pr.bind_var(status_id, self.home_status_var)
+        self._home_right_size = (right_w, right_h)
 
     def _build_settings_widgets(self) -> None:
         t = self.theme
-        tk.Label(self.settings_panel, text=self._t("settings_title"), bg=t["glass_tint"], fg="#FFFFFF", font=("Microsoft YaHei UI", 13, "bold")).pack(anchor="w", pady=(0, 12))
+        p = self.settings_panel
+        p.clear_backdrops()
 
-        path_f = tk.Frame(self.settings_panel, bg=t["glass_tint"])
-        path_f.pack(fill="x", pady=(0, 10))
-        path_f.columnconfigure(1, weight=1)
+        title_id = p.create_text(24, 18, text=self._t("settings_title"), fill="#FFFFFF", font=("Microsoft YaHei UI", 13, "bold"), anchor="nw")
+
         self.victory_var = tk.StringVar()
         self.game_var = tk.StringVar()
-        for r, (lbl, var, cb) in enumerate([(self._t("victory_exe"), self.victory_var, self._browse_victory), (self._t("game_exe"), self.game_var, self._browse_game)]):
-            tk.Label(path_f, text=lbl, bg=t["glass_tint"], fg="#CBD5E1", font=("Microsoft YaHei UI", 9)).grid(row=r, column=0, sticky="w", pady=4, padx=(0, 10))
-            tk.Entry(path_f, textvariable=var, bg="#0E131B", fg="#F8FAFC", insertbackground="#FFFFFF", relief="flat", highlightthickness=1, highlightbackground=t["border"], font=("Consolas", 9)).grid(row=r, column=1, sticky="ew", pady=4, ipady=4)
-            browse_btn = PillButton(path_f, text=self._t("browse"), command=cb, bg="#1E293B", fg="#F8FAFC", font=("Microsoft YaHei UI", 9), radius=0, padx=12, pady=5, surface=t["glass_tint"])
-            browse_btn.grid(row=r, column=2, padx=(8, 0), pady=4)
-            SmoothHoverMixin.attach(browse_btn, lambda: "#1E293B", lambda: self.theme["accent_dark"])
-
-        grid = tk.Frame(self.settings_panel, bg=t["glass_tint"])
-        grid.pack(fill="x", pady=(4, 8))
-        grid.columnconfigure(0, weight=1)
-        grid.columnconfigure(1, weight=1)
+        path_rows = []
+        for lbl_txt, var, cb in [
+            (self._t("victory_exe"), self.victory_var, self._browse_victory),
+            (self._t("game_exe"), self.game_var, self._browse_game),
+        ]:
+            lbl_id = p.create_text(24, 60, text=lbl_txt, fill="#E2E8F0", font=("Microsoft YaHei UI", 9), anchor="w")
+            ent = tk.Entry(p, textvariable=var, bg="#0E131B", fg="#F8FAFC", insertbackground="#FFFFFF", relief="flat", highlightthickness=1, highlightbackground=t["border"], font=("Consolas", 9))
+            btn = PillButton(p, text=self._t("browse"), command=cb, bg="#1E293B", fg="#F8FAFC", font=("Microsoft YaHei UI", 9), radius=0, padx=12, pady=5, surface=t["glass_tint"])
+            SmoothHoverMixin.attach(btn, lambda: "#1E293B", lambda: self.theme["accent_dark"])
+            ew = ent.winfo_reqheight()
+            bw, bh = btn.winfo_reqwidth(), max(28, btn.winfo_reqheight(), ew)
+            ent_win = p.create_window(150, 50, window=ent, width=300, height=28, anchor="nw")
+            btn_win = p.create_window(500, 50, window=btn, width=bw, height=bh, anchor="nw")
+            path_rows.append((lbl_id, ent_win, btn_win, btn, bw, bh))
 
         self.console_var = tk.StringVar()
         self.res_var = tk.StringVar()
@@ -1621,13 +1692,13 @@ class LauncherApp(tk.Tk):
             (3, 0, self._t("fg_type"), self.fg_type_var, self._t("fg_type_opts")),
             (3, 1, self._t("fg_backend"), self.fg_backend_var, self._t("fg_backend_opts")),
         ]
+        combo_items = []
         for r, c, title, var, vals in fields:
-            cell = tk.Frame(grid, bg=t["glass_tint"])
-            cell.grid(row=r, column=c, sticky="ew", padx=(0 if c == 0 else 10, 10 if c == 0 else 0), pady=(0, 8))
-            tk.Label(cell, text=title, bg=t["glass_tint"], fg="#94A3B8", font=("Microsoft YaHei UI", 9)).pack(anchor="w", pady=(0, 2))
-            cb = ttk.Combobox(cell, textvariable=var, values=vals, state="readonly", style="PCL.TCombobox", font=("Microsoft YaHei UI", 9))
-            cb.pack(fill="x")
+            lbl_id = p.create_text(24, 150, text=title, fill="#CBD5E1", font=("Microsoft YaHei UI", 9), anchor="nw")
+            cb = ttk.Combobox(p, textvariable=var, values=vals, state="readonly", style="PCL.TCombobox", font=("Microsoft YaHei UI", 9))
             cb.bind("<<ComboboxSelected>>", lambda _e: self._on_manual_change())
+            cb_win = p.create_window(24, 170, window=cb, width=300, height=30, anchor="nw")
+            combo_items.append((r, c, lbl_id, cb_win))
 
         self.auto_fit_var = tk.BooleanVar()
         self.rt_var = tk.BooleanVar()
@@ -1635,11 +1706,7 @@ class LauncherApp(tk.Tk):
         self.fast_warmup_var = tk.BooleanVar()
         self.preload_var = tk.BooleanVar()
 
-        sw_grid = tk.Frame(self.settings_panel, bg=t["glass_tint"])
-        sw_grid.pack(fill="x", pady=(6, 0))
-        sw_grid.columnconfigure(0, weight=1)
-        sw_grid.columnconfigure(1, weight=1)
-
+        toggle_items = []
         for r, c, lbl, var in [
             (0, 0, self._t("sw_autofit"), self.auto_fit_var),
             (0, 1, self._t("sw_rt"), self.rt_var),
@@ -1647,39 +1714,103 @@ class LauncherApp(tk.Tk):
             (1, 1, self._t("sw_fast"), self.fast_warmup_var),
             (2, 0, self._t("sw_preload"), self.preload_var),
         ]:
-            rf = tk.Frame(sw_grid, bg=t["glass_tint"])
-            rf.grid(row=r, column=c, sticky="ew", pady=4)
-            sw = AnimatedToggle(rf, var, self.theme, command=self._on_manual_change, bg=t["glass_tint"])
-            sw.pack(side="left")
+            sw = AnimatedToggle(p, var, self.theme, command=self._on_manual_change, bg=t["glass_tint"])
             self._toggles.append(sw)
-            tk.Label(rf, text=lbl, bg=t["glass_tint"], fg="#F1F5F9", font=("Microsoft YaHei UI", 9), padx=8).pack(side="left")
+            sw_win = p.create_window(24, 400, window=sw, width=44, height=22, anchor="nw")
+            lbl_id = p.create_text(78, 411, text=lbl, fill="#F1F5F9", font=("Microsoft YaHei UI", 9), anchor="w")
+            toggle_items.append((r, c, sw, sw_win, lbl_id))
+
+        def layout_settings(pw: int) -> int:
+            px = 24
+            inner_w = pw - 48
+            p.coords(title_id, px, 18)
+            p.clear_backdrops()
+            y = 54
+            lbl_w = 132
+            for lbl_id, ent_win, btn_win, btn, bw, bh in path_rows:
+                row_h = max(28, bh)
+                ew = max(160, inner_w - lbl_w - bw - 10)
+                p.coords(lbl_id, px, y + row_h / 2)
+                p.coords(ent_win, px + lbl_w, y)
+                p.itemconfigure(ent_win, width=ew, height=28)
+                bx = px + inner_w - bw
+                p.coords(btn_win, bx, y)
+                p.itemconfigure(btn_win, width=bw, height=bh)
+                p.register_backdrop(btn, bx, y, bw, bh)
+                y += row_h + 8
+            y += 6
+            col_gap = 20
+            col_w = (inner_w - col_gap) // 2
+            for r, c, lbl_id, cb_win in combo_items:
+                cx = px + c * (col_w + col_gap)
+                cy = y + r * 58
+                p.coords(lbl_id, cx, cy)
+                p.coords(cb_win, cx, cy + 20)
+                p.itemconfigure(cb_win, width=col_w, height=30)
+            y += 4 * 58 + 6
+            for r, c, sw, sw_win, lbl_id in toggle_items:
+                cx = px + c * (col_w + col_gap)
+                cy = y + r * 32
+                p.coords(sw_win, cx, cy + 4)
+                p.register_backdrop(sw, cx, cy + 4, 44, 22)
+                p.coords(lbl_id, cx + 54, cy + 15)
+            return y + 3 * 32 + 16
+
+        p.set_layout_fn(layout_settings)
 
     def _build_wallpapers_widgets(self) -> None:
         t = self.theme
-        head = tk.Frame(self.wp_panel, bg=t["glass_tint"])
-        head.pack(fill="x", pady=(0, 10))
-        tk.Label(head, text=self._t("wp_title"), bg=t["glass_tint"], fg="#FFFFFF", font=("Microsoft YaHei UI", 13, "bold")).pack(side="left")
-        self.wp_theme_badge = tk.Label(head, text=self._t("wp_badge"), bg=t["accent"], fg=t["accent_fg"], font=("Microsoft YaHei UI", 9, "bold"), padx=8, pady=3)
-        self.wp_theme_badge.pack(side="right", padx=(8, 0))
-        wp_add_btn = PillButton(head, text=self._t("wp_add"), command=self._add_custom_wallpaper, bg="#1E293B", fg="#FFFFFF", font=("Microsoft YaHei UI", 9), radius=0, padx=12, pady=5, surface=t["glass_tint"])
-        wp_add_btn.pack(side="right")
+        p = self.wp_panel
+        p.clear_backdrops()
+
+        title_id = p.create_text(22, 30, text=self._t("wp_title"), fill="#FFFFFF", font=("Microsoft YaHei UI", 13, "bold"), anchor="w")
+
+        f_badge = tkfont.Font(font=("Microsoft YaHei UI", 9, "bold"))
+        badge_txt = self._t("wp_badge").strip()
+        self._wp_swatch_id = p.create_rectangle(0, 0, 14, 14, fill=t["accent"], outline="")
+        self._wp_badge_txt_id = p.create_text(0, 0, text=badge_txt, fill="#F1F5F9", font=f_badge, anchor="w")
+
+        wp_add_btn = PillButton(p, text=self._t("wp_add"), command=self._add_custom_wallpaper, bg="#1E293B", fg="#FFFFFF", font=("Microsoft YaHei UI", 9), radius=0, padx=12, pady=5, surface=t["glass_tint"])
         SmoothHoverMixin.attach(wp_add_btn, lambda: "#1E293B", lambda: self.theme["accent_dark"])
+        add_w, add_h = wp_add_btn.winfo_reqwidth(), wp_add_btn.winfo_reqheight()
+        add_win = p.create_window(0, 0, window=wp_add_btn, width=add_w, height=add_h, anchor="nw")
 
         # 可滚动缩略图容器
-        wrap = tk.Frame(self.wp_panel, bg=t["glass_tint"])
-        wrap.pack(fill="both", expand=True)
-        self.wp_scroll = tk.Canvas(wrap, bg=t["glass_tint"], highlightthickness=0, bd=0, height=380)
-        sb = ModernScrollbar(wrap, command=self.wp_scroll.yview, theme_fn=lambda: self.theme, bg=t["glass_tint"], width=8)
+        self.wp_wrap = tk.Frame(p, bg=t["glass_tint"])
+        self.wp_scroll = tk.Canvas(self.wp_wrap, bg=t["glass_tint"], highlightthickness=0, bd=0, height=380)
+        self.wp_sb = ModernScrollbar(self.wp_wrap, command=self.wp_scroll.yview, theme_fn=lambda: self.theme, bg=t["glass_tint"], width=8)
         self.wp_grid = tk.Frame(self.wp_scroll, bg=t["glass_tint"])
         self.wp_grid.bind("<Configure>", lambda _e: self.wp_scroll.configure(scrollregion=self.wp_scroll.bbox("all")))
         self.wp_scroll.create_window((0, 0), window=self.wp_grid, anchor="nw")
-        self.wp_scroll.configure(yscrollcommand=sb.set)
+        self.wp_scroll.configure(yscrollcommand=self.wp_sb.set)
         self.wp_scroll.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y", padx=(8, 0))
+        self.wp_sb.pack(side="right", fill="y", padx=(8, 0))
         self._on_wp_wheel = lambda e: self.wp_scroll.yview_scroll(int(-1 * (e.delta / 120)), "units")
         self.wp_scroll.bind("<MouseWheel>", self._on_wp_wheel)
         self.wp_grid.bind("<MouseWheel>", self._on_wp_wheel)
+        wrap_win = p.create_window(22, 60, window=self.wp_wrap, width=780, height=380, anchor="nw")
         self._wp_grid_populated = False
+
+        def layout_wp(pw: int, avail_h: int = 720) -> int:
+            px = 22
+            inner_w = pw - 44
+            p.clear_backdrops()
+            p.coords(title_id, px, 30)
+            bw = f_badge.measure(badge_txt)
+            swatch_x = px + inner_w - (14 + 6 + bw)
+            p.coords(self._wp_swatch_id, swatch_x, 23, swatch_x + 14, 37)
+            p.coords(self._wp_badge_txt_id, swatch_x + 20, 30)
+            ax = swatch_x - 14 - add_w
+            ay = 16
+            p.coords(add_win, ax, ay)
+            p.itemconfigure(add_win, width=add_w, height=add_h)
+            p.register_backdrop(wp_add_btn, ax, ay, add_w, add_h)
+            scroll_h = min(380, max(240, avail_h - 220))
+            p.coords(wrap_win, px, 58)
+            p.itemconfigure(wrap_win, width=inner_w, height=scroll_h)
+            return 58 + scroll_h + 18
+
+        p.set_layout_fn(layout_wp)
 
     def _detect_hw_and_last_run_async(self) -> None:
         def worker() -> None:
@@ -1849,10 +1980,12 @@ class LauncherApp(tk.Tk):
 
     def _build_tools_widgets(self) -> None:
         t = self.theme
-        tk.Label(self.tools_panel, text=self._t("tools_title"), bg=t["glass_tint"], fg="#FFFFFF", font=("Microsoft YaHei UI", 13, "bold")).pack(anchor="w", pady=(0, 12))
+        p = self.tools_panel
+        p.clear_backdrops()
 
-        row = tk.Frame(self.tools_panel, bg=t["glass_tint"])
-        row.pack(fill="x", pady=(0, 14))
+        title_id = p.create_text(24, 18, text=self._t("tools_title"), fill="#FFFFFF", font=("Microsoft YaHei UI", 13, "bold"), anchor="nw")
+
+        tool_btns = []
         for txt, cb in [
             (self._t("btn_logs"), lambda: self._open_dir(VICTORY_HOME / "logs")),
             (self._t("btn_saves"), lambda: self._open_dir(VICTORY_HOME / "data")),
@@ -1860,19 +1993,54 @@ class LauncherApp(tk.Tk):
             (self._t("btn_save"), self._save_clicked),
             (self._t("btn_disclaimer"), lambda: self._show_disclaimer(required=False)),
         ]:
-            tb = PillButton(row, text=txt, command=cb, bg="#1E293B", fg="#F8FAFC", font=("Microsoft YaHei UI", 9, "bold"), radius=0, padx=14, pady=8, surface=t["glass_tint"])
-            tb.pack(side="left", padx=(0, 8))
+            tb = PillButton(p, text=txt, command=cb, bg="#1E293B", fg="#F8FAFC", font=("Microsoft YaHei UI", 9, "bold"), radius=0, padx=14, pady=8, surface=t["glass_tint"])
             SmoothHoverMixin.attach(tb, lambda: "#1E293B", lambda: self.theme["accent_dark"])
+            bw, bh = tb.winfo_reqwidth(), tb.winfo_reqheight()
+            win = p.create_window(24, 54, window=tb, width=bw, height=bh, anchor="nw")
+            tool_btns.append((tb, win, bw, bh))
 
-        tk.Label(self.tools_panel, text=self._t("extra_lbl"), bg=t["glass_tint"], fg="#94A3B8", font=("Microsoft YaHei UI", 9)).pack(anchor="w", pady=(0, 4))
+        extra_lbl_id = p.create_text(24, 110, text=self._t("extra_lbl"), fill="#CBD5E1", font=("Microsoft YaHei UI", 9), anchor="nw")
         self.extra_var = tk.StringVar()
-        e = tk.Entry(self.tools_panel, textvariable=self.extra_var, bg="#0E131B", fg="#F8FAFC", insertbackground="#FFFFFF", relief="flat", highlightthickness=1, highlightbackground=t["border"], font=("Consolas", 9))
-        e.pack(fill="x", ipady=5, pady=(0, 12))
+        e = tk.Entry(p, textvariable=self.extra_var, bg="#0E131B", fg="#F8FAFC", insertbackground="#FFFFFF", relief="flat", highlightthickness=1, highlightbackground=t["border"], font=("Consolas", 9))
         e.bind("<KeyRelease>", lambda _e: self._refresh_preview())
+        extra_win = p.create_window(24, 134, window=e, width=760, height=30, anchor="nw")
 
-        tk.Label(self.tools_panel, text=self._t("preview_lbl"), bg=t["glass_tint"], fg="#94A3B8", font=("Microsoft YaHei UI", 9)).pack(anchor="w", pady=(0, 4))
+        preview_lbl_id = p.create_text(24, 180, text=self._t("preview_lbl"), fill="#CBD5E1", font=("Microsoft YaHei UI", 9), anchor="nw")
         self.preview_var = tk.StringVar()
-        tk.Label(self.tools_panel, textvariable=self.preview_var, bg="#0E131B", fg="#94A3B8", font=("Consolas", 9), wraplength=760, justify="left", padx=10, pady=10).pack(fill="x")
+        preview_txt_id = p.create_text(24, 206, text="", fill="#E2E8F0", font=("Consolas", 9), width=760, anchor="nw")
+        p.bind_var(preview_txt_id, self.preview_var)
+
+        def layout_tools(pw: int) -> int:
+            px = 24
+            inner_w = pw - 48
+            p.clear_backdrops()
+            p.coords(title_id, px, 18)
+            y = 54
+            bx = px
+            row_h = 0
+            for tb, win, bw, bh in tool_btns:
+                if bx > px and bx + bw > px + inner_w:
+                    bx = px
+                    y += row_h + 8
+                    row_h = 0
+                p.coords(win, bx, y)
+                p.itemconfigure(win, width=bw, height=bh)
+                p.register_backdrop(tb, bx, y, bw, bh)
+                bx += bw + 8
+                row_h = max(row_h, bh)
+            y += row_h + 18
+            p.coords(extra_lbl_id, px, y)
+            y += 24
+            p.coords(extra_win, px, y)
+            p.itemconfigure(extra_win, width=inner_w, height=30)
+            y += 44
+            p.coords(preview_lbl_id, px, y)
+            y += 24
+            p.coords(preview_txt_id, px, y)
+            p.itemconfigure(preview_txt_id, width=inner_w)
+            return y + 96 + 18
+
+        p.set_layout_fn(layout_tools)
 
     def _load_active_wallpaper(self, animate: bool = True) -> None:
         wp = Path(self.cfg.get("wallpaper", "")) if self.cfg.get("wallpaper") else None
@@ -1915,13 +2083,15 @@ class LauncherApp(tk.Tk):
             self._restyle_topbar()
         if self._disclaimer_active and self._disclaimer_panel is not None:
             self._disclaimer_panel.configure(highlightbackground=t["border"])
-            self._recolor_tree(self._disclaimer_panel, t["glass_tint"])
+            if hasattr(self, "_disclaimer_hint_id"):
+                self._disclaimer_panel.itemconfigure(self._disclaimer_hint_id, fill=t["accent"])
         for panel in (self.home_left, self.home_right, self.settings_panel, self.wp_panel, self.tools_panel):
             panel.configure(highlightbackground=t["border"])
-            self._recolor_tree(panel, t["glass_tint"])
+        if hasattr(self, "_home_scale_item"):
+            self.home_left.itemconfigure(self._home_scale_item, fill=t["accent"])
+        if hasattr(self, "_wp_swatch_id"):
+            self.wp_panel.itemconfigure(self._wp_swatch_id, fill=t["accent"])
         self.launch_btn.configure(bg=t["accent"], fg=t["accent_fg"], activebackground=t["accent_hover"], activeforeground=t["accent_fg"])
-        self.home_scale_lbl.configure(bg=t["accent_dark"], fg=t["accent"])
-        self.wp_theme_badge.configure(bg=t["accent"], fg=t["accent_fg"])
         for sw in self._toggles:
             sw.set_theme(t, t["glass_tint"])
         self._refresh_nav_styles()
@@ -1933,12 +2103,16 @@ class LauncherApp(tk.Tk):
             self._apply_panel_frosted_glass(w, h)
 
     def _recolor_tree(self, widget: tk.Widget, bg: str) -> None:
-        if widget in self._panel_glass_labels.values() or widget is getattr(self, "wp_grid", None):
+        if widget is getattr(self, "wp_grid", None):
+            try:
+                widget.configure(bg=bg)
+            except Exception:
+                pass
             return
         if isinstance(widget, (PillButton, ModernScrollbar)):
             widget.set_surface(bg)
             return
-        if isinstance(widget, (tk.Frame, tk.Label)):
+        if isinstance(widget, (tk.Frame, tk.Label, tk.Canvas)):
             cur = str(widget.cget("bg"))
             if cur not in ("#0E131B", self.theme["accent"], self.theme["accent_dark"], self.theme["border"]):
                 try:
@@ -2007,35 +2181,44 @@ class LauncherApp(tk.Tk):
         self.canvas.create_text(66, bar_y, text="VIvidia", fill="#FFFFFF", font=("Microsoft YaHei UI", 14, "bold"), anchor="w", tags="chrome")
         self._layout_topbar(w)
 
-        # 先隐藏所有卡片，再按 relx/rely 精确定位当前页卡片
-        all_panels = [self.home_left, self.home_right, self.settings_panel, self.wp_panel, self.tools_panel]
+        all_panels: list[FrostedPanel] = [self.home_left, self.home_right, self.settings_panel, self.wp_panel, self.tools_panel]
         if self._disclaimer_panel is not None:
             all_panels.append(self._disclaimer_panel)
         for p in all_panels:
             p.place_forget()
 
         dy = int(self._tab_slide)
-        self._active_places: list[tuple[tk.Frame, dict]] = []
+        self._active_places: list[tuple[FrostedPanel, dict]] = []
         if self._disclaimer_active and self._disclaimer_panel is not None:
-            kw = {"in_": self.canvas, "relx": 0.5, "rely": 0.5, "y": 27, "anchor": "center", "width": min(760, max(520, w - 80))}
+            pw = min(760, max(520, w - 80))
+            ph = self._disclaimer_panel._layout_fn(pw, h) if self._disclaimer_panel._layout_fn else 460
+            kw = {"in_": self.canvas, "relx": 0.5, "rely": 0.5, "y": 27, "anchor": "center", "width": pw, "height": ph}
             self._disclaimer_panel.place(**kw)
             self._active_places.append((self._disclaimer_panel, kw))
         elif self.current_tab == "home":
-            kw1 = {"in_": self.canvas, "relx": 0.0, "rely": 1.0, "x": 28, "y": -28 + dy, "anchor": "sw"}
-            kw2 = {"in_": self.canvas, "relx": 1.0, "rely": 1.0, "x": -28, "y": -28 + dy, "anchor": "se"}
+            lw, lh = self._home_left_size
+            rw, rh = self._home_right_size
+            kw1 = {"in_": self.canvas, "relx": 0.0, "rely": 1.0, "x": 28, "y": -28 + dy, "anchor": "sw", "width": lw, "height": lh}
+            kw2 = {"in_": self.canvas, "relx": 1.0, "rely": 1.0, "x": -28, "y": -28 + dy, "anchor": "se", "width": rw, "height": rh}
             self.home_left.place(**kw1)
             self.home_right.place(**kw2)
             self._active_places.extend([(self.home_left, kw1), (self.home_right, kw2)])
         elif self.current_tab == "settings":
-            kw = {"in_": self.canvas, "relx": 0.5, "rely": 0.5, "y": 27 + dy, "anchor": "center", "width": min(840, max(640, w - 80))}
+            pw = min(840, max(640, w - 80))
+            ph = self.settings_panel._layout_fn(pw) if self.settings_panel._layout_fn else 480
+            kw = {"in_": self.canvas, "relx": 0.5, "rely": 0.5, "y": 27 + dy, "anchor": "center", "width": pw, "height": ph}
             self.settings_panel.place(**kw)
             self._active_places.append((self.settings_panel, kw))
         elif self.current_tab == "wallpapers":
-            kw = {"in_": self.canvas, "relx": 0.5, "rely": 0.5, "y": 27 + dy, "anchor": "center", "width": min(860, max(640, w - 80))}
+            pw = min(860, max(640, w - 80))
+            ph = self.wp_panel._layout_fn(pw, h) if self.wp_panel._layout_fn else 456
+            kw = {"in_": self.canvas, "relx": 0.5, "rely": 0.5, "y": 27 + dy, "anchor": "center", "width": pw, "height": ph}
             self.wp_panel.place(**kw)
             self._active_places.append((self.wp_panel, kw))
         elif self.current_tab == "tools":
-            kw = {"in_": self.canvas, "relx": 0.5, "rely": 0.5, "y": 27 + dy, "anchor": "center", "width": min(840, max(640, w - 80))}
+            pw = min(840, max(640, w - 80))
+            ph = self.tools_panel._layout_fn(pw) if self.tools_panel._layout_fn else 340
+            kw = {"in_": self.canvas, "relx": 0.5, "rely": 0.5, "y": 27 + dy, "anchor": "center", "width": pw, "height": ph}
             self.tools_panel.place(**kw)
             self._active_places.append((self.tools_panel, kw))
 
@@ -2050,9 +2233,8 @@ class LauncherApp(tk.Tk):
         for panel, kw in getattr(self, "_active_places", []):
             if not panel.winfo_exists():
                 continue
-            panel.update_idletasks()
-            pw = max(120, kw.get("width") or panel.winfo_reqwidth())
-            ph = max(80, panel.winfo_reqheight())
+            pw = max(120, int(kw.get("width") or 400))
+            ph = max(80, int(kw.get("height") or 200))
             relx = float(kw.get("relx", 0.0))
             rely = float(kw.get("rely", 0.0))
             ox = int(kw.get("x", 0))
@@ -2069,20 +2251,9 @@ class LauncherApp(tk.Tk):
             else:
                 px, py = ax, ay
             frosted, local_tint = bake_frosted_crop(bg, px, py, pw, ph, t["glass_tint"])
-            photo = ImageTk.PhotoImage(frosted)
-            self._panel_glass_photos[panel] = photo
-            lbl = self._panel_glass_labels.get(panel)
-            if lbl is None or not lbl.winfo_exists():
-                lbl = tk.Label(panel, image=photo, bd=0, highlightthickness=0)
-                self._panel_glass_labels[panel] = lbl
-            else:
-                lbl.configure(image=photo)
-            pad_x = int(panel.cget("padx") or 0)
-            pad_y = int(panel.cget("pady") or 0)
-            lbl.place(x=-pad_x, y=-pad_y, width=pw, height=ph)
-            lbl.lower()
-            panel.configure(bg=local_tint)
-            self._recolor_tree(panel, local_tint)
+            panel.set_frosted(frosted, local_tint)
+            if panel is self.wp_panel:
+                self._recolor_tree(self.wp_wrap, local_tint)
 
     def _t(self, key: str) -> str:
         lang = self.cfg.get("lang", "zh")
@@ -2098,71 +2269,58 @@ class LauncherApp(tk.Tk):
             self._disclaimer_panel = None
 
         self._disclaimer_active = True
-        panel = tk.Frame(
-            self.canvas,
-            bg=t["glass_tint"],
-            padx=22,
-            pady=18,
-            highlightthickness=2,
-            highlightbackground=t["border"],
-        )
+        panel = FrostedPanel(self.canvas, border_color=t["border"], bg=t["glass_tint"], padx=22, pady=18)
         self._disclaimer_panel = panel
 
-        # 顶栏：标题 + 右侧 中/EN 切换按钮
-        head = tk.Frame(panel, bg=t["glass_tint"])
-        head.pack(fill="x", pady=(0, 6))
-        tk.Label(
-            head,
-            text=self._t("disc_title"),
-            bg=t["glass_tint"],
-            fg="#FFFFFF",
-            font=("Microsoft YaHei UI", 12, "bold"),
-            anchor="w",
-        ).pack(side="left")
+        title_id = panel.create_text(22, 30, text=self._t("disc_title"), fill="#FFFFFF", font=("Microsoft YaHei UI", 12, "bold"), anchor="w")
 
-        lang_sw = tk.Button(
-            head,
+        lang_sw = PillButton(
+            panel,
             text=self._t("lang_btn"),
             command=lambda: self._switch_disclaimer_lang(required),
             bg="#1E293B",
             fg="#FFFFFF",
-            relief="flat",
-            bd=0,
-            cursor="hand2",
             font=("Microsoft YaHei UI", 9, "bold"),
+            radius=0,
             padx=10,
-            pady=3,
+            pady=4,
+            surface=t["glass_tint"],
         )
-        lang_sw.pack(side="right")
         SmoothHoverMixin.attach(lang_sw, lambda: "#1E293B", lambda: self.theme["accent_dark"])
+        lsw, lsh = lang_sw.winfo_reqwidth(), lang_sw.winfo_reqheight()
+        lang_win = panel.create_window(0, 0, window=lang_sw, width=lsw, height=lsh, anchor="nw")
 
-        tk.Label(
-            panel,
-            text=self._t("disc_hint"),
-            bg=t["glass_tint"],
-            fg=t["accent"],
+        self._disclaimer_hint_id = panel.create_text(22, 54, text=self._t("disc_hint"), fill=t["accent"], font=("Microsoft YaHei UI", 9), anchor="nw")
+
+        box = tk.Frame(panel, bg=t["border"], padx=1, pady=1)
+        inner = tk.Frame(box, bg="#0E131B")
+        inner.pack(fill="both", expand=True)
+
+        txt = tk.Text(
+            inner,
+            wrap="word",
+            height=18,
+            bg="#0E131B",
+            fg="#E2E8F0",
             font=("Microsoft YaHei UI", 9),
-            anchor="w",
-        ).pack(fill="x", pady=(0, 10))
+            relief="flat",
+            bd=10,
+            highlightthickness=0,
+        )
+        sb = ModernScrollbar(inner, command=txt.yview, theme_fn=lambda: self.theme, bg="#0E131B", width=8)
 
-        # 底部按钮栏必须先 pack(side="bottom")，确保永远不会被文本框挤出视野
-        btn_row = tk.Frame(panel, bg=t["glass_tint"])
-        btn_row.pack(side="bottom", fill="x", pady=(12, 0))
-
-        agree_btn = tk.Button(
-            btn_row,
+        agree_btn = PillButton(
+            panel,
             text=self._t("disc_agree"),
             state="disabled" if required else "normal",
             bg=t["accent"] if not required else "#2B3548",
             fg=t["accent_fg"] if not required else "#94A3B8",
-            relief="flat",
-            bd=0,
-            cursor="hand2",
             font=("Microsoft YaHei UI", 10, "bold"),
+            radius=0,
             padx=18,
             pady=8,
+            surface=t["glass_tint"],
         )
-        agree_btn.pack(side="right")
 
         def close_disclaimer() -> None:
             self._disclaimer_active = False
@@ -2183,38 +2341,19 @@ class LauncherApp(tk.Tk):
                 close_disclaimer()
 
         agree_btn.configure(command=on_agree)
-        tk.Button(
-            btn_row,
+        decline_btn = PillButton(
+            panel,
             text=self._t("disc_decline") if required else self._t("nav_home").strip(),
             command=on_decline,
             bg="#1E293B",
             fg="#E2E8F0",
-            relief="flat",
-            bd=0,
-            cursor="hand2",
             font=("Microsoft YaHei UI", 9),
+            radius=0,
             padx=14,
             pady=8,
-        ).pack(side="left")
-
-        # 中间可滚动条款框（固定合理高度，绝不撑爆）
-        box = tk.Frame(panel, bg=t["border"], padx=1, pady=1)
-        box.pack(fill="both", expand=True)
-        inner = tk.Frame(box, bg="#0E131B")
-        inner.pack(fill="both", expand=True)
-
-        txt = tk.Text(
-            inner,
-            wrap="word",
-            height=18,
-            bg="#0E131B",
-            fg="#E2E8F0",
-            font=("Microsoft YaHei UI", 9),
-            relief="flat",
-            bd=10,
-            highlightthickness=0,
+            surface=t["glass_tint"],
         )
-        sb = ModernScrollbar(inner, command=txt.yview, theme_fn=lambda: self.theme, bg="#0E131B", width=8)
+        SmoothHoverMixin.attach(decline_btn, lambda: "#1E293B", lambda: self.theme["accent_dark"])
 
         def unlock_if_bottom(*_args) -> None:
             if not required or not txt.winfo_exists():
@@ -2234,6 +2373,37 @@ class LauncherApp(tk.Tk):
         lang = self.cfg.get("lang", "zh")
         txt.insert("1.0", DISCLAIMER_TEXT.get(lang, DISCLAIMER_TEXT["zh"]))
         txt.configure(state="disabled")
+
+        box_win = panel.create_window(22, 80, window=box, width=680, height=310, anchor="nw")
+        abw, abh = agree_btn.winfo_reqwidth(), agree_btn.winfo_reqheight()
+        dbw, dbh = decline_btn.winfo_reqwidth(), decline_btn.winfo_reqheight()
+        dec_win = panel.create_window(22, 404, window=decline_btn, width=dbw, height=dbh, anchor="nw")
+        agr_win = panel.create_window(500, 404, window=agree_btn, width=abw, height=abh, anchor="nw")
+
+        def layout_disc(pw: int, avail_h: int = 720) -> int:
+            px = 22
+            inner_w = pw - 44
+            panel.clear_backdrops()
+            panel.coords(title_id, px, 30)
+            lx = px + inner_w - lsw
+            panel.coords(lang_win, lx, 16)
+            panel.itemconfigure(lang_win, width=lsw, height=lsh)
+            panel.register_backdrop(lang_sw, lx, 16, lsw, lsh)
+            panel.coords(self._disclaimer_hint_id, px, 54)
+            box_h = min(330, max(200, avail_h - 270))
+            panel.coords(box_win, px, 80)
+            panel.itemconfigure(box_win, width=inner_w, height=box_h)
+            by = 80 + box_h + 14
+            panel.coords(dec_win, px, by)
+            panel.itemconfigure(dec_win, width=dbw, height=dbh)
+            panel.register_backdrop(decline_btn, px, by, dbw, dbh)
+            ax = px + inner_w - abw
+            panel.coords(agr_win, ax, by)
+            panel.itemconfigure(agr_win, width=abw, height=abh)
+            panel.register_backdrop(agree_btn, ax, by, abw, abh)
+            return by + max(dbh, abh) + 18
+
+        panel.set_layout_fn(layout_disc)
 
         self._disclaimer_txt = txt
         self._disclaimer_agree = agree_btn
@@ -2262,10 +2432,7 @@ class LauncherApp(tk.Tk):
 
         self._toggles.clear()
         for panel in (self.home_left, self.home_right, self.settings_panel, self.wp_panel, self.tools_panel):
-            for ch in panel.winfo_children():
-                ch.destroy()
-        self._panel_glass_labels.clear()
-        self._panel_glass_photos.clear()
+            panel.reset()
         self._build_home_widgets()
         self._build_settings_widgets()
         self._build_wallpapers_widgets()
@@ -2274,7 +2441,6 @@ class LauncherApp(tk.Tk):
         self._apply_theme_to_ui()
         if self._disclaimer_active and self._disclaimer_panel is not None:
             self._disclaimer_panel.configure(highlightbackground=t["border"])
-            self._recolor_tree(self._disclaimer_panel, t["glass_tint"])
         self._render_background(relayout=True)
         if self.current_tab == "wallpapers":
             self._populate_wallpaper_grid()
