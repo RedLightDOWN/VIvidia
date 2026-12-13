@@ -668,12 +668,12 @@ impl State {
             ));
             return None;
         }
+        // Lock order: pager then pieces. Finish any deferred vertex copy
+        // and invalidate its identity before decommitting or reusing the block.
+        crate::pieces::released(address, PAGE << b.order);
         self.blocks.remove(&page);
         self.give(page, b.order as usize, b.committed);
         self.counted = self.counted.saturating_sub(round64k(bytes));
-        // The buffers whose memory lies in it have their pieces released, and the
-        // ray-tracing structures named in it end.
-        crate::pieces::released(address, PAGE << b.order);
         crate::rt::released(address, PAGE << b.order);
         Some(b)
     }
@@ -779,11 +779,11 @@ impl State {
             ));
             return;
         }
-        s.used &= !mask;
-        // The buffers whose memory lies in the slots have their pieces
-        // released, and the ray-tracing structures named in them end.
+        // As in unblock, wait for the copy before publishing free slots.
+        // A page with live siblings is immediately reusable via set_small.
         crate::pieces::released(address, (n as usize) << 12);
         crate::rt::released(address, (n as usize) << 12);
+        s.used &= !mask;
         if s.used != 0 {
             self.set_small(page, s);
             return;
