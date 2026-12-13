@@ -619,20 +619,51 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// The recording threads to run, if more than the build's: what
-/// `VICTORY_SUBRENDER_WORKERS` asks for, else `most`.
-fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("VICTORY_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
-    };
-    match text.trim().parse::<usize>() {
-        Ok(n) if n == BUILT => None,
-        Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
-        _ => {
-            tracing::warn!("recording threads: VICTORY_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
-            None
-        }
+/// The recording threads to run, if more than the build's:
+/// - When `VICTORY_SUBRENDER_WORKERS` is explicitly set, honor it (5 keeps
+///   native async compute; 6..=most expands recording threads and disables
+///   async compute).
+/// - When `VICTORY_ASYNC_COMPUTE` is explicitly `1`/`on`/`true`/`yes`, keep
+///   the title's native 5 recording threads so all 11/12 context track slots
+///   stay valid and the title's Async Compute queue runs concurrently on
+///   `victory_gpu::queues::COMPUTE`.
+/// - Otherwise (the default), expand to `most` recording threads (8) with
+///   async compute OFF (proven baseline for long-session stability).
+fn asked_with(most: usize, workers_env: Option<&str>, async_env: Option<&str>) -> Option<usize> {
+    if let Some(text) = workers_env {
+        return match text.trim().parse::<usize>() {
+            Ok(n) if n == BUILT => None,
+            Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
+            _ => {
+                tracing::warn!(
+                    "recording threads: VICTORY_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}"
+                );
+                None
+            }
+        };
     }
+    let async_on = async_env.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    });
+    if async_on {
+        return None;
+    }
+    (most > BUILT).then_some(most)
+}
+
+fn asked(most: usize) -> Option<usize> {
+    let workers_env = std::env::var("VICTORY_SUBRENDER_WORKERS").ok();
+    let async_env = std::env::var("VICTORY_ASYNC_COMPUTE").ok();
+    let picked = asked_with(most, workers_env.as_deref(), async_env.as_deref());
+    if picked.is_none() && workers_env.is_none() {
+        tracing::info!(
+            "recording threads: {BUILT}; async compute ON via VICTORY_ASYNC_COMPUTE (runs concurrently on host compute queue)"
+        );
+    }
+    picked
 }
 
 /// Gives the title in the image at `base` the recording threads
@@ -794,4 +825,19 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::asked_with;
+
+    #[test]
+    fn async_compute_off_by_default_and_respects_overrides() {
+        assert_eq!(asked_with(8, None, None), Some(8));
+        assert_eq!(asked_with(8, None, Some("1")), None);
+        assert_eq!(asked_with(8, None, Some("on")), None);
+        assert_eq!(asked_with(8, None, Some("0")), Some(8));
+        assert_eq!(asked_with(8, Some("5"), None), None);
+        assert_eq!(asked_with(8, Some("8"), Some("1")), Some(8));
+    }
 }

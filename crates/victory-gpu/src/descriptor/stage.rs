@@ -265,16 +265,29 @@ unsafe impl Send for Staged {}
 // SAFETY: as above.
 unsafe impl Sync for Staged {}
 
-impl Drop for Staged {
+struct RetiredStaged {
+    slot: u32,
+    _resource: Option<ID3D12Resource>,
+}
+
+impl Drop for RetiredStaged {
     fn drop(&mut self) {
         if let Some(heap) = heap() {
-            super::host::null_view(cpu(heap, self.slot));
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
         }
-        // A running submission may still read it.
-        if let Some(resource) = self.resource.take() {
-            crate::host::retire_release(0, resource);
-        }
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        // A running submission may still read both the slot and its resource.
+        crate::host::retire_release(
+            0,
+            RetiredStaged {
+                slot: self.slot,
+                _resource: self.resource.take(),
+            },
+        );
     }
 }
 
@@ -458,6 +471,24 @@ enum Ended {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Ended {}
 
+struct RetiredSet {
+    slots: Vec<u32>,
+    _resources: Vec<ID3D12Resource>,
+}
+
+impl Drop for RetiredSet {
+    fn drop(&mut self) {
+        if let Some(heap) = heap()
+            && !self.slots.is_empty()
+        {
+            heap.free
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(self.slots.drain(..));
+        }
+    }
+}
+
 impl Drop for Ended {
     fn drop(&mut self) {
         let Ended::Set(inner) = self else { return };
@@ -468,15 +499,13 @@ impl Drop for Ended {
             && !slots.is_empty()
         {
             for &slot in &slots {
-                super::host::null_view(cpu(heap, slot));
                 heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
-            heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
         }
         drop(framed);
-        // A running submission may still read them.
-        for resource in resources {
-            crate::host::retire_release(0, resource);
+        // A running submission may still read both the slots and their resources.
+        if !slots.is_empty() || !resources.is_empty() {
+            crate::host::retire_release(0, RetiredSet { slots, _resources: resources });
         }
     }
 }
