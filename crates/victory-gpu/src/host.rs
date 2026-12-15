@@ -602,6 +602,25 @@ fn async_copy_submit_on() -> bool {
     })
 }
 
+/// Whether `small_and_heap_send` records buffer uploads directly on the
+/// graphics queue (`VICTORY_COPIES_ON_GRAPHICS=1`) to eliminate cross-queue
+/// copy-fence stalls (`behind a wait for the copy queue`).
+fn copies_on_graphics_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_COPIES_ON_GRAPHICS").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        });
+        if on {
+            tracing::info!("copies on graphics: enabled (VICTORY_COPIES_ON_GRAPHICS=1)");
+        }
+        on
+    })
+}
+
 struct CopyRetire {
     _pieces: Vec<CopyUp>,
     _up: Vec<crate::shadow::OwnedSend>,
@@ -8700,7 +8719,47 @@ impl Host {
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
             let t_copy = std::time::Instant::now();
-            if async_copy_submit_on() {
+            if copies_on_graphics_on() {
+                if !pieces.is_empty() {
+                    let t_sp = std::time::Instant::now();
+                    crate::sparse::send(self);
+                    COPY_SUB_US[0].fetch_add(t_sp.elapsed().as_micros() as u64, Ordering::Relaxed);
+                }
+                let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
+                push_copy_refs(&pieces, &up, heap.as_ref(), &mut copies);
+                self.copy_send_on_graphics(number, &copies);
+                drop(copies);
+                PREPARE_PHASES_US[17].fetch_add(t_copy.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let t_retire = std::time::Instant::now();
+                if !pieces.is_empty() {
+                    crate::pieces::sent(&pieces);
+                }
+                let mut retired_bytes: usize = pieces
+                    .iter()
+                    .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
+                let mut retired_up: Vec<ID3D12Resource> = Vec::new();
+                let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> =
+                    Vec::with_capacity(up.len());
+                for send in up {
+                    if send.own_buffer() {
+                        retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                        retired_up.push(send.upload);
+                    }
+                    retired_shadows.push(send.copy);
+                }
+                if let Some((queued, _buffer)) = heap {
+                    for q in queued {
+                        if q.arena.is_none() {
+                            retired_bytes = retired_bytes.saturating_add(q.len as usize);
+                            retired_up.push(q.buffer);
+                        }
+                    }
+                }
+                if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
+                    retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
+                }
+                PREPARE_PHASES_US[18].fetch_add(t_retire.elapsed().as_micros() as u64, Ordering::Relaxed);
+            } else if async_copy_submit_on() {
                 let wait_tiles = if !pieces.is_empty() {
                     let t_sp = std::time::Instant::now();
                     crate::sparse::send(self);
@@ -8964,6 +9023,87 @@ impl Host {
         if submit_copy_refs_with(&self.copy_queue, number, copies, &mut store) {
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
+    }
+
+    fn copy_send_on_graphics(&self, number: u64, copies: &[CopyRef<'_>]) {
+        if copies.is_empty() {
+            return;
+        }
+        let opt = crate::perf_flags::opt_copy_batch();
+        let info = |i: usize| {
+            let c = &copies[i];
+            (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
+        };
+        let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
+        let count = runs.len();
+        if count == 0 {
+            return;
+        }
+        let Some((lease, list)) = self.small_list() else {
+            fail(format_args!("no host list to send copies on graphics queue"));
+        };
+        crate::cardzones::layer(&list, true, "layer: copies on graphics");
+        let list7: Option<ID3D12GraphicsCommandList7> = list.cast().ok();
+        let global = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COPY,
+            SyncAfter: D3D12_BARRIER_SYNC_COPY,
+            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+            AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
+        };
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
+        };
+        let uav_barrier = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        };
+        let mut local = [0u64; 2 * COPY_CLASSES];
+        // SAFETY: `list` is open on graphics allocator and buffers live until `number` finishes.
+        let sent = unsafe {
+            crate::submitzones::host(|| -> windows::core::Result<()> {
+                for r_idx in 0..count {
+                    if r_idx > 0 {
+                        if let Some(ref l7) = list7 {
+                            l7.Barrier(&[group]);
+                        } else {
+                            list.ResourceBarrier(std::slice::from_ref(&uav_barrier));
+                        }
+                    }
+                    runs.emit(r_idx, info, opt, |i, len| {
+                        let c = &copies[i];
+                        list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len);
+                        local[2 * c.class as usize] += 1;
+                        local[2 * c.class as usize + 1] += len;
+                    });
+                }
+                crate::cardzones::layer_close(&list);
+                list.Close()?;
+                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                Ok(())
+            })
+        };
+        if let Err(e) = sent {
+            fail(format_args!("copies could not be sent on graphics queue ({e})"));
+        }
+        self.card_sent(crate::queues::GRAPHICS);
+        let signal_val = self.copy_sent.fetch_add(1, Ordering::AcqRel) + 1;
+        // Signal `copy_fence` on GRAPHICS so COMPUTE queue stays ordered while GRAPHICS skips Wait.
+        if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Signal(&self.copy_fence, signal_val) } {
+            fail(format_args!("graphics queue could not signal copy fence ({e})"));
+        }
+        {
+            let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
+            waited[crate::queues::GRAPHICS] = waited[crate::queues::GRAPHICS].max(signal_val);
+        }
+        for (idx, val) in local.into_iter().enumerate() {
+            if val != 0 {
+                COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
+            }
+        }
+        COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+        keep_small(number, (lease, list), Vec::new());
     }
 
     /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
