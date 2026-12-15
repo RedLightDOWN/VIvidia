@@ -40,7 +40,16 @@ fn parse_window_frames(raw: Option<&str>) -> u64 {
 #[inline]
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_enabled(std::env::var("VICTORY_TIER_PROFILE").ok().as_deref()))
+    *ON.get_or_init(|| {
+        let on = parse_enabled(std::env::var("VICTORY_TIER_PROFILE").ok().as_deref());
+        if on {
+            tracing::info!(
+                window = window_frames(),
+                "tier_profile: Stage 1 observation enabled (no routing changes)"
+            );
+        }
+        on
+    })
 }
 
 fn window_frames() -> u64 {
@@ -301,11 +310,11 @@ pub(crate) fn retire_region(id: u64) {
 
 /// Advances the profiling frame counter and emits a class/heatmap summary every
 /// `REPORT_INTERVAL_FRAMES` frames when `VICTORY_TIER_PROFILE=1`.
-pub(crate) fn on_frame(frame: u64) {
+pub(crate) fn on_frame(_frame: u64) {
     if !enabled() {
         return;
     }
-    FRAME.store(frame, Ordering::Relaxed);
+    let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
     let window = window_frames();
     with_state(|s| {
         if frame < s.last_report_frame.saturating_add(REPORT_INTERVAL_FRAMES) {
@@ -315,6 +324,7 @@ pub(crate) fn on_frame(frame: u64) {
         let stale_cutoff = frame.saturating_sub(window.saturating_mul(4));
         s.regions.retain(|_, r| r.last_seen_frame >= stale_cutoff);
         if s.regions.is_empty() {
+            tracing::info!(frame, window, regions = 0, "tier_profile: no active regions in window");
             return;
         }
 
