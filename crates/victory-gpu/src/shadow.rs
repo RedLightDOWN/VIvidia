@@ -146,6 +146,8 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Lock-free per-region telemetry & hybrid memory tiering state.
+    tier: Arc<crate::tier_profile::RegionSlot>,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -1920,7 +1922,9 @@ fn idle_window_test() -> impl Fn(&Shadow) -> bool {
     move |s| {
         let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
         !s.owned
-            && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+            && !s.tier.is_cowrite_locked()
+            && (crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+                || s.tier.is_cold_evictable())
             && crate::host::references(&s.buffer) == 1
     }
 }
@@ -2210,7 +2214,7 @@ impl Shadow {
             return;
         }
         let len = len.min(self.start + self.len - address);
-        crate::tier_profile::record_gpu_read(self.id, self.start, self.len, address, len);
+        self.tier.record_gpu_read(len);
         list.defer_refresh(self, address as usize, len as usize, ask);
     }
 
@@ -2246,6 +2250,7 @@ impl Shadow {
     /// while that lock was open (`crate::bufobj::opened`).
     pub(crate) fn owned_use(self: &Arc<Self>, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) -> bool {
         let len = asked.min(self.start + self.len - address);
+        self.tier.record_gpu_read(len);
         let first = list.hold_copy(self);
         // A buffer object's copy: its truth is title memory, which is not
         // the GPU's. A list that uses it while a write lock on it is open is
@@ -2288,6 +2293,7 @@ impl Shadow {
             return;
         }
         let len = len.min(self.start + self.len - address);
+        self.tier.record_gpu_read(len);
         list.defer_exact(self, address as usize, len as usize, ask);
     }
 
@@ -2307,6 +2313,11 @@ impl Shadow {
         let chunks = (pages as usize).div_ceil(cold_skip::CHUNK_PAGES);
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
+        let id = {
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        };
+        let tier = crate::tier_profile::RegionSlot::new(id, start, len);
         Shadow {
             buffer,
             host_shape: std::sync::OnceLock::new(),
@@ -2324,10 +2335,7 @@ impl Shadow {
             used: AtomicU64::new(crate::host::moment()),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
-            id: {
-                static NEXT: AtomicU64 = AtomicU64::new(1);
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            },
+            id,
             card: None,
             seen: AtomicU64::new(u64::MAX),
             window: false,
@@ -2341,6 +2349,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            tier,
         }
     }
 
@@ -2602,6 +2611,8 @@ impl Shadow {
         // nothing comes back (the title's CPU reads none of it). The list
         // holds it, as any copy it uses.
         if self.fed {
+            let clamped = len.min(self.left(address));
+            self.tier.record_gpu_write(address, clamped);
             list.hold_copy(self);
             return;
         }
@@ -2610,6 +2621,7 @@ impl Shadow {
         // class's rule. The object leaves the class (mirrored from its next
         // lookup); what these shaders write stays in this copy.
         if let Some(object) = &self.uploaded {
+            self.tier.record_gpu_write(address, len);
             object.leave(crate::bufobj::Leave::ShaderWrites);
             list.hold_copy(self);
             return;
@@ -2617,11 +2629,13 @@ impl Shadow {
         // Memory the GPU owns: what shaders write stays in the copy; of a
         // readback object it is copied back behind the submission.
         if self.owned {
+            self.tier.record_gpu_write(address, len);
             if self.pieces {
                 crate::pieces::gpu_written(address, len);
             }
             list.hold_copy(self);
-            if self.readback.is_some() {
+            if self.readback.is_some() && !self.tier.should_skip_routine_copy_back() {
+                self.tier.record_cpu_read_after_gpu_write();
                 list.note_readback(self, address as usize, len as usize);
             }
             #[cfg(feature = "diagnostics")]
@@ -2673,10 +2687,14 @@ impl Shadow {
             return;
         }
         if self.mapped {
+            self.tier.is_rebar_wc.store(true, Ordering::Relaxed);
             MAPPED[3].fetch_add(1, Ordering::Relaxed);
         }
         let range = (address, address + len);
-        crate::tier_profile::record_gpu_write(self.id, self.start, self.len, address as u64, len as u64);
+        self.tier.record_gpu_write(address as u64, len as u64);
+        if self.tier.should_skip_routine_copy_back() {
+            return;
+        }
         let mut pending = locked(&self.pending, 2);
         #[cfg(feature = "diagnostics")]
         {
@@ -2780,7 +2798,7 @@ impl Shadow {
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Vec<(usize, usize)>) -> usize {
         let _zone = victory_tracy::zone!("what shaders wrote: copy back");
         // (Memory the GPU owns has no declared ranges to put back.)
-        if self.owned {
+        if self.owned || self.tier.rebar_forbids_cpu_read() {
             return 0;
         }
         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -2829,13 +2847,7 @@ impl Shadow {
             crate::copystat::add(crate::copystat::C::BackSyncUs, syncing.elapsed().as_micros() as u64);
         }
         if written > 0 {
-            crate::tier_profile::record_cpu_read_after_gpu_write(
-                self.id,
-                self.start,
-                self.len,
-                address as u64,
-                len as u64,
-            );
+            self.tier.record_cpu_read_after_gpu_write();
         }
         written
     }
@@ -3162,7 +3174,7 @@ impl Shadow {
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
         let _zone = victory_tracy::zone_fine!("mirror: bring a range up to date");
         // Memory the GPU owns: the copy holds its bytes.
-        if self.owned {
+        if self.owned || self.tier.rebar_forbids_cpu_read() {
             return 0;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -3589,14 +3601,7 @@ impl Shadow {
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
         self.card_changed(from - start, to - start);
         if from < to {
-            crate::tier_profile::record_cpu_write(
-                self.id,
-                self.start,
-                self.len,
-                from as u64,
-                (to - from) as u64,
-                (to - from) as u64,
-            );
+            self.tier.record_cpu_write(from as u64, (to - from) as u64, (to - from) as u64);
         }
         to - from
     }

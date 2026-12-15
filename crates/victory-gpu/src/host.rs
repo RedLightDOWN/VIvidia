@@ -8325,6 +8325,55 @@ impl Host {
         DEVICE.get_or_init(|| self.device.cast().ok()).as_ref()
     }
 
+    /// Stage 3 (Class C): Maps 64 KiB-aligned host memory into a GPU-visible L0
+    /// heap via `ID3D12Device3::OpenExistingHeapFromAddress` and places a read-only
+    /// buffer resource over `[address, address + len)`.
+    #[allow(dead_code)]
+    pub(crate) fn open_existing_heap_from_address(
+        &self,
+        address: *const u8,
+        len: u64,
+    ) -> Option<(ID3D12Heap, ID3D12Resource)> {
+        if address.is_null() || len == 0 || (address as usize) % (64 * 1024) != 0 {
+            return None;
+        }
+        let device3: ID3D12Device3 = self.device.cast().ok()?;
+        let aligned_len = len.next_multiple_of(64 * 1024);
+        // SAFETY: `address` is 64 KiB aligned and backed by committed host memory.
+        let heap: ID3D12Heap = unsafe {
+            device3
+                .OpenExistingHeapFromAddress(address.cast())
+                .ok()?
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: aligned_len,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let mut resource: Option<ID3D12Resource> = None;
+        // SAFETY: `heap` is valid for `aligned_len` bytes and `GENERIC_READ` matches L0 read-only use.
+        unsafe {
+            self.device
+                .CreatePlacedResource(
+                    &heap,
+                    0,
+                    &desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut resource,
+                )
+                .ok()?;
+        }
+        resource.map(|r| (heap, r))
+    }
+
     /// Whether the host GPU supports the depth bounds test; logged once.
     pub(crate) fn depth_bounds(&self) -> bool {
         static BOUNDS: OnceLock<bool> = OnceLock::new();
