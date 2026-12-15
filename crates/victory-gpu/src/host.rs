@@ -625,6 +625,7 @@ struct CopyRetire {
     _pieces: Vec<CopyUp>,
     _up: Vec<crate::shadow::OwnedSend>,
     _heap: Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
+    _extra: Vec<ID3D12Resource>,
 }
 
 struct CopyJob {
@@ -955,8 +956,15 @@ fn submit_copy_refs_with(
 }
 
 impl CopyWorkerState {
-    fn process(&mut self, job: CopyJob) {
+    fn process(&mut self, mut job: CopyJob) {
         let _zone = victory_tracy::zone!("copy_worker_process");
+        let extra_keep = if let Some((queued, buffer)) = job.heap.take() {
+            let (deduped, extra) = crate::heapfeed::dedup_queued_fast(queued);
+            job.heap = Some((deduped, buffer));
+            extra
+        } else {
+            Vec::new()
+        };
         if let Some(t) = job.wait_tiles
             && t > self.local_tiles_waited
         {
@@ -997,6 +1005,7 @@ impl CopyWorkerState {
                 _pieces: job.pieces,
                 _up: job.up,
                 _heap: job.heap,
+                _extra: extra_keep,
             },
         ));
         // SAFETY: plain fence value query.

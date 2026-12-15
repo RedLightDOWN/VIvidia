@@ -1767,6 +1767,98 @@ fn take_queued_pieces<T>(
     }
 }
 
+/// O(N log N) sweep-line deduplication for `CopyWorker`: trims earlier
+/// overlapping `Queued` entries so only the latest write at every byte is sent,
+/// producing disjoint `at`-sorted spans with zero `COPY_DEST -> COPY_DEST`
+/// barriers on the CopyQueue. Runs on the `CopyWorker` thread (0 ms on main).
+pub(crate) fn dedup_queued_fast(queued: Vec<Queued>) -> (Vec<Queued>, Vec<ID3D12Resource>) {
+    use std::collections::BinaryHeap;
+    if queued.len() <= 1 || !heapfeed_dedup_on() {
+        return (queued, Vec::new());
+    }
+    let n = queued.len();
+    let mut events: Vec<(u64, u32, bool)> = Vec::with_capacity(n * 2);
+    for (idx, q) in queued.iter().enumerate() {
+        if q.len == 0 {
+            continue;
+        }
+        let end = q.at.saturating_add(q.len);
+        events.push((q.at, idx as u32, true));
+        events.push((end, idx as u32, false));
+    }
+    if events.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    // Sort by position ascending; at the same position process ends before starts
+    // (or either order since intervals are half-open `[at, end)` and we advance `prev_pos < pos`).
+    events.sort_unstable_by_key(|&(pos, idx, is_start)| (pos, u8::from(is_start), idx));
+
+    let mut active: BinaryHeap<u32> = BinaryHeap::new();
+    let mut dead = vec![false; n];
+    let mut out: Vec<Queued> = Vec::with_capacity(n);
+    let mut prev_pos = events[0].0;
+    let mut i = 0usize;
+    while i < events.len() {
+        let pos = events[i].0;
+        if pos > prev_pos {
+            while let Some(&top) = active.peek() {
+                if dead[top as usize] {
+                    active.pop();
+                } else {
+                    break;
+                }
+            }
+            if let Some(&winner) = active.peek() {
+                let w = &queued[winner as usize];
+                let seg_len = pos - prev_pos;
+                let seg_off = w.offset + (prev_pos - w.at);
+                if let Some(last) = out.last_mut()
+                    && last.at + last.len == prev_pos
+                    && last.buffer == w.buffer
+                    && last.offset + last.len == seg_off
+                    && last.arena == w.arena
+                {
+                    last.len += seg_len;
+                } else {
+                    out.push(Queued {
+                        buffer: w.buffer.clone(),
+                        offset: seg_off,
+                        arena: w.arena,
+                        at: prev_pos,
+                        len: seg_len,
+                        pieces: 0,
+                    });
+                }
+            }
+            prev_pos = pos;
+        }
+        while i < events.len() && events[i].0 == pos {
+            let (_, idx, is_start) = events[i];
+            if is_start {
+                active.push(idx);
+            } else {
+                dead[idx as usize] = true;
+            }
+            i += 1;
+        }
+    }
+    let extra_keep: Vec<ID3D12Resource> = queued
+        .into_iter()
+        .filter(|q| q.arena.is_none())
+        .map(|q| q.buffer)
+        .collect();
+    (out, extra_keep)
+}
+
+fn heapfeed_dedup_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VICTORY_HEAPFEED_DEDUP").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
+
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
