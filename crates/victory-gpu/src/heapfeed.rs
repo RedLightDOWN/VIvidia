@@ -1767,93 +1767,6 @@ fn take_queued_pieces<T>(
     }
 }
 
-fn heapfeed_dedup_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("VICTORY_HEAPFEED_DEDUP").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        })
-    })
-}
-
-/// Trims earlier arena-backed `Queued` copies against later overlapping copies
-/// in the same send so the CopyQueue receives disjoint, barrier-free spans
-/// carrying only the latest bytes at every offset.
-fn dedup_queued(queued: Vec<Queued>) -> Vec<Queued> {
-    if queued.len() <= 1 || !heapfeed_dedup_on() {
-        return queued;
-    }
-    let mut written: Vec<(u64, u64)> = Vec::new();
-    let mut out: Vec<Queued> = Vec::with_capacity(queued.len());
-    for q in queued.into_iter().rev() {
-        if q.len == 0 {
-            continue;
-        }
-        let q_end = q.at + q.len;
-        // Subtract `written` (sorted disjoint intervals) from `[q.at, q_end)`.
-        let mut cursor = q.at;
-        let mut idx = written.partition_point(|&(_, e)| e <= q.at);
-        let mut had_uncovered = false;
-        while idx < written.len() && written[idx].0 < q_end {
-            let (w_start, w_end) = written[idx];
-            if cursor < w_start {
-                let seg_end = w_start.min(q_end);
-                out.push(Queued {
-                    buffer: q.buffer.clone(),
-                    offset: q.offset + (cursor - q.at),
-                    arena: q.arena,
-                    at: cursor,
-                    len: seg_end - cursor,
-                    pieces: 0,
-                });
-                had_uncovered = true;
-            }
-            if w_end >= q_end {
-                cursor = q_end;
-                break;
-            }
-            cursor = cursor.max(w_end);
-            idx += 1;
-        }
-        if cursor < q_end {
-            out.push(Queued {
-                buffer: q.buffer.clone(),
-                offset: q.offset + (cursor - q.at),
-                arena: q.arena,
-                at: cursor,
-                len: q_end - cursor,
-                pieces: 0,
-            });
-            had_uncovered = true;
-        }
-        // Keep `arena.is_none()` standalone buffers retired even if fully overwritten.
-        if !had_uncovered && q.arena.is_none() {
-            out.push(Queued {
-                buffer: q.buffer,
-                offset: q.offset,
-                arena: None,
-                at: q.at,
-                len: q.len,
-                pieces: 0,
-            });
-        }
-        // Merge `[q.at, q_end)` into sorted disjoint `written`.
-        let mut ins = written.partition_point(|&(_, e)| e < q.at);
-        let mut new_start = q.at;
-        let mut new_end = q_end;
-        let mut remove_end = ins;
-        while remove_end < written.len() && written[remove_end].0 <= new_end {
-            new_start = new_start.min(written[remove_end].0);
-            new_end = new_end.max(written[remove_end].1);
-            remove_end += 1;
-        }
-        written.splice(ins..remove_end, std::iter::once((new_start, new_end)));
-        let _ = &mut ins;
-    }
-    out.sort_unstable_by_key(|q| q.at);
-    out
-}
-
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
@@ -1868,7 +1781,6 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
         let heap = feed.heap.as_ref()?;
         (queued, heap.shadow.buffer.clone())
     };
-    let queued = dedup_queued(queued);
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -2212,72 +2124,6 @@ mod tests {
         );
         assert!(!feed.flag.load(Ordering::Acquire));
         assert_eq!(drained_pieces.load(Ordering::Relaxed), PRODUCERS * ITEMS_PER_PRODUCER);
-    }
-
-    #[test]
-    fn dedup_queued_trims_overlaps_preserving_latest_bytes() {
-        let mut ref_buf = vec![0u8; 512];
-        let mut present = vec![false; 512];
-        let ops: &[(usize, usize, u8)] = &[
-            (0, 100, 1),
-            (50, 150, 2),
-            (20, 80, 3),
-            (200, 300, 4),
-            (250, 260, 5),
-            (140, 210, 6),
-        ];
-        for &(at, end, val) in ops {
-            for i in at..end {
-                ref_buf[i] = val;
-                present[i] = true;
-            }
-        }
-        let mut written: Vec<(u64, u64)> = Vec::new();
-        let mut out: Vec<(u64, u64, u8)> = Vec::new();
-        for &(at, end, val) in ops.iter().rev() {
-            let (q_at, q_end) = (at as u64, end as u64);
-            let mut cursor = q_at;
-            let mut idx = written.partition_point(|&(_, e)| e <= q_at);
-            while idx < written.len() && written[idx].0 < q_end {
-                let (w_start, w_end) = written[idx];
-                if cursor < w_start {
-                    out.push((cursor, w_start.min(q_end), val));
-                }
-                if w_end >= q_end {
-                    cursor = q_end;
-                    break;
-                }
-                cursor = cursor.max(w_end);
-                idx += 1;
-            }
-            if cursor < q_end {
-                out.push((cursor, q_end, val));
-            }
-            let ins = written.partition_point(|&(_, e)| e < q_at);
-            let mut new_start = q_at;
-            let mut new_end = q_end;
-            let mut remove_end = ins;
-            while remove_end < written.len() && written[remove_end].0 <= new_end {
-                new_start = new_start.min(written[remove_end].0);
-                new_end = new_end.max(written[remove_end].1);
-                remove_end += 1;
-            }
-            written.splice(ins..remove_end, std::iter::once((new_start, new_end)));
-        }
-        out.sort_unstable_by_key(|x| x.0);
-        for w in out.windows(2) {
-            assert!(w[0].1 <= w[1].0, "overlapping output spans: {w:?}");
-        }
-        let mut got = vec![0u8; 512];
-        let mut got_present = vec![false; 512];
-        for (a, b, val) in out {
-            for i in a as usize..b as usize {
-                got[i] = val;
-                got_present[i] = true;
-            }
-        }
-        assert_eq!(got, ref_buf);
-        assert_eq!(got_present, present);
     }
 
     #[test]
