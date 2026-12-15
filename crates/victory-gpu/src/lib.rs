@@ -63,6 +63,7 @@ mod fsrfg;
 mod mvfg;
 pub mod capture;
 pub mod console;
+pub(crate) mod tier_profile;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;

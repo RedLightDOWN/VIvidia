@@ -17738,6 +17738,7 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = victory_tracy::zone!("present: copy and Present");
+        crate::tier_profile::on_frame(frame);
         self.flush_copy_worker();
         if present_settle_mode() == PresentSettleMode::Always {
             settle_now(WHY_SYNC);

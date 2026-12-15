@@ -1789,6 +1789,7 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        crate::tier_profile::retire_region(self.id);
         let window = self.window;
         if self.mapped {
             MAPPED[0].fetch_sub(self.len, Ordering::Relaxed);
@@ -2209,6 +2210,7 @@ impl Shadow {
             return;
         }
         let len = len.min(self.start + self.len - address);
+        crate::tier_profile::record_gpu_read(self.id, self.start, self.len, address, len);
         list.defer_refresh(self, address as usize, len as usize, ask);
     }
 
@@ -2674,6 +2676,7 @@ impl Shadow {
             MAPPED[3].fetch_add(1, Ordering::Relaxed);
         }
         let range = (address, address + len);
+        crate::tier_profile::record_gpu_write(self.id, self.start, self.len, address as u64, len as u64);
         let mut pending = locked(&self.pending, 2);
         #[cfg(feature = "diagnostics")]
         {
@@ -2824,6 +2827,15 @@ impl Shadow {
             // view memory, each a walk of its guards.
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::BackSyncUs, syncing.elapsed().as_micros() as u64);
+        }
+        if written > 0 {
+            crate::tier_profile::record_cpu_read_after_gpu_write(
+                self.id,
+                self.start,
+                self.len,
+                address as u64,
+                len as u64,
+            );
         }
         written
     }
@@ -3576,6 +3588,16 @@ impl Shadow {
         let at = unsafe { self.data.add(from - start) };
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
         self.card_changed(from - start, to - start);
+        if from < to {
+            crate::tier_profile::record_cpu_write(
+                self.id,
+                self.start,
+                self.len,
+                from as u64,
+                (to - from) as u64,
+                (to - from) as u64,
+            );
+        }
         to - from
     }
 
