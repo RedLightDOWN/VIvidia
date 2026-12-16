@@ -103,6 +103,9 @@ pub(crate) struct Host {
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
     copy_waited: Mutex<[u64; 2]>,
+    /// Serializes `take_for_send`/`take_preflush` + `copy_sent` + `CopyWorker::send`
+    /// (global lock order: `copy_send_mu` -> `heapfeed::feed`).
+    copy_send_mu: Mutex<()>,
     /// Dedicated worker for off-thread copy-queue command recording and submission.
     copy_worker: OnceLock<CopyWorker>,
     /// Signalled on the graphics queue behind each send that maps chunks
@@ -621,11 +624,41 @@ fn copies_on_graphics_on() -> bool {
     })
 }
 
+/// Whether `CopyWorker` splits large disjoint heap-copy batches across two
+/// concurrent copy-list recording threads (`VICTORY_COPY_PARALLEL`, default on;
+/// `0|off|false|no` disables).
+fn copy_parallel_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VICTORY_COPY_PARALLEL").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false" | "no"
+            )
+        })
+    })
+}
+
+/// Number of concurrent copy-recording threads (`VICTORY_COPY_PARALLEL_THREADS`,
+/// default `4`, clamped `1..=4`; returns `1` when `VICTORY_COPY_PARALLEL=0`).
+fn copy_parallel_threads() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        if !copy_parallel_on() {
+            return 1;
+        }
+        std::env::var("VICTORY_COPY_PARALLEL_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(4)
+            .clamp(1, 4)
+    })
+}
+
 struct CopyRetire {
     _pieces: Vec<CopyUp>,
     _up: Vec<crate::shadow::OwnedSend>,
     _heap: Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
-    _extra: Vec<ID3D12Resource>,
 }
 
 struct CopyJob {
@@ -642,6 +675,126 @@ struct CopyWorker {
     in_flight: std::sync::Arc<(std::sync::atomic::AtomicUsize, std::sync::Mutex<()>, std::sync::Condvar)>,
 }
 
+struct RecWork {
+    signal_val: u64,
+    to_ptr: usize,
+    queued_ptr: usize,
+    queued_len: usize,
+    spans_ptr: usize,
+    spans_len: usize,
+}
+
+struct RecDone {
+    cmd: ID3D12CommandList,
+    count: u64,
+    bytes: u64,
+}
+
+struct CopyRecorder {
+    tx_work: std::sync::mpsc::SyncSender<RecWork>,
+    rx_done: std::sync::mpsc::Receiver<RecDone>,
+}
+
+impl CopyRecorder {
+    fn spawn(name: String, device: ID3D12Device, copy_fence: ID3D12Fence) -> Self {
+        let (tx_work, rx_work) = std::sync::mpsc::sync_channel::<RecWork>(1);
+        let (tx_done, rx_done) = std::sync::mpsc::sync_channel::<RecDone>(1);
+        let err_name = name.clone();
+        std::thread::Builder::new()
+            .name(name)
+            .spawn(move || {
+                elevate_submit_thread();
+                let mut copy_lists: Vec<CopyList> = Vec::new();
+                while let Ok(work) = rx_work.recv() {
+                    let mut store = WorkerCopyStore {
+                        device: &device,
+                        copy_fence: &copy_fence,
+                        lists: &mut copy_lists,
+                    };
+                    let Some((lease, cmd)) = store.open() else {
+                        fail(format_args!("no list for the copy queue ({err_name})"));
+                    };
+                    // SAFETY: `CopyWorkerState::process` keeps `job.heap` and
+                    // `self.dedup_spans` live and immutable until `rx_done.recv()` returns.
+                    let (to, queued, spans) = unsafe {
+                        (
+                            &*(work.to_ptr as *const ID3D12Resource),
+                            std::slice::from_raw_parts(
+                                work.queued_ptr as *const crate::heapfeed::Queued,
+                                work.queued_len,
+                            ),
+                            std::slice::from_raw_parts(
+                                work.spans_ptr as *const crate::heapfeed::DedupSpan,
+                                work.spans_len,
+                            ),
+                        )
+                    };
+                    let mut bytes = 0u64;
+                    let count = spans.len() as u64;
+                    for s in spans {
+                        let from = &queued[s.src_idx as usize].buffer;
+                        // SAFETY: `cmd.list` is open and caller keeps both buffers alive.
+                        unsafe { cmd.list.CopyBufferRegion(to, s.at, from, s.offset, s.len) };
+                        bytes += s.len;
+                    }
+                    if let Err(e) = unsafe { cmd.list.Close() } {
+                        fail(format_args!("copy list ({err_name}) could not close ({e})"));
+                    }
+                    let base = cmd.cmd.clone();
+                    store.keep(work.signal_val, (lease, cmd));
+                    if tx_done.send(RecDone { cmd: base, count, bytes }).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("victory-copy-rec helper thread could not spawn");
+        Self { tx_work, rx_done }
+    }
+
+    fn dispatch(&self, work: RecWork) -> bool {
+        self.tx_work.send(work).is_ok()
+    }
+
+    fn recv(&self) -> RecDone {
+        self.rx_done
+            .recv()
+            .unwrap_or_else(|e| fail(format_args!("victory-copy-rec helper failed ({e})")))
+    }
+}
+
+fn recv_all(helpers: &[CopyRecorder], dispatched: usize) -> Vec<RecDone> {
+    helpers[..dispatched].iter().map(CopyRecorder::recv).collect()
+}
+
+fn execute_copy_batch(
+    copy_queue: &ID3D12CommandQueue,
+    cmd0: Option<ID3D12CommandList>,
+    dones: &[RecDone],
+) -> windows::core::Result<()> {
+    let mut exec_lists: [Option<ID3D12CommandList>; 4] = [None, None, None, None];
+    let mut n = 0usize;
+    if let Some(c) = cmd0 {
+        exec_lists[n] = Some(c);
+        n += 1;
+    }
+    for d in dones {
+        if n < exec_lists.len() {
+            exec_lists[n] = Some(d.cmd.clone());
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return Ok(());
+    }
+    // SAFETY: lists are closed copy command lists referencing live buffers.
+    unsafe {
+        crate::submitzones::host(|| {
+            copy_queue.ExecuteCommandLists(&exec_lists[..n]);
+            Ok(())
+        })
+    }
+}
+
 struct CopyWorkerState {
     device: ID3D12Device,
     copy_queue: ID3D12CommandQueue,
@@ -650,6 +803,9 @@ struct CopyWorkerState {
     local_tiles_waited: u64,
     copy_lists: Vec<CopyList>,
     pending_retire: std::collections::VecDeque<(u64, u64, CopyRetire)>,
+    dedup_scratch: crate::heapfeed::DedupScratch,
+    dedup_spans: Vec<crate::heapfeed::DedupSpan>,
+    rec_helpers: Vec<CopyRecorder>,
 }
 
 impl CopyWorker {
@@ -659,7 +815,7 @@ impl CopyWorker {
         copy_fence: ID3D12Fence,
         tiles_fence: ID3D12Fence,
     ) -> Self {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<CopyJob>(8);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<CopyJob>(32);
         let in_flight = std::sync::Arc::new((
             std::sync::atomic::AtomicUsize::new(0),
             std::sync::Mutex::new(()),
@@ -669,6 +825,7 @@ impl CopyWorker {
         std::thread::Builder::new()
             .name("victory-copy-submit".to_owned())
             .spawn(move || {
+                elevate_submit_thread();
                 let mut state = CopyWorkerState {
                     device,
                     copy_queue,
@@ -677,6 +834,9 @@ impl CopyWorker {
                     local_tiles_waited: 0,
                     copy_lists: Vec::new(),
                     pending_retire: std::collections::VecDeque::new(),
+                    dedup_scratch: crate::heapfeed::DedupScratch::new(),
+                    dedup_spans: Vec::new(),
+                    rec_helpers: Vec::new(),
                 };
                 while let Ok(job) = rx.recv() {
                     state.process(job);
@@ -688,6 +848,10 @@ impl CopyWorker {
             })
             .expect("victory-copy-submit thread could not spawn");
         Self { tx, in_flight }
+    }
+
+    fn in_flight_count(&self) -> usize {
+        self.in_flight.0.load(Ordering::Acquire)
     }
 
     fn send(&self, job: CopyJob) {
@@ -956,15 +1120,13 @@ fn submit_copy_refs_with(
 }
 
 impl CopyWorkerState {
-    fn process(&mut self, mut job: CopyJob) {
+    fn process(&mut self, job: CopyJob) {
         let _zone = victory_tracy::zone!("copy_worker_process");
-        let extra_keep = if let Some((queued, buffer)) = job.heap.take() {
-            let (deduped, extra) = crate::heapfeed::dedup_queued_fast(queued);
-            job.heap = Some((deduped, buffer));
-            extra
+        if let Some((ref queued, _)) = job.heap {
+            crate::heapfeed::dedup_queued_into(queued, &mut self.dedup_scratch, &mut self.dedup_spans);
         } else {
-            Vec::new()
-        };
+            self.dedup_spans.clear();
+        }
         if let Some(t) = job.wait_tiles
             && t > self.local_tiles_waited
         {
@@ -979,16 +1141,260 @@ impl CopyWorkerState {
                 crate::pieces::copies_waited();
             }
         }
-        let total = job.pieces.len() + job.up.len() + job.heap.as_ref().map_or(0, |(q, _)| q.len());
-        let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
-        push_copy_refs(&job.pieces, &job.up, job.heap.as_ref(), &mut copies);
-        let mut store = WorkerCopyStore {
-            device: &self.device,
-            copy_fence: &self.copy_fence,
-            lists: &mut self.copy_lists,
+        let max_t = copy_parallel_threads();
+        let n_threads = if job.heap.is_some() {
+            let len = self.dedup_spans.len();
+            if max_t >= 4 && len >= 256 {
+                4
+            } else if max_t >= 2 && len >= 128 {
+                2
+            } else {
+                1
+            }
+        } else {
+            1
         };
-        let _ = submit_copy_refs_with(&self.copy_queue, job.signal_val, &copies, &mut store);
-        drop(copies);
+        if let Some((ref queued, ref buffer)) = job.heap
+            && n_threads > 1
+        {
+            while self.rec_helpers.len() < n_threads - 1 {
+                let id = self.rec_helpers.len() + 1;
+                self.rec_helpers.push(CopyRecorder::spawn(
+                    format!("victory-copy-rec{id}"),
+                    self.device.clone(),
+                    self.copy_fence.clone(),
+                ));
+            }
+            let chunk = self.dedup_spans.len().div_ceil(n_threads);
+            let head = &self.dedup_spans[..chunk];
+            let mut dispatched = 0usize;
+            for h_idx in 0..(n_threads - 1) {
+                let start = ((h_idx + 1) * chunk).min(self.dedup_spans.len());
+                let end = ((h_idx + 2) * chunk).min(self.dedup_spans.len());
+                let tail = &self.dedup_spans[start..end];
+                if tail.is_empty() {
+                    break;
+                }
+                if !self.rec_helpers[h_idx].dispatch(RecWork {
+                    signal_val: job.signal_val,
+                    to_ptr: (buffer as *const ID3D12Resource) as usize,
+                    queued_ptr: queued.as_ptr() as usize,
+                    queued_len: queued.len(),
+                    spans_ptr: tail.as_ptr() as usize,
+                    spans_len: tail.len(),
+                }) {
+                    break;
+                }
+                dispatched += 1;
+            }
+            if job.pieces.is_empty() && job.up.is_empty() {
+                let mut store = WorkerCopyStore {
+                    device: &self.device,
+                    copy_fence: &self.copy_fence,
+                    lists: &mut self.copy_lists,
+                };
+                let t_open = std::time::Instant::now();
+                let Some((lease, cmd)) = store.open() else {
+                    let _ = recv_all(&self.rec_helpers, dispatched);
+                    fail(format_args!("no list for the copy queue"));
+                };
+                COPY_SUB_US[2].fetch_add(t_open.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let t_exec = std::time::Instant::now();
+                let mut bytes = 0u64;
+                for s in head {
+                    let from = &queued[s.src_idx as usize].buffer;
+                    // SAFETY: `cmd.list` is open and `job.heap` stays alive through execution.
+                    unsafe { cmd.list.CopyBufferRegion(buffer, s.at, from, s.offset, s.len) };
+                    bytes += s.len;
+                }
+                let close_res = unsafe { cmd.list.Close() };
+                let dones = recv_all(&self.rec_helpers, dispatched);
+                if let Err(e) = close_res {
+                    fail(format_args!("copies could not close on the copy queue ({e})"));
+                }
+                let sent = execute_copy_batch(&self.copy_queue, Some(cmd.cmd.clone()), &dones);
+                COPY_SUB_US[3].fetch_add(t_exec.elapsed().as_micros() as u64, Ordering::Relaxed);
+                COPY_SUB_US[4].fetch_add(1, Ordering::Relaxed);
+                if let Err(e) = sent {
+                    fail(format_args!("copies could not be sent on the copy queue ({e})"));
+                }
+                store.keep(job.signal_val, (lease, cmd));
+                let heap_idx = 2 * (CopyClass::Heap as usize);
+                let done_count: u64 = dones.iter().map(|d| d.count).sum();
+                let done_bytes: u64 = dones.iter().map(|d| d.bytes).sum();
+                COPY_COUNTS[heap_idx].fetch_add(head.len() as u64 + done_count, Ordering::Relaxed);
+                COPY_COUNTS[heap_idx + 1].fetch_add(bytes + done_bytes, Ordering::Relaxed);
+                COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+            } else {
+                let total = job.pieces.len() + job.up.len() + head.len();
+                let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
+                push_copy_refs(&job.pieces, &job.up, None, &mut copies);
+                for s in head {
+                    copies.push(CopyRef {
+                        class: CopyClass::Heap,
+                        to: buffer,
+                        from: &queued[s.src_idx as usize].buffer,
+                        offset: s.offset,
+                        at: s.at,
+                        len: s.len,
+                    });
+                }
+                let opt = crate::perf_flags::opt_copy_batch();
+                let info = |i: usize| {
+                    let c = &copies[i];
+                    (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
+                };
+                let t_prep = std::time::Instant::now();
+                let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(&copies));
+                COPY_SUB_US[1].fetch_add(t_prep.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let count = runs.len();
+                let mut store = WorkerCopyStore {
+                    device: &self.device,
+                    copy_fence: &self.copy_fence,
+                    lists: &mut self.copy_lists,
+                };
+                if count == 0 {
+                    let dones = recv_all(&self.rec_helpers, dispatched);
+                    if !dones.is_empty() {
+                        let t_exec = std::time::Instant::now();
+                        let sent = execute_copy_batch(&self.copy_queue, None, &dones);
+                        COPY_SUB_US[3].fetch_add(t_exec.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        COPY_SUB_US[4].fetch_add(1, Ordering::Relaxed);
+                        if let Err(e) = sent {
+                            fail(format_args!("copies could not be sent on the copy queue ({e})"));
+                        }
+                        let heap_idx = 2 * (CopyClass::Heap as usize);
+                        let done_count: u64 = dones.iter().map(|d| d.count).sum();
+                        let done_bytes: u64 = dones.iter().map(|d| d.bytes).sum();
+                        COPY_COUNTS[heap_idx].fetch_add(done_count, Ordering::Relaxed);
+                        COPY_COUNTS[heap_idx + 1].fetch_add(done_bytes, Ordering::Relaxed);
+                        COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+                    }
+                } else {
+                    let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
+                        runs.emit(k, info, opt, |i, len| {
+                            let c = &copies[i];
+                            // SAFETY: the list is open and caller keeps both buffers alive.
+                            unsafe { list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len) };
+                            local[2 * c.class as usize] += 1;
+                            local[2 * c.class as usize + 1] += len;
+                        });
+                    };
+                    let t_open = std::time::Instant::now();
+                    let Some((lease, cmd)) = store.open() else {
+                        let _ = recv_all(&self.rec_helpers, dispatched);
+                        fail(format_args!("no list for the copy queue"));
+                    };
+                    COPY_SUB_US[2].fetch_add(t_open.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    let mut local = [0u64; 2 * COPY_CLASSES];
+                    let t_exec = std::time::Instant::now();
+                    let use_single_batch = count == 1 || (opt && cmd.list7.is_some());
+                    if use_single_batch {
+                        if count > 1
+                            && let Some(ref list7) = cmd.list7
+                        {
+                            let global = D3D12_GLOBAL_BARRIER {
+                                SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                                SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                                AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+                                AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
+                            };
+                            let group = D3D12_BARRIER_GROUP {
+                                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                                NumBarriers: 1,
+                                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
+                            };
+                            for r_idx in 0..count {
+                                if r_idx > 0 {
+                                    unsafe { list7.Barrier(&[group]) };
+                                }
+                                emit_run(&cmd.list, r_idx, &mut local);
+                            }
+                        } else {
+                            emit_run(&cmd.list, 0, &mut local);
+                        }
+                    } else {
+                        emit_run(&cmd.list, 0, &mut local);
+                    }
+                    let close_res = unsafe { cmd.list.Close() };
+                    let dones = recv_all(&self.rec_helpers, dispatched);
+                    if let Err(e) = close_res {
+                        fail(format_args!("copies could not close on the copy queue ({e})"));
+                    }
+                    let sent = execute_copy_batch(&self.copy_queue, Some(cmd.cmd.clone()), &dones);
+                    COPY_SUB_US[3].fetch_add(t_exec.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    COPY_SUB_US[4].fetch_add(1, Ordering::Relaxed);
+                    if let Err(e) = sent {
+                        fail(format_args!("copies could not be sent on the copy queue ({e})"));
+                    }
+                    store.keep(job.signal_val, (lease, cmd));
+                    let heap_idx = 2 * (CopyClass::Heap as usize);
+                    local[heap_idx] += dones.iter().map(|d| d.count).sum::<u64>();
+                    local[heap_idx + 1] += dones.iter().map(|d| d.bytes).sum::<u64>();
+                    for (idx, val) in local.into_iter().enumerate() {
+                        if val != 0 {
+                            COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
+                        }
+                    }
+                    COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+                    if !use_single_batch {
+                        for r_idx in 1..count {
+                            let t_open = std::time::Instant::now();
+                            let Some((lease, cmd)) = store.open() else {
+                                fail(format_args!("no list for the copy queue"));
+                            };
+                            COPY_SUB_US[2].fetch_add(t_open.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            let mut local_r = [0u64; 2 * COPY_CLASSES];
+                            let t_exec = std::time::Instant::now();
+                            let sent = unsafe {
+                                crate::submitzones::host(|| -> windows::core::Result<()> {
+                                    emit_run(&cmd.list, r_idx, &mut local_r);
+                                    cmd.list.Close()?;
+                                    self.copy_queue.ExecuteCommandLists(&[Some(cmd.cmd.clone())]);
+                                    Ok(())
+                                })
+                            };
+                            COPY_SUB_US[3].fetch_add(t_exec.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            COPY_SUB_US[4].fetch_add(1, Ordering::Relaxed);
+                            if let Err(e) = sent {
+                                fail(format_args!("copies could not be sent on the copy queue ({e})"));
+                            }
+                            store.keep(job.signal_val, (lease, cmd));
+                            for (idx, val) in local_r.into_iter().enumerate() {
+                                if val != 0 {
+                                    COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
+                                }
+                            }
+                            COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                drop(copies);
+            }
+        } else {
+            let total = job.pieces.len() + job.up.len() + self.dedup_spans.len();
+            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
+            push_copy_refs(&job.pieces, &job.up, None, &mut copies);
+            if let Some((ref queued, ref buffer)) = job.heap {
+                for s in &self.dedup_spans {
+                    copies.push(CopyRef {
+                        class: CopyClass::Heap,
+                        to: buffer,
+                        from: &queued[s.src_idx as usize].buffer,
+                        offset: s.offset,
+                        at: s.at,
+                        len: s.len,
+                    });
+                }
+            }
+            let mut store = WorkerCopyStore {
+                device: &self.device,
+                copy_fence: &self.copy_fence,
+                lists: &mut self.copy_lists,
+            };
+            let _ = submit_copy_refs_with(&self.copy_queue, job.signal_val, &copies, &mut store);
+            drop(copies);
+        }
         // SAFETY: `copy_queue` and `copy_fence` belong to this device, and `job.signal_val`
         // is strictly monotonic across `CopyWorker` jobs.
         if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, job.signal_val) } {
@@ -1005,7 +1411,6 @@ impl CopyWorkerState {
                 _pieces: job.pieces,
                 _up: job.up,
                 _heap: job.heap,
-                _extra: extra_keep,
             },
         ));
         // SAFETY: plain fence value query.
@@ -2191,6 +2596,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
                     };
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
+                set_thread_eco_qos();
                 while let Ok((bytes, batch)) = rx.recv() {
                     drop(batch);
                     if bytes != 0 {
@@ -2482,6 +2888,33 @@ static GPU_WAIT_US: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::ato
 /// Sub-timers inside `small_and_heap_send`'s copy phase (`cp`):
 /// 0=sparse, 1=copy_runs_prepare, 2=copy_list_open, 3=copy_emit_exec, 4=copy_exec_calls.
 static COPY_SUB_US: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Outside-`preparing` submission & present phase timers (microseconds since last frame-rate line):
+/// 0=submitted.lock, 1=plan_block/settle, 2=sweep, 3=wait_slot, 4=object_send, 5=present_total, 6=present_dxgi.
+static PRE_SUBMIT_US: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+#[inline]
+fn record_present_timing(
+    frame: u64,
+    present_t0: std::time::Instant,
+    tier_us: u64,
+    flush_copy_us: u64,
+    dxgi_us: u64,
+) {
+    let present_us = present_t0.elapsed().as_micros() as u64;
+    PRE_SUBMIT_US[5].fetch_add(present_us, Ordering::Relaxed);
+    PRE_SUBMIT_US[6].fetch_add(dxgi_us, Ordering::Relaxed);
+    if present_us >= 100_000 {
+        tracing::warn!(
+            frame,
+            total_ms = format_args!("{:.1}", present_us as f64 / 1000.0),
+            tier_ms = format_args!("{:.1}", tier_us as f64 / 1000.0),
+            flush_copy_ms = format_args!("{:.1}", flush_copy_us as f64 / 1000.0),
+            dxgi_ms = format_args!("{:.1}", dxgi_us as f64 / 1000.0),
+            "hitch: Host::present exceeded 100 ms"
+        );
+    }
+}
 
 #[inline]
 fn prepare_breakdown_on() -> bool {
@@ -3059,6 +3492,37 @@ pub(crate) fn initialized<T>(cell: &OnceLock<Option<T>>) -> Option<&T> {
 /// initialize D3D12 just to read optional adapter counters.
 pub(crate) fn host_if_initialized() -> Option<&'static Host> {
     initialized(&HOST)
+}
+
+/// Non-blocking early drain of queued fed-heap copies onto `CopyWorker` so DMA
+/// uploads overlap with command-list recording ahead of `Host::submit`.
+pub(crate) fn try_preflush_heap() {
+    if !async_copy_submit_on() || copies_on_graphics_on() {
+        return;
+    }
+    let Some(host) = host_if_initialized() else {
+        return;
+    };
+    let Ok(_copy_guard) = host.copy_send_mu.try_lock() else {
+        return;
+    };
+    let worker = host.copy_worker();
+    if worker.in_flight_count() >= 6 {
+        return;
+    }
+    let tag = STARTED.load(Ordering::Acquire).saturating_add(2);
+    let Some((queued, buffer)) = crate::heapfeed::take_preflush(tag) else {
+        return;
+    };
+    let signal_val = host.copy_sent.fetch_add(1, Ordering::AcqRel) + 1;
+    worker.send(CopyJob {
+        number: tag,
+        signal_val,
+        wait_tiles: None,
+        pieces: Vec::new(),
+        up: Vec::new(),
+        heap: Some((queued, buffer)),
+    });
 }
 
 pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
@@ -3766,6 +4230,7 @@ fn create() -> windows::core::Result<Host> {
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
+            copy_send_mu: Mutex::new(()),
             copy_worker: OnceLock::new(),
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
@@ -7693,11 +8158,46 @@ fn lander() {
     }
 }
 
+/// Routes background housekeeping threads to Intel E-Cores via Windows 11
+/// Thread Director (`EcoQoS`) so they never contend with P-Core submission/title threads.
+pub(crate) fn set_thread_eco_qos() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+            ThreadPowerThrottling,
+        };
+        let state = THREAD_POWER_THROTTLING_STATE {
+            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        };
+        let _ = SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
+
+fn elevate_submit_thread() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
 /// The thread that looks at what queues hold once something was landed
 /// away from a queue's own calls ([`late`]; it takes locks a waiter may
 /// hold). It never ends; the process ends it.
 fn late_helper() {
     frame_thread();
+    elevate_submit_thread();
     loop {
         {
             let mut line = line();
@@ -8719,6 +9219,8 @@ impl Host {
         } else {
             (Vec::new(), owned_all)
         };
+        let copy_guard = (!copies_on_graphics_on() && async_copy_submit_on())
+            .then(|| self.copy_send_mu.lock().unwrap_or_else(|e| e.into_inner()));
         let heap = if crate::heapfeed::queued() {
             crate::heapfeed::take_for_send(number)
         } else {
@@ -8729,6 +9231,7 @@ impl Host {
         if total > 0 {
             let t_copy = std::time::Instant::now();
             if copies_on_graphics_on() {
+                drop(copy_guard);
                 if !pieces.is_empty() {
                     let t_sp = std::time::Instant::now();
                     crate::sparse::send(self);
@@ -8786,8 +9289,10 @@ impl Host {
                     up,
                     heap,
                 });
+                drop(copy_guard);
                 PREPARE_PHASES_US[17].fetch_add(t_copy.elapsed().as_micros() as u64, Ordering::Relaxed);
             } else {
+                drop(copy_guard);
                 if !pieces.is_empty() {
                     let t_sp = std::time::Instant::now();
                     crate::sparse::send(self);
@@ -11671,7 +12176,10 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
+        let t_lock = std::time::Instant::now();
         let mut submitted = submitted.unwrap_or_else(|| self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
+        let lock_us = t_lock.elapsed().as_micros() as u64;
+        PRE_SUBMIT_US[0].fetch_add(lock_us, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -11680,6 +12188,7 @@ impl Host {
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
+        let t_plan = std::time::Instant::now();
         if late {
             plan_card_order(runs);
         } else {
@@ -11702,15 +12211,23 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
+        let plan_us = t_plan.elapsed().as_micros() as u64;
+        PRE_SUBMIT_US[1].fetch_add(plan_us, Ordering::Relaxed);
         crate::submitzones::to(crate::submitzones::Place::Sweep);
+        let t_sweep = std::time::Instant::now();
         self.sweep(&mut submitted, late);
+        let sweep_us = t_sweep.elapsed().as_micros() as u64;
+        PRE_SUBMIT_US[2].fetch_add(sweep_us, Ordering::Relaxed);
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
+        let t_wait_slot = std::time::Instant::now();
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
         // The title's freed view slots whose lists have finished go back to its pool.
         crate::slotfree::send();
+        let wait_slot_us = t_wait_slot.elapsed().as_micros() as u64;
+        PRE_SUBMIT_US[3].fetch_add(wait_slot_us, Ordering::Relaxed);
         let this_submission = active.advance_started();
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
@@ -11742,7 +12259,24 @@ impl Host {
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
+        let t_obj_send = std::time::Instant::now();
         self.object_send(this_submission);
+        let obj_send_us = t_obj_send.elapsed().as_micros() as u64;
+        PRE_SUBMIT_US[4].fetch_add(obj_send_us, Ordering::Relaxed);
+        let pre_total_us = lock_us + plan_us + sweep_us + wait_slot_us + obj_send_us;
+        if pre_total_us >= 100_000 {
+            tracing::warn!(
+                total_ms = format_args!("{:.1}", pre_total_us as f64 / 1000.0),
+                lock_ms = format_args!("{:.1}", lock_us as f64 / 1000.0),
+                plan_ms = format_args!("{:.1}", plan_us as f64 / 1000.0),
+                sweep_ms = format_args!("{:.1}", sweep_us as f64 / 1000.0),
+                wait_slot_ms = format_args!("{:.1}", wait_slot_us as f64 / 1000.0),
+                obj_send_ms = format_args!("{:.1}", obj_send_us as f64 / 1000.0),
+                runs = runs.len(),
+                late,
+                "hitch: pre-submit phase exceeded 100 ms"
+            );
+        }
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -12094,6 +12628,17 @@ impl Host {
                 crate::heapfeed::send(self, this_submission);
             }
         }
+        // Submission `this_submission` is past its last take of the fed heap's
+        // copies and buffer objects' uploads: cut direct-write epochs and wait
+        // for any pre-cut in-place writes to drain before GPU lists run.
+        crate::heapfeed::cut(this_submission);
+        struct CutExecuted(u64);
+        impl Drop for CutExecuted {
+            fn drop(&mut self) {
+                crate::heapfeed::executed(self.0);
+            }
+        }
+        let _cut_executed = CutExecuted(this_submission);
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
         // concurrently with sparse/card_before/Touch::of prep work.
@@ -15849,6 +16394,7 @@ impl Meter {
         crate::overlay::perf::second(busy, copy_mb);
         crate::hostmem::second();
         crate::heapfeed::line(frames);
+    crate::shadow::object_direct_line(frames);
         copy_line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
@@ -16033,12 +16579,20 @@ impl Meter {
             );
             let lf = line_frames.max(1.0) * 1000.0;
             let ph: [f64; 20] = std::array::from_fn(|i| PREPARE_PHASES_US[i].swap(0, Ordering::Relaxed) as f64 / lf);
+            let ps: [f64; 7] = std::array::from_fn(|i| PRE_SUBMIT_US[i].swap(0, Ordering::Relaxed) as f64 / lf);
             let cs: [f64; 4] = std::array::from_fn(|i| COPY_SUB_US[i].swap(0, Ordering::Relaxed) as f64 / lf);
             let cp_calls = COPY_SUB_US[4].swap(0, Ordering::Relaxed) as f64 / line_frames.max(1.0);
-            if prepare_breakdown_on() || cpu >= 8.5 {
+            let low_busy = draws >= 1000.0 && busy.is_some_and(|b| b < 80.0);
+            if prepare_breakdown_on() || cpu >= 8.5 || low_busy {
                 tracing::info!(
                     "  prepare breakdown (ms/frame): ask_once={:.2} steps={:.2} preludes={:.2} flush={:.2} snap={:.2} sends={:.2} (tex={:.2} [mips={:.2} take={:.2} drain={:.2} due={:.2}] open={:.2} small={:.2} [tk={:.2} cp={:.2} (sp={:.2} pr={:.2} op={:.2} ex={:.2} n={:.1}) rt={:.2} rb={:.2}] sig={:.2}) sparse={:.2} card_before={:.2}",
                     ph[0], ph[1], ph[2], ph[3], ph[4], ph[5], ph[8], ph[12], ph[13], ph[14], ph[15], ph[9], ph[10], ph[16], ph[17], cs[0], cs[1], cs[2], cs[3], cp_calls, ph[18], ph[19], ph[11], ph[6], ph[7]
+                );
+            }
+            if prepare_breakdown_on() || low_busy || (ps[0] + ps[1] + ps[2] + ps[3] + ps[4] + ps[5]) >= 2.0 {
+                tracing::info!(
+                    "  outside-prepare breakdown (ms/frame): lock={:.2} plan_block={:.2} sweep={:.2} wait_slot={:.2} obj_send={:.2} present={:.2} (dxgi={:.2})",
+                    ps[0], ps[1], ps[2], ps[3], ps[4], ps[5], ps[6]
                 );
             }
             let gw: [f64; 11] = std::array::from_fn(|i| GPU_WAIT_US[i].swap(0, Ordering::Relaxed) as f64 / lf);
@@ -17936,8 +18490,13 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = victory_tracy::zone!("present: copy and Present");
+        let present_t0 = std::time::Instant::now();
+        let t_tier = std::time::Instant::now();
         crate::tier_profile::on_frame(frame);
+        let tier_us = t_tier.elapsed().as_micros() as u64;
+        let t_flush_copy = std::time::Instant::now();
         self.flush_copy_worker();
+        let flush_copy_us = t_flush_copy.elapsed().as_micros() as u64;
         if present_settle_mode() == PresentSettleMode::Always {
             settle_now(WHY_SYNC);
         }
@@ -18063,6 +18622,7 @@ impl Host {
         if !streamline
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
+            record_present_timing(frame, present_t0, tier_us, flush_copy_us, 0);
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -18188,9 +18748,11 @@ impl Host {
                 if streamline {
                     crate::slfg::after_present();
                 }
+                let dxgi_us = called.elapsed().as_micros() as u64;
                 if flown != 0 {
-                    present_ahead(flown, air, called.elapsed());
+                    present_ahead(flown, air, std::time::Duration::from_micros(dxgi_us));
                 }
+                record_present_timing(frame, present_t0, tier_us, flush_copy_us, dxgi_us);
             }
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
@@ -19022,6 +19584,68 @@ impl Host {
     /// with the heap: the buffer's bytes are the heap's, so a further buffer
     /// placed in the heap shows the same bytes from another first byte
     /// ([`Host::uav_buffer_from`]), also one from below the buffer's.
+    /// Whether `D3D12_HEAP_TYPE_GPU_UPLOAD` is supported by the device.
+    pub(crate) fn gpu_upload_supported(&self) -> bool {
+        static SUPPORTED: OnceLock<bool> = OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            // SAFETY: a plain query into a struct of its size.
+            let asked = unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS16,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            };
+            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
+        })
+    }
+
+    /// As [`Host::uav_buffer_in_heap`], in CPU-mapped card memory
+    /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`) for `VICTORY_HEAP_DIRECT=1`.
+    pub(crate) fn uav_buffer_in_mapped_heap(
+        &self,
+        pool: Pool,
+        size: u64,
+        lead: u64,
+    ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
+        if !crate::heapfeed::mapped_heap_allowed(self.gpu_upload_supported()) {
+            return None;
+        }
+        crate::made::at("card buffer", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: lead.saturating_add(size).max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let Some(heap) = made.ok().and(heap) else {
+            tracing::warn!(size, "host buffers: no heap in card memory the CPU maps for an unordered-access buffer");
+            return None;
+        };
+        let buffer = self.uav_buffer_from(&heap, lead, size)?;
+        let read = D3D12_RANGE::default();
+        let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: a live buffer in a CPU-visible heap; nothing read back:
+        // the range is empty, so the mapping is write-only over PCIe.
+        if unsafe { buffer.Map(0, Some(&raw const read), Some(&mut data)) }.is_err() || data.is_null() {
+            tracing::warn!(size, "host buffers: a buffer in card memory the CPU maps could not be mapped");
+            return None;
+        }
+        crate::hostmem::heap(pool, &heap);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        note_buffer("unordered access, over a heap of its own the CPU maps", &buffer, size);
+        Some((buffer, heap, data.cast()))
+    }
+
     /// Zeroed, as a committed buffer is: the heap is new and made zeroed.
     /// The heap is counted in `pool` (`crate::hostmem`).
     #[track_caller]

@@ -72,6 +72,8 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxil.rs"),
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/bitcode/opt/guarded.rs"),
+        include_str!("emit/bitcode/opt/regsched.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/f16native.rs"),
@@ -133,11 +135,17 @@ pub fn aux_sources() -> &'static [&'static str] {
 /// The switches the translation of a shader reads (`VICTORY_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "VICTORY_ABI_WIDE_LOADS",
+    "VICTORY_EARLY_DEPTH_RECOVER",
     "VICTORY_F16_NATIVE",
+    "VICTORY_GFX_REG_OPT",
     "VICTORY_INTERP_HIGH_HALF",
     "VICTORY_LOOP_REPORT",
     "VICTORY_MESH_EDGE_FLAGS",
     "VICTORY_MESH_EXACT",
+    "VICTORY_REMATERIALIZE",
+    "VICTORY_SCHED_LOADS",
     "VICTORY_SHADER_LOOP_LIMIT",
     "VICTORY_SHADER_OPT",
+    "VICTORY_WAVE_FAST_SKIP",
 ];

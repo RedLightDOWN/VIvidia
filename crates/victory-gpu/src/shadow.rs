@@ -53,6 +53,13 @@ use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
 pub(crate) mod cold_skip;
+/// `VICTORY_OBJECT_DIRECT=1` (opt-in, default off): buffer objects written in place.
+mod objdirect;
+
+/// `VICTORY_OBJECT_DIRECT`'s line with the frame line, when in use.
+pub(crate) fn object_direct_line(frames: f64) {
+    objdirect::line(frames);
+}
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
@@ -148,6 +155,9 @@ pub(crate) struct Shadow {
     slab: Option<crate::ownedslab::Placed>,
     /// Lock-free per-region telemetry & hybrid memory tiering state.
     tier: Arc<crate::tier_profile::RegionSlot>,
+    /// Of a buffer object's copy, with `VICTORY_OBJECT_DIRECT`: in card memory
+    /// the CPU maps, written in place at first use and closes ([`objdirect`]).
+    object_direct: Option<Box<objdirect::Direct>>,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -161,6 +171,8 @@ struct Lines {
     /// end. Made at the first view that needs it and kept while the copy
     /// stands.
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
+    /// Mapped pointer for `VICTORY_HEAP_DIRECT` (`0` when not mapped).
+    mapped: usize,
 }
 
 /// Bytes of a fed heap's host heap below its copy's buffer: two 64 KiB
@@ -1912,6 +1924,24 @@ pub(crate) fn let_go_idle() {
     let_go_idle_from(&LOOSE, &CARDED, idle_window_test, retire_idle);
 }
 
+fn tier_cold_evict_allowed(
+    vram_tight: bool,
+    is_cold: bool,
+    len: u64,
+    budget: &std::cell::Cell<u64>,
+) -> bool {
+    if !vram_tight || !is_cold {
+        return false;
+    }
+    let rem = budget.get();
+    if rem >= len {
+        budget.set(rem - len);
+        true
+    } else {
+        false
+    }
+}
+
 fn idle_window_test() -> impl Fn(&Shadow) -> bool {
     const IDLE_FRAMES: u64 = 4;
     let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
@@ -1919,13 +1949,23 @@ fn idle_window_test() -> impl Fn(&Shadow) -> bool {
     // it goes after the shortest wait, whatever the PC's memory says.
     let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
     let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
+    let tier_evict_budget = std::cell::Cell::new(if vram_tight {
+        crate::tier_profile::evict_budget_bytes()
+    } else {
+        0
+    });
     move |s| {
         let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
         !s.owned
             && !s.tier.is_cowrite_locked()
-            && (crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
-                || s.tier.is_cold_evictable())
             && crate::host::references(&s.buffer) == 1
+            && (crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+                || tier_cold_evict_allowed(
+                    vram_tight,
+                    s.tier.is_cold_evictable(),
+                    s.len,
+                    &tier_evict_budget,
+                ))
     }
 }
 
@@ -2350,6 +2390,7 @@ impl Shadow {
             held: Default::default(),
             slab: None,
             tier,
+            object_direct: None,
         }
     }
 
@@ -2460,7 +2501,17 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let host = host()?;
+        let mapped = crate::heapfeed::direct_wanted()
+            .then(|| host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size, LEAD))
+            .flatten();
+        let (buffer, heap, mapped) = match mapped {
+            Some((buffer, heap, data)) => (buffer, heap, data as usize),
+            None => {
+                let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+                (buffer, heap, 0)
+            }
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2468,8 +2519,14 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
+        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()), mapped });
         Some(shadow)
+    }
+
+    /// The fed heap's bytes as the CPU maps them, when they are in card
+    /// memory the CPU maps ([`Shadow::fed_copy`], `VICTORY_HEAP_DIRECT`).
+    pub(crate) fn fed_mapping(&self) -> Option<*mut u8> {
+        self.lines.as_ref().map(|l| l.mapped).filter(|&m| m != 0).map(|m| m as *mut u8)
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -2575,7 +2632,16 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let host = host()?;
+        let direct = if crate::bufobj::direct_wanted() {
+            host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
+        } else {
+            None
+        };
+        let (buffer, object_direct) = match direct {
+            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map)))),
+            None => (host.uav_buffer(crate::hostmem::Pool::Copies, size)?, None),
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2583,6 +2649,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.object_direct = object_direct;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
@@ -4407,6 +4474,13 @@ fn first_sends(
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    if matches!(why, Upload::Written)
+        && shadow.object_direct.is_some()
+        && let Some(write) = objdirect::begin(shadow, crate::bufobj::Sent::Close)
+    {
+        write.finish();
+        return;
+    }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -4446,6 +4520,28 @@ fn no_upload(shadow: &Shadow) {
     }
 }
 
+/// Both staging and direct mappings are write-combined. Read only from
+/// title memory, including when recording diagnostics.
+fn write_object(object: &crate::bufobj::Object, why: crate::bufobj::Sent, into: &mut [u8]) {
+    debug_assert_eq!(object.len, into.len());
+    #[cfg(feature = "diagnostics")]
+    {
+        let mut beside = vec![0u8; into.len()];
+        if !crate::host::read_title(object.start as *const u8, &mut beside) {
+            beside.fill(0);
+        }
+        into.copy_from_slice(&beside);
+        crate::bufobj::sent(object, why, &beside);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        if !crate::host::read_title(object.start as *const u8, into) {
+            into.fill(0);
+        }
+        crate::bufobj::sent(object, why, into);
+    }
+}
+
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
 /// piece of upload memory cut in that same section (`piece`, of
 /// `shadow.len` bytes at least).
@@ -4465,24 +4561,8 @@ fn owned_upload_held(
                 Upload::First => crate::bufobj::Sent::First,
                 Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
             };
-            // Diagnostics builds' check hashes what goes up: read beside,
-            // not from the upload memory (write-combined).
-            #[cfg(feature = "diagnostics")]
-            {
-                let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-                    beside.fill(0);
-                }
-                into.copy_from_slice(&beside);
-                crate::bufobj::sent(object, why, &beside);
-            }
-            #[cfg(not(feature = "diagnostics"))]
-            {
-                if !crate::host::read_title(shadow.start as *const u8, into) {
-                    into.fill(0);
-                }
-                crate::bufobj::sent(object, why, into);
-            }
+            let _writing = shadow.object_direct.as_deref().map(objdirect::Direct::lock);
+            write_object(object, why, into);
         }
         None => {
             // A readback object: what goes up is what the layer left on the
@@ -4506,6 +4586,7 @@ fn owned_upload_held(
         }
     }
     sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    objdirect::queued(shadow);
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -4526,8 +4607,15 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let sends = std::mem::take(&mut s.sends);
     for send in &sends {
         s.staging.taken(send.arena, number);
+        objdirect::taken(&send.copy, number);
     }
     sends
+}
+
+/// `heapfeed::cut`'s second epoch bump for object-direct writes.
+pub(crate) fn cut_objdirect_epoch() -> u64 {
+    let _sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    crate::heapfeed::bump_direct_epoch()
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
@@ -5100,7 +5188,13 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // submission, queued before another thread can find the copy
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
-            let sends = if first && !no_memory {
+            let direct_copy = copy.clone();
+            let direct = if first && direct_copy.object_direct.is_some() {
+                objdirect::begin(&direct_copy, crate::bufobj::Sent::First)
+            } else {
+                None
+            };
+            let sends = if first && direct.is_none() && !no_memory {
                 match first_sends(copy.len, &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
@@ -5132,10 +5226,13 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             }
             entry.shadow = Some(copy.clone());
             drop(map);
-            match sends {
-                Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
-                None if first => no_upload(&copy),
-                None => {}
+            match direct {
+                Some(write) => write.finish(),
+                None => match sends {
+                    Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
+                    None if first => no_upload(&copy),
+                    None => {}
+                },
             }
             if let Some(old) = old {
                 crate::host::retire(old);
@@ -5182,8 +5279,8 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
         crate::heapfeed::beside(start, len);
         return None;
     }
-    let fed = Shadow::fed_copy(from, to - from).map(Arc::new);
-    if let Some(fed) = &fed
+    let mut fed = Shadow::fed_copy(from, to - from).map(Arc::new);
+    if let Some(fed) = &mut fed
         && crate::heapfeed::fill(fed)
     {
         return Some(fed.clone());
@@ -5829,5 +5926,27 @@ mod cold_skip_tests {
         assert_eq!(p3.passed, 32);
         assert_eq!(p3.walked, 32);
         assert_eq!(p3.runs, vec![(dirty_page * PAGE, (dirty_page + 1) * PAGE)]);
+    }
+
+    #[test]
+    fn tier_cold_evict_requires_vram_tight_and_respects_budget() {
+        let mb = 1024 * 1024;
+        let budget = std::cell::Cell::new(16 * mb);
+
+        // Plentiful VRAM: cold windows must never be evicted, nor consume budget.
+        assert!(!super::tier_cold_evict_allowed(false, true, 8 * mb, &budget));
+        assert_eq!(budget.get(), 16 * mb);
+
+        // Non-cold window under tight VRAM: denied without touching budget.
+        assert!(!super::tier_cold_evict_allowed(true, false, 8 * mb, &budget));
+        assert_eq!(budget.get(), 16 * mb);
+
+        // Tight VRAM + cold windows: permitted up to the frame byte budget, then capped.
+        assert!(super::tier_cold_evict_allowed(true, true, 10 * mb, &budget));
+        assert_eq!(budget.get(), 6 * mb);
+        assert!(!super::tier_cold_evict_allowed(true, true, 8 * mb, &budget));
+        assert_eq!(budget.get(), 6 * mb);
+        assert!(super::tier_cold_evict_allowed(true, true, 6 * mb, &budget));
+        assert_eq!(budget.get(), 0);
     }
 }

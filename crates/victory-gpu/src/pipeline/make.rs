@@ -2185,6 +2185,7 @@ fn workers() -> bool {
             }
             let spawned = builder.spawn(move || {
                     register_worker(i);
+                    crate::host::set_thread_eco_qos();
                     // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
                     // worker past them has its own, which no waiter raises by.
                     let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));

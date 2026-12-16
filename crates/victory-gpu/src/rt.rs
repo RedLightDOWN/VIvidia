@@ -2678,6 +2678,43 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastTraceMode {
+    Off,
+    TlasOnly,
+    All,
+}
+
+fn fast_trace_flags_mode(top: bool, flags: u32, mode: FastTraceMode) -> u32 {
+    let promote = match mode {
+        FastTraceMode::Off => false,
+        FastTraceMode::TlasOnly => top,
+        FastTraceMode::All => top || (flags & ALLOW_UPDATE == 0),
+    };
+    if promote {
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        (flags & !fast_build) | fast_trace
+    } else {
+        flags
+    }
+}
+
+/// Keeps traversal preference consistent between sizing, builds, and updates.
+/// Defaults off (`VICTORY_RT_FAST_TRACE=1|on|true|tlas` promotes TLAS only;
+/// `all|blas` also promotes static BLASes).
+fn fast_trace_flags(top: bool, flags: u32) -> u32 {
+    static MODE: OnceLock<FastTraceMode> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        match std::env::var("VICTORY_RT_FAST_TRACE").ok().as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("1" | "on" | "true" | "tlas") => FastTraceMode::TlasOnly,
+            Some("all" | "blas") => FastTraceMode::All,
+            _ => FastTraceMode::Off,
+        }
+    });
+    fast_trace_flags_mode(top, flags, mode)
+}
+
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
 /// for a bottom level. The prebuild and the build make theirs here.
 fn host_inputs(
@@ -2693,7 +2730,7 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags as i32),
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(fast_trace_flags(top, flags) as i32),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {
@@ -5415,5 +5452,25 @@ mod live_parts_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    #[test]
+    fn fast_trace_flags_promotes_tlas_and_preserves_blas_under_tlas_only() {
+        use super::{
+            ALLOW_UPDATE, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE, FastTraceMode,
+            fast_trace_flags_mode,
+        };
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        let tlas_in = ALLOW_UPDATE | fast_build;
+        let tlas_out = fast_trace_flags_mode(true, tlas_in, FastTraceMode::TlasOnly);
+        assert_eq!(tlas_out & fast_build, 0);
+        assert_ne!(tlas_out & fast_trace, 0);
+        let blas_out = fast_trace_flags_mode(false, fast_build, FastTraceMode::TlasOnly);
+        assert_eq!(blas_out, fast_build);
+        let all_blas = fast_trace_flags_mode(false, fast_build, FastTraceMode::All);
+        assert_ne!(all_blas & fast_trace, 0);
+        assert_eq!(fast_trace_flags_mode(true, tlas_in, FastTraceMode::Off), tlas_in);
     }
 }

@@ -60,6 +60,82 @@ use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
+mod direct;
+
+/// `VICTORY_HEAP_DIRECT`: whether the fed heap is asked for in card memory the
+/// CPU maps ([`direct`]).
+pub(crate) fn direct_wanted() -> bool {
+    direct::wanted()
+}
+
+/// Whether the fed heap may be made in card memory the CPU maps
+/// ([`direct::mapped_heap_allowed`]).
+pub(crate) fn mapped_heap_allowed(upload_heaps: bool) -> bool {
+    direct::mapped_heap_allowed(upload_heaps)
+}
+
+fn track_heap_cuts(requested: bool, heap: &OnceLock<Arc<Shadow>>) -> bool {
+    requested && heap.get().is_none_or(|shadow| shadow.fed_mapping().is_some())
+}
+
+/// `Host::execute`, under the submission lock, right after its last take of
+/// the queued copies and of the buffer objects' uploads: host submission
+/// `number` is cut, and a write in place decided from here on is first seen
+/// by the next one; waits for the bytes of those decided before.
+pub(crate) fn cut(number: u64) {
+    let heap = track_heap_cuts(direct::wanted(), &FED);
+    let obj = crate::bufobj::direct_wanted();
+    if !heap && !obj {
+        return;
+    }
+    let epoch = if heap {
+        let _feed = feed();
+        direct::cut_locked(number)
+    } else {
+        direct::cut_locked(number)
+    };
+    let obj_epoch = if obj { Some(crate::shadow::cut_objdirect_epoch()) } else { None };
+    direct::wait_written(epoch);
+    if let Some(obj_epoch) = obj_epoch {
+        direct::wait_written(obj_epoch);
+    }
+}
+
+/// Submission `number`'s lists were handed to the card: closes the post-cut window.
+pub(crate) fn executed(number: u64) {
+    direct::executed(number);
+}
+
+/// Whether a cut submission has not been handed to the card yet.
+pub(crate) fn post_cut() -> bool {
+    direct::post_cut()
+}
+
+/// The cut's second epoch bump for object-direct closes.
+pub(crate) fn bump_direct_epoch() -> u64 {
+    direct::bump_epoch_locked()
+}
+
+/// An object-direct close enters the shared write epoch.
+pub(crate) fn direct_write_enter(n: usize) -> u64 {
+    direct::writing(n)
+}
+
+/// The `n` writes of `epoch` entered by [`direct_write_enter`] have landed.
+pub(crate) fn direct_write_done(epoch: u64, n: usize) {
+    direct::written(epoch, n)
+}
+
+/// The newest host submission past its cut ([`cut`]).
+pub(crate) fn direct_cut() -> u64 {
+    direct::cut_now()
+}
+
+/// The rule of a write in place ([`direct`]), for `VICTORY_OBJECT_DIRECT`.
+pub(crate) fn direct_may_write(copy: u64, direct_mark: u64, finished: u64, cut: u64) -> bool {
+    direct::may_write(copy, direct_mark, finished, cut)
+}
+
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -217,6 +293,12 @@ struct Heap {
 /// lock again and goes on from that range ([`written`], [`fill`]).
 struct Feed {
     heap: Option<Heap>,
+    /// The fed heap's card buffer mapped for CPU writes (`VICTORY_HEAP_DIRECT`),
+    /// as a `usize` (`0` when not mapped).
+    direct: usize,
+    /// Announcements seen while `heap` is `None`; detects races against a
+    /// private mapped first-fill snapshot.
+    before_fill: u64,
     queued: Vec<Queued>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
@@ -237,6 +319,8 @@ struct Feed {
 
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
+    direct: 0,
+    before_fill: 0,
     queued: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
@@ -404,6 +488,35 @@ impl Feed {
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
     }
+
+    /// `VICTORY_HEAP_DIRECT`: title bytes `[from, to)` of the heap to be
+    /// written in place into the card buffer, where [`direct::may`] allows it.
+    fn put_direct(
+        &mut self,
+        start: usize,
+        from: usize,
+        to: usize,
+        later: &mut Vec<(usize, *mut u8, usize)>,
+    ) -> bool {
+        if self.direct == 0 {
+            return false;
+        }
+        if !direct::may(from - start, to - start) {
+            return false;
+        }
+        let dst = (self.direct + (from - start)) as *mut u8;
+        direct::wrote(from - start, to - start);
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
+            let beside = &mut model[from - start..to - start];
+            take(from, beside.as_mut_ptr(), to - from);
+            // SAFETY: `dst` maps `to - from` bytes of the card buffer, apart from `model`.
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, to - from) };
+            return true;
+        }
+        later.push((from, dst, to - from));
+        true
+    }
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
@@ -421,9 +534,41 @@ fn no_upload_memory() {
 /// what was made is dropped with the lock let go. False if no upload memory
 /// could be had for it (the heap is then not fed), or if another fill came
 /// first.
-pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
+fn mapped_fill(shadow: &mut Arc<Shadow>, start: usize, len: usize) -> Option<u64> {
+    let dst = Arc::get_mut(shadow)?.fed_mapping()?;
+    #[cfg(feature = "diagnostics")]
+    if check_on() {
+        return None;
+    }
+    let version = {
+        let feed = feed();
+        if feed.heap.is_some() || direct::post_cut() {
+            return None;
+        }
+        feed.before_fill
+    };
+    take(start, dst, len);
+    std::sync::atomic::fence(Ordering::SeqCst);
+    Some(version)
+}
+
+fn first_fill<E>(
+    snapshot: Option<u64>,
+    announcements: u64,
+    post_cut: bool,
+    queue: impl FnOnce() -> Result<(), E>,
+) -> Result<bool, E> {
+    if snapshot == Some(announcements) && !post_cut {
+        return Ok(true);
+    }
+    queue()?;
+    Ok(false)
+}
+
+pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
+    let version = mapped_fill(shadow, start, end - start);
     let mut made: Option<Made> = None;
     loop {
         let mut feed = feed();
@@ -436,24 +581,29 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
-            #[cfg(feature = "diagnostics")]
-            {
-                feed.model = None;
-            }
-            drop(feed);
-            drop(made.take());
-            match want.make() {
-                Some(m) => {
-                    made = Some(m);
-                    continue;
+        let filled = match first_fill(version, feed.before_fill, direct::post_cut(), || {
+            feed.queue(start, start, end, &mut made)
+        }) {
+            Ok(filled) => filled,
+            Err(want) => {
+                #[cfg(feature = "diagnostics")]
+                {
+                    feed.model = None;
                 }
-                None => {
-                    no_upload_memory();
-                    return false;
+                drop(feed);
+                drop(made.take());
+                match want.make() {
+                    Some(m) => {
+                        made = Some(m);
+                        continue;
+                    }
+                    None => {
+                        no_upload_memory();
+                        return false;
+                    }
                 }
             }
-        }
+        };
         #[cfg(feature = "diagnostics")]
         if check_on() {
             tracing::debug!(
@@ -462,6 +612,18 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             );
         }
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        if let Some(mapped) = shadow.fed_mapping() {
+            feed.direct = mapped as usize;
+            direct::start(end - start);
+            if filled {
+                direct::sent(std::iter::once((0, len)), 0);
+                direct::wrote(0, end - start);
+            }
+            tracing::info!(
+                mapped_fill = filled,
+                "the fed graphics heap in card memory the CPU maps (VICTORY_HEAP_DIRECT)"
+            );
+        }
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
@@ -651,6 +813,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         let mut feed = feed();
         let held = std::time::Instant::now();
         let Some(heap) = &feed.heap else {
+            feed.before_fill += 1;
             drop(feed);
             drop(made);
             count(DROPPED, 1);
@@ -660,12 +823,26 @@ pub fn written(address: usize, len: usize, event: Event) {
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
+        let mut later: Vec<(usize, *mut u8, usize)> = Vec::new();
         if from < to {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
+                if feed.put_direct(start, a, b, &mut later) {
+                    kept += b - a;
+                    count(2 * event as usize, 1);
+                    count(2 * event as usize + 1, (b - a) as u64);
+                    #[cfg(feature = "diagnostics")]
+                    if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                        follow.stated(a, b, event, model, start);
+                    }
+                    continue;
+                }
                 match feed.queue(start, a, b, &mut made) {
                     Ok(()) => {
+                        if feed.direct != 0 {
+                            direct::queued(a - start, b - start);
+                        }
                         kept += b - a;
                         count(2 * event as usize, 1);
                         count(2 * event as usize + 1, (b - a) as u64);
@@ -691,10 +868,34 @@ pub fn written(address: usize, len: usize, event: Event) {
                 count(REFUSED + 1, (passed - kept) as u64);
             }
         }
+        let direct_writes = if !later.is_empty() {
+            let order = direct::write_order();
+            let epoch = direct::writing(later.len());
+            Some((order, epoch))
+        } else {
+            None
+        };
+        #[cfg(feature = "diagnostics")]
+        let should_preflush =
+            heapfeed_preflush_on() && feed.direct == 0 && feed.model.is_none() && feed.queued.len() >= heapfeed_preflush_min();
+        #[cfg(not(feature = "diagnostics"))]
+        let should_preflush =
+            heapfeed_preflush_on() && feed.direct == 0 && feed.queued.len() >= heapfeed_preflush_min();
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
+        if let Some((order, epoch)) = direct_writes {
+            let n = later.len();
+            for (from, dst, len) in later {
+                take(from, dst, len);
+            }
+            direct::written(epoch, n);
+            drop(order);
+        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
+        if should_preflush {
+            crate::host::try_preflush_heap();
+        }
         let Some((want, a)) = wanted else { return };
         match want.make() {
             Some(m) => made = Some(m),
@@ -1677,6 +1878,7 @@ pub(crate) fn line(frames: f64) {
         n(c[FAULTED]),
     );
     lie_line(frames);
+    direct::line(frames);
 }
 
 /// How the copies of the sends since the last line lie in the card buffer
@@ -1767,87 +1969,151 @@ fn take_queued_pieces<T>(
     }
 }
 
-/// O(N log N) sweep-line deduplication for `CopyWorker`: trims earlier
-/// overlapping `Queued` entries so only the latest write at every byte is sent,
-/// producing disjoint `at`-sorted spans with zero `COPY_DEST -> COPY_DEST`
-/// barriers on the CopyQueue. Runs on the `CopyWorker` thread (0 ms on main).
-pub(crate) fn dedup_queued_fast(queued: Vec<Queued>) -> (Vec<Queued>, Vec<ID3D12Resource>) {
-    use std::collections::BinaryHeap;
-    if queued.len() <= 1 || !heapfeed_dedup_on() {
-        return (queued, Vec::new());
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DedupSpan {
+    pub(crate) src_idx: u32,
+    pub(crate) offset: u64,
+    pub(crate) at: u64,
+    pub(crate) len: u64,
+}
+
+pub(crate) struct DedupScratch {
+    events: Vec<(u64, u32, bool)>,
+    dead: Vec<bool>,
+    active: std::collections::BinaryHeap<u32>,
+}
+
+impl DedupScratch {
+    pub(crate) fn new() -> Self {
+        Self {
+            events: Vec::new(),
+            dead: Vec::new(),
+            active: std::collections::BinaryHeap::new(),
+        }
     }
-    let n = queued.len();
-    let mut events: Vec<(u64, u32, bool)> = Vec::with_capacity(n * 2);
-    for (idx, q) in queued.iter().enumerate() {
-        if q.len == 0 {
+}
+
+fn dedup_spans_core<T, F>(
+    len: usize,
+    dedup_on: bool,
+    mut get: F,
+    scratch: &mut DedupScratch,
+    out: &mut Vec<DedupSpan>,
+) where
+    T: PartialEq,
+    F: FnMut(usize) -> (u64, u64, u64, T, Option<usize>),
+{
+    out.clear();
+    if len == 0 {
+        return;
+    }
+    if len == 1 || !dedup_on {
+        for i in 0..len {
+            let (at, span_len, offset, _, _) = get(i);
+            if span_len > 0 {
+                out.push(DedupSpan {
+                    src_idx: i as u32,
+                    offset,
+                    at,
+                    len: span_len,
+                });
+            }
+        }
+        return;
+    }
+    scratch.events.clear();
+    scratch.events.reserve(len * 2);
+    for idx in 0..len {
+        let (at, span_len, _, _, _) = get(idx);
+        if span_len == 0 {
             continue;
         }
-        let end = q.at.saturating_add(q.len);
-        events.push((q.at, idx as u32, true));
-        events.push((end, idx as u32, false));
+        let end = at.saturating_add(span_len);
+        scratch.events.push((at, idx as u32, true));
+        scratch.events.push((end, idx as u32, false));
     }
-    if events.is_empty() {
-        return (Vec::new(), Vec::new());
+    if scratch.events.is_empty() {
+        return;
     }
-    // Sort by position ascending; at the same position process ends before starts
-    // (or either order since intervals are half-open `[at, end)` and we advance `prev_pos < pos`).
-    events.sort_unstable_by_key(|&(pos, idx, is_start)| (pos, u8::from(is_start), idx));
+    scratch
+        .events
+        .sort_unstable_by_key(|&(pos, idx, is_start)| (pos, u8::from(is_start), idx));
+    scratch.active.clear();
+    scratch.dead.clear();
+    scratch.dead.resize(len, false);
 
-    let mut active: BinaryHeap<u32> = BinaryHeap::new();
-    let mut dead = vec![false; n];
-    let mut out: Vec<Queued> = Vec::with_capacity(n);
-    let mut prev_pos = events[0].0;
+    let mut prev_pos = scratch.events[0].0;
     let mut i = 0usize;
-    while i < events.len() {
-        let pos = events[i].0;
+    while i < scratch.events.len() {
+        let pos = scratch.events[i].0;
         if pos > prev_pos {
-            while let Some(&top) = active.peek() {
-                if dead[top as usize] {
-                    active.pop();
+            while let Some(&top) = scratch.active.peek() {
+                if scratch.dead[top as usize] {
+                    scratch.active.pop();
                 } else {
                     break;
                 }
             }
-            if let Some(&winner) = active.peek() {
-                let w = &queued[winner as usize];
+            if let Some(&winner) = scratch.active.peek() {
+                let (w_at, _, w_offset, w_buf, w_arena) = get(winner as usize);
                 let seg_len = pos - prev_pos;
-                let seg_off = w.offset + (prev_pos - w.at);
+                let seg_off = w_offset + (prev_pos - w_at);
                 if let Some(last) = out.last_mut()
                     && last.at + last.len == prev_pos
-                    && last.buffer == w.buffer
                     && last.offset + last.len == seg_off
-                    && last.arena == w.arena
                 {
-                    last.len += seg_len;
+                    let (_, _, _, last_buf, last_arena) = get(last.src_idx as usize);
+                    if last_buf == w_buf && last_arena == w_arena {
+                        last.len += seg_len;
+                    } else {
+                        out.push(DedupSpan {
+                            src_idx: winner,
+                            offset: seg_off,
+                            at: prev_pos,
+                            len: seg_len,
+                        });
+                    }
                 } else {
-                    out.push(Queued {
-                        buffer: w.buffer.clone(),
+                    out.push(DedupSpan {
+                        src_idx: winner,
                         offset: seg_off,
-                        arena: w.arena,
                         at: prev_pos,
                         len: seg_len,
-                        pieces: 0,
                     });
                 }
             }
             prev_pos = pos;
         }
-        while i < events.len() && events[i].0 == pos {
-            let (_, idx, is_start) = events[i];
+        while i < scratch.events.len() && scratch.events[i].0 == pos {
+            let (_, idx, is_start) = scratch.events[i];
             if is_start {
-                active.push(idx);
+                scratch.active.push(idx);
             } else {
-                dead[idx as usize] = true;
+                scratch.dead[idx as usize] = true;
             }
             i += 1;
         }
     }
-    let extra_keep: Vec<ID3D12Resource> = queued
-        .into_iter()
-        .filter(|q| q.arena.is_none())
-        .map(|q| q.buffer)
-        .collect();
-    (out, extra_keep)
+}
+
+/// Zero-clone sweep-line deduplication for `CopyWorker`: trims earlier
+/// overlapping `Queued` entries so only the latest write at every byte is sent,
+/// producing disjoint `at`-sorted spans into `out` while reusing `scratch`.
+pub(crate) fn dedup_queued_into(
+    queued: &[Queued],
+    scratch: &mut DedupScratch,
+    out: &mut Vec<DedupSpan>,
+) {
+    dedup_spans_core(
+        queued.len(),
+        heapfeed_dedup_on(),
+        |i| {
+            let q = &queued[i];
+            (q.at, q.len, q.offset, &q.buffer, q.arena)
+        },
+        scratch,
+        out,
+    );
 }
 
 fn heapfeed_dedup_on() -> bool {
@@ -1857,6 +2123,51 @@ fn heapfeed_dedup_on() -> bool {
             matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
         })
     })
+}
+
+fn heapfeed_preflush_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_HEAPFEED_PREFLUSH").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
+}
+
+fn heapfeed_preflush_min() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_HEAPFEED_PREFLUSH_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(256)
+            .clamp(32, 2048)
+    })
+}
+
+/// Drains queued fed-heap copies early when enough entries have accumulated,
+/// so `CopyWorker` can record and submit DMA copies while title threads are
+/// still recording command lists.
+pub(crate) fn take_preflush(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    let (queued, buffer) = {
+        let mut feed = feed();
+        if feed.direct != 0 || feed.queued.len() < heapfeed_preflush_min() {
+            return None;
+        }
+        #[cfg(feature = "diagnostics")]
+        if feed.model.is_some() {
+            return None;
+        }
+        let queued = std::mem::take(&mut feed.queued);
+        QUEUED.store(false, Ordering::Release);
+        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        let heap = feed.heap.as_ref()?;
+        (queued, heap.shadow.buffer.clone())
+    };
+    if crate::cardzones::times() {
+        lie(&queued);
+    }
+    Some((queued, buffer))
 }
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
@@ -1870,6 +2181,9 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
         }
         let queued = std::mem::take(&mut feed.queued);
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        if feed.direct != 0 {
+            direct::sent(queued.iter().map(|q| (q.at, q.len)), number);
+        }
         let heap = feed.heap.as_ref()?;
         (queued, heap.shadow.buffer.clone())
     };
@@ -1892,6 +2206,9 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         }
         let queued = std::mem::take(&mut feed.queued);
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        if feed.direct != 0 {
+            direct::sent(queued.iter().map(|q| (q.at, q.len)), number);
+        }
         let Some(heap) = &feed.heap else { return };
         (queued, heap.shadow.buffer.clone())
     };
@@ -2254,5 +2571,50 @@ mod tests {
             "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
             old_outside_ms / new_outside_ms
         );
+    }
+
+    #[test]
+    fn dedup_spans_core_trims_overlaps_coalesces_touching_and_reuses_scratch() {
+        let b1 = 1u32;
+        let b2 = 2u32;
+        let mut scratch = DedupScratch::new();
+        let mut out = Vec::new();
+        // Item 2 ([150, 250), b1, off=500) trims Item 0 ([100, 200), b1, off=0) to [100, 150)
+        // and trims Item 1 ([200, 260), b2, off=100) to [250, 260).
+        // Because Item 2 uses a different offset (500 vs 50), it stays separate from Item 0.
+        let items = [
+            (100, 100, 0, &b1, Some(0)),
+            (200, 60, 100, &b2, Some(1)),
+            (150, 100, 500, &b1, Some(0)),
+            (400, 32, 300, &b2, Some(1)),
+        ];
+        dedup_spans_core(
+            items.len(),
+            true,
+            |i| items[i],
+            &mut scratch,
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            vec![
+                DedupSpan { src_idx: 0, offset: 0, at: 100, len: 50 },
+                DedupSpan { src_idx: 2, offset: 500, at: 150, len: 100 },
+                DedupSpan { src_idx: 1, offset: 150, at: 250, len: 10 },
+                DedupSpan { src_idx: 3, offset: 300, at: 400, len: 32 },
+            ]
+        );
+        let contiguous = [
+            (0, 64, 1000, &b1, Some(0)),
+            (64, 64, 1064, &b1, Some(0)),
+        ];
+        dedup_spans_core(
+            contiguous.len(),
+            true,
+            |i| contiguous[i],
+            &mut scratch,
+            &mut out,
+        );
+        assert_eq!(out, vec![DedupSpan { src_idx: 0, offset: 1000, at: 0, len: 128 }]);
     }
 }
