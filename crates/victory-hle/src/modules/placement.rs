@@ -229,6 +229,12 @@ fn better() -> Option<u64> {
     Some(if under & fast != 0 { under & fast } else { fast })
 }
 
+fn has_mixed_efficiency_classes(cores: &[(u8, u64)]) -> bool {
+    cores
+        .first()
+        .is_some_and(|&(first, _)| cores.iter().any(|&(cls, _)| cls != first))
+}
+
 /// What `VICTORY_CORES` asks for (the module's text).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
@@ -237,26 +243,49 @@ enum Mode {
     Free,
 }
 
-/// The mode, read when first asked ([`start`]).
+/// The mode, read when first asked ([`start`]). Defaults to `free` on hybrid
+/// CPUs (mixed P/E efficiency classes) unless `VICTORY_CORES` overrides it.
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = parse_mode(std::env::var_os("VICTORY_CORES").as_deref());
+        let raw = std::env::var_os("VICTORY_CORES");
+        let hybrid = classed_cores().is_ok_and(|c| has_mixed_efficiency_classes(&c));
+        let mode = parse_mode_for(raw.as_deref(), hybrid);
         if mode == Mode::Free {
-            tracing::info!("thread placement: VICTORY_CORES=free; nothing is bound");
+            if raw.is_some() {
+                tracing::info!("thread placement: VICTORY_CORES=free; nothing is bound");
+            } else {
+                tracing::info!(
+                    "thread placement: hybrid CPU detected (mixed efficiency classes); defaulting to free core \
+                     placement (VICTORY_CORES=fast to bind better cores)"
+                );
+            }
         }
         mode
     })
 }
 
 /// `VICTORY_CORES` (`fast`, `title` or `free`), as [`victory_core::switch::word`]
-/// reads it: anything else is [`Mode::Fast`].
-fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
+/// reads it: anything else falls back to [`Mode::Free`] on hybrid CPUs or
+/// [`Mode::Fast`] on uniform CPUs.
+fn parse_mode_for(value: Option<&std::ffi::OsStr>, hybrid: bool) -> Mode {
     match victory_core::switch::word_in("VICTORY_CORES", value, &["fast", "title", "free"]) {
+        Some("fast") => Mode::Fast,
         Some("title") => Mode::Title,
         Some("free") => Mode::Free,
-        _ => Mode::Fast,
+        _ => {
+            if hybrid {
+                Mode::Free
+            } else {
+                Mode::Fast
+            }
+        }
     }
+}
+
+#[cfg(test)]
+fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
+    parse_mode_for(value, false)
 }
 
 /// Reads the mode and, in [`Mode::Fast`], which processors threads are
@@ -548,8 +577,23 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, Mode, largest_cache_mask, parse_mode};
+    use super::{
+        CONSOLE_PROCESSORS, Mode, has_mixed_efficiency_classes, largest_cache_mask, parse_mode,
+        parse_mode_for,
+    };
     use std::ffi::OsStr;
+
+    #[test]
+    fn hybrid_cpu_defaults_to_free_unless_explicitly_overridden() {
+        assert!(has_mixed_efficiency_classes(&[(1, 0x3), (0, 0x4)]));
+        assert!(!has_mixed_efficiency_classes(&[(0, 0x3), (0, 0xc)]));
+        assert!(!has_mixed_efficiency_classes(&[]));
+        assert_eq!(parse_mode_for(None, true), Mode::Free);
+        assert_eq!(parse_mode_for(Some(OsStr::new("invalid")), true), Mode::Free);
+        assert_eq!(parse_mode_for(Some(OsStr::new("fast")), true), Mode::Fast);
+        assert_eq!(parse_mode_for(Some(OsStr::new("title")), true), Mode::Title);
+        assert_eq!(parse_mode_for(Some(OsStr::new("free")), false), Mode::Free);
+    }
 
     #[test]
     fn cores_mode_reads_each_word_whatever_its_case() {

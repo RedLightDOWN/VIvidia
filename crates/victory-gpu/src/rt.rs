@@ -2678,11 +2678,19 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FastTraceMode {
     Off,
     TlasOnly,
     All,
+}
+
+fn fast_trace_mode_from_env(val: Option<&str>) -> FastTraceMode {
+    match val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false") => FastTraceMode::Off,
+        Some("all" | "blas") => FastTraceMode::All,
+        _ => FastTraceMode::TlasOnly,
+    }
 }
 
 fn fast_trace_flags_mode(top: bool, flags: u32, mode: FastTraceMode) -> u32 {
@@ -2701,16 +2709,12 @@ fn fast_trace_flags_mode(top: bool, flags: u32, mode: FastTraceMode) -> u32 {
 }
 
 /// Keeps traversal preference consistent between sizing, builds, and updates.
-/// Defaults off (`VICTORY_RT_FAST_TRACE=1|on|true|tlas` promotes TLAS only;
-/// `all|blas` also promotes static BLASes).
+/// Defaults to promoting TLAS only (`VICTORY_RT_FAST_TRACE=0|off|false` disables
+/// it; `all|blas` also promotes static BLASes).
 fn fast_trace_flags(top: bool, flags: u32) -> u32 {
     static MODE: OnceLock<FastTraceMode> = OnceLock::new();
     let mode = *MODE.get_or_init(|| {
-        match std::env::var("VICTORY_RT_FAST_TRACE").ok().as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-            Some("1" | "on" | "true" | "tlas") => FastTraceMode::TlasOnly,
-            Some("all" | "blas") => FastTraceMode::All,
-            _ => FastTraceMode::Off,
-        }
+        fast_trace_mode_from_env(std::env::var("VICTORY_RT_FAST_TRACE").ok().as_deref())
     });
     fast_trace_flags_mode(top, flags, mode)
 }
@@ -5459,8 +5463,16 @@ mod live_parts_tests {
         use super::{
             ALLOW_UPDATE, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD,
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE, FastTraceMode,
-            fast_trace_flags_mode,
+            fast_trace_flags_mode, fast_trace_mode_from_env,
         };
+        assert_eq!(fast_trace_mode_from_env(None), FastTraceMode::TlasOnly);
+        assert_eq!(fast_trace_mode_from_env(Some("tlas")), FastTraceMode::TlasOnly);
+        assert_eq!(fast_trace_mode_from_env(Some("0")), FastTraceMode::Off);
+        assert_eq!(fast_trace_mode_from_env(Some("off")), FastTraceMode::Off);
+        assert_eq!(fast_trace_mode_from_env(Some("false")), FastTraceMode::Off);
+        assert_eq!(fast_trace_mode_from_env(Some("all")), FastTraceMode::All);
+        assert_eq!(fast_trace_mode_from_env(Some("BLAS")), FastTraceMode::All);
+
         let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
         let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
         let tlas_in = ALLOW_UPDATE | fast_build;
