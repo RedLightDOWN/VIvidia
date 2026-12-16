@@ -1134,7 +1134,7 @@ fn within(runs: &[(u64, u64)], start: u64, end: u64) -> bool {
 
 /// What a record's slot is, found with no lookup: its heap slot, whether
 /// it views a texture.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Quick {
     pub(crate) index: u32,
     pub(crate) texture: bool,
@@ -1142,38 +1142,79 @@ pub(crate) struct Quick {
     pub(crate) carried: bool,
 }
 
-/// The slot of the view record `r` names, if a kept view of the table
-/// answers for it or it carries the slot of a view of per-frame memory
-/// whose set still has it: one load each. (A bind whose list named the
-/// slot already names it so; the first use in a list asks [`take`].)
-pub(crate) fn quick(r: &Record) -> Option<Quick> {
+/// Result of a single-pass classification and quick lookup of a view [`Record`],
+/// allowing [`take_probed`] to reuse the carried slot or table entry without
+/// re-verifying the carried hash when falling through from a `quick` miss.
+#[derive(Clone, Copy)]
+pub(crate) enum Probe {
+    Table(Option<Quick>),
+    Carried { quick: Quick, slot: u32 },
+    Entry { quick: Option<Quick>, i: u32, generation: u32 },
+    Unlinked,
+    Gone,
+}
+
+impl Probe {
+    #[inline]
+    pub(crate) fn quick(self) -> Option<Quick> {
+        match self {
+            Probe::Table(q) | Probe::Entry { quick: q, .. } => q,
+            Probe::Carried { quick, .. } => Some(quick),
+            Probe::Unlinked | Probe::Gone => None,
+        }
+    }
+}
+
+/// Classifies `r` and performs its lock-free [`quick`] lookup once so a caller
+/// can check the `quick` fast path and reuse the decoded target in [`take_probed`].
+pub(crate) fn probe(r: &Record) -> Probe {
     match r.generation >> KIND_SHIFT {
         0 => {
-            let key = entry_made(r.i)?.key.load(Acquire);
-            let flags = (key >> 32) as u32;
-            answers(key, r.generation).then_some(Quick {
-                index: key as u32,
-                texture: flags & TEXTURE != 0,
-                carried: false,
-            })
+            let quick = entry_made(r.i).and_then(|e| {
+                let key = e.key.load(Acquire);
+                let flags = (key >> 32) as u32;
+                answers(key, r.generation).then_some(Quick {
+                    index: key as u32,
+                    texture: flags & TEXTURE != 0,
+                    carried: false,
+                })
+            });
+            Probe::Table(quick)
         }
         PLACED | MIP => {
             if r.generation >> KIND_SHIFT == PLACED
                 && let Some(c) = carried(r)
             {
-                return Some(Quick { index: c.index, texture: false, carried: true });
+                return Probe::Carried {
+                    quick: Quick { index: c.index, texture: false, carried: true },
+                    slot: c.slot,
+                };
             }
-            let (i, generation) = carried_entry(r)?;
-            let key = PLACED_TABLE.made(i)?.key.load(Acquire);
-            let flags = (key >> 32) as u32;
-            answers(key, generation).then_some(Quick {
-                index: key as u32,
-                texture: flags & TEXTURE != 0,
-                carried: false,
-            })
+            let Some((i, generation)) = carried_entry(r) else {
+                return Probe::Unlinked;
+            };
+            let quick = PLACED_TABLE.made(i).and_then(|e| {
+                let key = e.key.load(Acquire);
+                let flags = (key >> 32) as u32;
+                answers(key, generation).then_some(Quick {
+                    index: key as u32,
+                    texture: flags & TEXTURE != 0,
+                    carried: false,
+                })
+            });
+            Probe::Entry { quick, i, generation }
         }
-        _ => None,
+        _ => Probe::Gone,
     }
+}
+
+/// The slot of the view record `r` names, if a kept view of the table
+/// answers for it or it carries the slot of a view of per-frame memory
+/// whose set still has it: one load each. (A bind whose list named the
+/// slot already names it so; the first use in a list asks [`take`].)
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn quick(r: &Record) -> Option<Quick> {
+    probe(r).quick()
 }
 
 /// A slot carried in a record ([`carry`]).
@@ -1387,18 +1428,33 @@ pub(crate) enum Got {
     Other(View),
 }
 
+/// Variant of [`take`] reusing a prior [`probe`] result to avoid repeating
+/// `carried()` / `carried_entry()` hashes on the same record.
+pub(crate) fn take_probed(r: &Record, probe: Probe, live: &Live) -> Got {
+    debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
+    match probe {
+        Probe::Table(_) => take_kept(r.i, r.generation),
+        Probe::Carried { slot, .. } => take_carried_slot(slot)
+            .map_or_else(|| take_entry(r, true), Got::Staged),
+        Probe::Entry { i, generation, .. } => take_entry_resolved(r, Some((i, generation)), true),
+        Probe::Unlinked => take_placed(r.i, r.generation, true),
+        Probe::Gone => Got::Gone,
+    }
+}
+
 /// The entry of a table's list for record `r` (no constant buffer view:
 /// those are the draw's): its staged view, found or made now, for the list
 /// `live`, which is live ([`Live::begin`]): what it gives stands until that
 /// list ends. Nothing is taken for the list: no lock of what is found, no
 /// reference count.
+#[allow(dead_code)]
 pub(crate) fn take(r: &Record, live: &Live) -> Got {
     debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
     match r.generation >> KIND_SHIFT {
         0 => take_kept(r.i, r.generation),
         PLACED => {
             if let Some(c) = carried(r)
-                && let Some(taken) = take_carried(&c)
+                && let Some(taken) = take_carried_slot(c.slot)
             {
                 return Got::Staged(taken);
             }
@@ -1419,7 +1475,7 @@ pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
             let kept = kept_answering(e, e.key.load(Acquire), r.generation, None)?;
             Some(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
         }
-        PLACED => match carried(r).and_then(|c| take_carried(&c)) {
+        PLACED => match carried(r).and_then(|c| take_carried_slot(c.slot)) {
             Some(taken) => Some(taken),
             None => match take_entry(r, false) {
                 Got::Staged(taken) => Some(taken),
@@ -1434,15 +1490,15 @@ pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
     }
 }
 
-/// The view of per-frame memory in carried slot `c` of a record, whose
+/// The view of per-frame memory in carried slot `slot` of a record, whose
 /// set had it at [`carried`]'s look. That look was a live list's: the slot
 /// and the view there stay until the list ends ([`Live`]), so the view
 /// found by the slot ([`Heap::framed`], stored before the owner) is the
 /// set's.
-fn take_carried(c: &Carried) -> Option<Taken> {
+fn take_carried_slot(slot: u32) -> Option<Taken> {
     let heap = heap()?;
-    let framed = heap.framed.get(c.slot as usize)?.load(Acquire).cast_const();
-    (!framed.is_null() && live_ref(framed).slot == c.slot).then(|| Taken::framed(framed, Found::Carried, false))
+    let framed = heap.framed.get(slot as usize)?.load(Acquire).cast_const();
+    (!framed.is_null() && live_ref(framed).slot == slot).then(|| Taken::framed(framed, Found::Carried, false))
 }
 
 /// The frame number a use is noted at.
@@ -1576,7 +1632,11 @@ fn take_kept(i: u32, generation: u32) -> Got {
 /// does a table entry's; by the record's words ([`take_placed`]) if it
 /// carries no entry or one that ended.
 fn take_entry(r: &Record, make: bool) -> Got {
-    let Some((i, generation)) = carried_entry(r) else {
+    take_entry_resolved(r, carried_entry(r), make)
+}
+
+fn take_entry_resolved(r: &Record, entry: Option<(u32, u32)>, make: bool) -> Got {
+    let Some((i, generation)) = entry else {
         return take_placed(r.i, r.generation, make);
     };
     let Some(e) = PLACED_TABLE.made(i) else {
@@ -2889,5 +2949,33 @@ mod tests {
              old p50={op50:.2}us p95={op95:.2}us p99={op99:.2}us allocs={old_allocs} bytes={old_bytes} max_pages={old_max_pages} max_retired={old_max_retired} | \
              new p50={np50:.2}us p95={np95:.2}us p99={np99:.2}us allocs={new_allocs} bytes={new_bytes} max_pages={new_max_pages} max_retired={new_max_retired}"
         );
+    }
+
+    #[test]
+    fn probe_matches_quick_variants() {
+        // Table record (kind = 0) with out-of-range index
+        let r_table = Record { i: u32::MAX, generation: 1, carried: [0; 5] };
+        assert!(matches!(probe(&r_table), Probe::Table(None)));
+        assert_eq!(probe(&r_table).quick(), quick(&r_table));
+
+        // Unlinked PLACED and MIP records
+        let r_placed = Record { i: 1, generation: (PLACED << KIND_SHIFT) | 1, carried: [0; 5] };
+        assert!(matches!(probe(&r_placed), Probe::Unlinked));
+        assert_eq!(probe(&r_placed).quick(), quick(&r_placed));
+
+        let r_mip = Record { i: 1, generation: (MIP << KIND_SHIFT) | 1, carried: [0; 5] };
+        assert!(matches!(probe(&r_mip), Probe::Unlinked));
+        assert_eq!(probe(&r_mip).quick(), quick(&r_mip));
+
+        // PLACED record carrying an entry in PLACED_TABLE (even if not populated)
+        let mut r_entry = Record { i: 7, generation: (PLACED << KIND_SHIFT) | 3, carried: [0; 5] };
+        r_entry.carried = entry_words(&r_entry, 0, 5);
+        assert!(matches!(probe(&r_entry), Probe::Entry { quick: None, i: 0, generation: 5 }));
+        assert_eq!(probe(&r_entry).quick(), quick(&r_entry));
+
+        // Unused kind (1 << KIND_SHIFT; 0 is table, 2 is PLACED, 3 is MIP)
+        let r_gone = Record { i: 1, generation: 1 << KIND_SHIFT, carried: [0; 5] };
+        assert!(matches!(probe(&r_gone), Probe::Gone));
+        assert_eq!(probe(&r_gone).quick(), quick(&r_gone));
     }
 }

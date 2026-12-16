@@ -294,8 +294,10 @@ impl RegionSlot {
         }
         self.gpu_reads.fetch_add(1, Ordering::Relaxed);
         self.gpu_read_bytes.fetch_add(bytes, Ordering::Relaxed);
-        self.last_gpu_read_frame
-            .store(FRAME.load(Ordering::Relaxed), Ordering::Relaxed);
+        let now = FRAME.load(Ordering::Relaxed);
+        if self.last_gpu_read_frame.load(Ordering::Relaxed) != now {
+            self.last_gpu_read_frame.store(now, Ordering::Relaxed);
+        }
     }
 
     #[inline]
