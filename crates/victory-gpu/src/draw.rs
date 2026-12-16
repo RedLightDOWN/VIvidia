@@ -25,6 +25,72 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+const ROOT_CONSTANTS_INLINE: usize = 16;
+
+/// Root constant dwords as the title set them, stored inline up to 16 dwords
+/// (covering nearly all graphics/compute draws) before spilling to heap.
+#[derive(Debug, Clone)]
+enum RootConstants {
+    Inline { data: [u32; ROOT_CONSTANTS_INLINE], len: u8 },
+    Heap(Vec<u32>),
+}
+
+impl Default for RootConstants {
+    fn default() -> Self {
+        Self::Inline { data: [0; ROOT_CONSTANTS_INLINE], len: 0 }
+    }
+}
+
+impl RootConstants {
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline { data, len } => &data[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> Option<u32> {
+        self.as_slice().get(index).copied()
+    }
+
+    #[inline]
+    fn write(&mut self, offset: usize, values: &[u32]) {
+        let Some(end) = offset.checked_add(values.len()) else {
+            return;
+        };
+        match self {
+            Self::Inline { data, len } if end <= ROOT_CONSTANTS_INLINE => {
+                let cur = usize::from(*len);
+                if cur < offset {
+                    data[cur..offset].fill(0);
+                }
+                data[offset..end].copy_from_slice(values);
+                if end > cur {
+                    *len = end as u8;
+                }
+            }
+            Self::Inline { data, len } => {
+                let cur = usize::from(*len);
+                let mut v = Vec::with_capacity(end.max(cur));
+                v.extend_from_slice(&data[..cur]);
+                if v.len() < end {
+                    v.resize(end, 0);
+                }
+                v[offset..end].copy_from_slice(values);
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => {
+                if v.len() < end {
+                    v.resize(end, 0);
+                }
+                v[offset..end].copy_from_slice(values);
+            }
+        }
+    }
+}
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -32,7 +98,7 @@ enum Root {
     None,
     /// A descriptor table's first descriptor (an address in a heap).
     Table(u64),
-    Constants(Vec<u32>),
+    Constants(RootConstants),
     /// A root view's GPU address, and the size the engine's setter stored
     /// for it right before the bind (`crate::rootsize`; 0: none).
     View(u64, u64),
@@ -507,6 +573,9 @@ pub(crate) struct State {
     /// Per-list lockless cache of non-owned ranges already deferred on `list`
     /// under the current `refresh_key`.
     refresh_cache: RefreshCache,
+    /// Per-`State` bump sub-allocator carving 4-byte-aligned table lists from
+    /// an 8 KiB slab taken from `list.scratch_view`.
+    list_scratch: ListScratch,
     /// What the host list's vertex buffers and its index buffer were recorded
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
@@ -785,6 +854,51 @@ impl RefreshCache {
     }
 }
 
+const LIST_SCRATCH_SLAB_WORDS: usize = 2048;
+
+/// Bump sub-allocator over a single slab acquired from `HostList::scratch_view`
+/// for consecutive [`State::place`] allocations on the same list and view heap.
+#[derive(Default)]
+struct ListScratch {
+    list_id: u64,
+    heap_key: usize,
+    chunk: usize,
+    base_offset: u64,
+    base_ptr: usize,
+    used_words: usize,
+    cap_words: usize,
+}
+
+impl ListScratch {
+    fn clear(&mut self) {
+        self.list_id = 0;
+        self.heap_key = 0;
+        self.chunk = 0;
+        self.base_offset = 0;
+        self.base_ptr = 0;
+        self.used_words = 0;
+        self.cap_words = 0;
+    }
+
+    #[inline]
+    fn try_alloc(&mut self, list_id: u64, heap_key: usize, n: usize) -> Option<(usize, u64, *mut u32)> {
+        if self.list_id != list_id
+            || self.heap_key != heap_key
+            || self.chunk == 0
+            || n > self.cap_words.saturating_sub(self.used_words)
+        {
+            return None;
+        }
+        let off = self.used_words;
+        self.used_words += n;
+        // SAFETY: `base_ptr` comes from an aligned host scratch slab of
+        // `cap_words` u32s held alive by `list` until `list_id` changes on reset
+        // or `tables_done` clears this sub-allocator.
+        let ptr = unsafe { (self.base_ptr as *mut u32).add(off) };
+        Some((self.chunk, self.base_offset + off as u64 * 4, ptr))
+    }
+}
+
 /// Diagnostics builds: every kept answer
 /// used is compared with the one found now; differences counted, the first
 /// few said.
@@ -960,6 +1074,8 @@ impl State {
         self.singles.1.clear();
         self.list_views.clear();
         self.last_list_view = (0, 0, 0);
+        self.list_scratch.clear();
+        self.refresh_cache.clear();
         self.tables_gone = true;
     }
 }
@@ -1649,18 +1765,25 @@ fn table_constants(
         };
         // The first copies in each 64 KiB of title memory, named: what the
         // title keeps there says what would let the view be bound.
-        static NAMED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
-        let (start, len) = shadow.span();
-        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
-        if named.len() < 32 && !named.contains(&(address >> 16)) {
-            named.push(address >> 16);
-            tracing::debug!(
-                "constant view: copied on the card ({reason}): title {address:#x}, {size} bytes, {:#x} bytes into \
-                 the copy of {start:#x}+{len:#x}",
-                address - start,
-            );
+        static NAMED_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !NAMED_FULL.load(Ordering::Relaxed) {
+            static NAMED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+            let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+            if named.len() >= 32 {
+                NAMED_FULL.store(true, Ordering::Relaxed);
+            } else if !named.contains(&(address >> 16)) {
+                let (start, len) = shadow.span();
+                named.push(address >> 16);
+                if named.len() >= 32 {
+                    NAMED_FULL.store(true, Ordering::Relaxed);
+                }
+                tracing::debug!(
+                    "constant view: copied on the card ({reason}): title {address:#x}, {size} bytes, {:#x} bytes into \
+                     the copy of {start:#x}+{len:#x}",
+                    address - start,
+                );
+            }
         }
-        drop(named);
         list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(buffer, at))
     };
     if crate::host::late()
@@ -2439,6 +2562,7 @@ impl State {
             scratch,
             memo,
             refresh_cache,
+            list_scratch,
             input_vertex,
             input_index,
             input_copies,
@@ -2514,6 +2638,7 @@ impl State {
         scratch.clear();
         memo.clear();
         refresh_cache.clear();
+        list_scratch.clear();
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
@@ -2748,14 +2873,10 @@ impl State {
         let roots = self.roots(compute);
         let s = slot as usize;
         if !matches!(roots.get(s), Some(Root::Constants(_))) {
-            set(roots, slot, Root::Constants(Vec::new()));
+            set(roots, slot, Root::Constants(RootConstants::default()));
         }
         if let Root::Constants(c) = &mut roots[s] {
-            let end = offset as usize + values.len();
-            if c.len() < end {
-                c.resize(end, 0);
-            }
-            c[offset as usize..end].copy_from_slice(values);
+            c.write(offset as usize, values);
         }
     }
 
@@ -3134,9 +3255,7 @@ impl State {
                     0
                 }
             },
-            (Some(Root::Constants(c)), RootType::Constants) => {
-                c.get(dword as usize).copied().unwrap_or(0)
-            }
+            (Some(Root::Constants(c)), RootType::Constants) => c.get(dword as usize).unwrap_or(0),
             // The host's own ([`Self::host_word`]): no root argument.
             (_, RootType::Other(_)) => 0,
             _ => {
@@ -3249,7 +3368,7 @@ impl State {
         for root in self.roots_ref(compute) {
             match root {
                 Root::View(address, _) => addresses.push(*address),
-                Root::Constants(values) => constants.extend_from_slice(values),
+                Root::Constants(values) => constants.extend_from_slice(values.as_slice()),
                 _ => {}
             }
         }
@@ -3850,15 +3969,6 @@ impl State {
             }
             Some(s)
         };
-        let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
-            let len = s.left(a);
-            #[cfg(feature = "diagnostics")]
-            crate::rootsize::used(true, a, 0, len, s.left(a));
-            s.refresh(list, a, len, Ask::sizeless(Who::RootUav));
-            if writes {
-                s.gpu_writes(list, a, len);
-            }
-        };
         let heap = match self.heaps[0] {
             0 => None,
             h => Some(crate::descriptor::heap(h as This)),
@@ -3868,9 +3978,12 @@ impl State {
             return false;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0), 0);
-        let (index, shadow) = match self.root_uav_slots.get(&key) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
-            None => {
+        let (index, shadow_opt) = match self.root_uav_slots.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let &(index, ref s) = &*entry.into_mut();
+                (index, s.as_ref())
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1) else {
                     return false;
@@ -3896,13 +4009,18 @@ impl State {
                         crate::nullviews::made_null(if crate::shadow::find(a, 1).is_some() { w::NOT_WRITABLE } else { w::NO_COPY });
                     }
                 }
-                self.root_uav_slots
-                    .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
-                (index, shadow)
+                let &mut (index, ref s) = entry.insert((index, shadow.map(|(_, s)| s)));
+                (index, s.as_ref())
             }
         };
-        if let Some((a, s)) = &shadow {
-            ready(*a, s);
+        if let (Some(a), Some(s)) = (address, shadow_opt) {
+            let len = s.left(a);
+            #[cfg(feature = "diagnostics")]
+            crate::rootsize::used(true, a, 0, len, s.left(a));
+            self.refresh_cache.refresh(list, s, a, len, Ask::sizeless(Who::RootUav));
+            if writes {
+                s.gpu_writes(list, a, len);
+            }
         }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
@@ -4317,7 +4435,8 @@ impl State {
                         let _ = write!(text, " {slot}=table {a:#x}");
                     }
                     Root::Constants(v) => {
-                        let _ = write!(text, " {slot}=constants {:x?}", &v[..v.len().min(48)]);
+                        let s = v.as_slice();
+                        let _ = write!(text, " {slot}=constants {:x?}", &s[..s.len().min(48)]);
                     }
                     Root::View(a, size) => {
                         let _ = write!(text, " {slot}=view {a:#x}");
@@ -6593,9 +6712,14 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         n: usize,
     ) -> Option<(usize, u64, *mut u32)> {
+        let list_id = list.id();
+        if let Some((chunk, offset, ptr)) = self.list_scratch.try_alloc(list_id, heap_key, n) {
+            return Some((chunk, offset, ptr));
+        }
         // (The chunk's buffer is lent for this call, not counted: the list
         // holds the chunk until its reset, `HostList::scratch_view`.)
-        let Some((buffer, offset, _, to)) = list.scratch_view(n as u64 * 4) else {
+        let ask_words = if n <= LIST_SCRATCH_SLAB_WORDS { LIST_SCRATCH_SLAB_WORDS } else { n };
+        let Some((buffer, offset, _, to)) = list.scratch_view(ask_words as u64 * 4) else {
             once!("draw: dropped, no scratch memory for a stage's table lists");
             return None;
         };
@@ -6609,6 +6733,17 @@ impl State {
             host.raw_at(view, &buffer, 0, width);
             self.list_views.insert((heap_key, chunk), view);
             self.last_list_view = (heap_key, chunk, view);
+        }
+        if n <= LIST_SCRATCH_SLAB_WORDS {
+            self.list_scratch = ListScratch {
+                list_id,
+                heap_key,
+                chunk,
+                base_offset: offset,
+                base_ptr: to as usize,
+                used_words: n,
+                cap_words: LIST_SCRATCH_SLAB_WORDS,
+            };
         }
         Some((chunk, offset, to.cast()))
     }
@@ -8769,5 +8904,66 @@ mod hud_scissors_reuse_tests {
         assert!(!cache.seen_for_key(rk2, ptr, addr, 256));
         assert!(!cache.seen_for_key(rk2, ptr, addr, 256 | (1u64 << 63)));
         assert!(cache.seen_for_key(rk2, ptr, addr, 256));
+    }
+
+    #[test]
+    fn list_scratch_suballocates_and_invalidates_on_list_or_heap_change() {
+        let mut backing = vec![0u32; super::LIST_SCRATCH_SLAB_WORDS];
+        let base_ptr = backing.as_mut_ptr() as usize;
+        let mut scratch = super::ListScratch {
+            list_id: 1,
+            heap_key: 100,
+            chunk: 0xDEAD,
+            base_offset: 512,
+            base_ptr,
+            used_words: 16,
+            cap_words: super::LIST_SCRATCH_SLAB_WORDS,
+        };
+
+        let (c, off, ptr) = scratch.try_alloc(1, 100, 32).expect("must suballocate within slab");
+        assert_eq!(c, 0xDEAD);
+        assert_eq!(off, 512 + 16 * 4);
+        assert_eq!(ptr as usize, base_ptr + 16 * 4);
+
+        // Changing list_id or heap_key misses without advancing used_words.
+        assert!(scratch.try_alloc(2, 100, 4).is_none());
+        assert!(scratch.try_alloc(1, 101, 4).is_none());
+        // Exhausting remaining slab misses cleanly.
+        let rem = super::LIST_SCRATCH_SLAB_WORDS - 48;
+        assert!(scratch.try_alloc(1, 100, rem + 1).is_none());
+        assert!(scratch.try_alloc(1, 100, rem).is_some());
+        assert!(scratch.try_alloc(1, 100, 1).is_none());
+
+        scratch.clear();
+        assert!(scratch.try_alloc(1, 100, 1).is_none());
+    }
+
+    #[test]
+    fn root_constants_inline_and_heap_spill() {
+        let mut c = super::RootConstants::default();
+        assert!(matches!(c, super::RootConstants::Inline { .. }));
+        c.write(0, &[10, 20, 30]);
+        assert!(matches!(c, super::RootConstants::Inline { .. }));
+        assert_eq!(c.as_slice(), &[10, 20, 30]);
+        assert_eq!(c.get(1), Some(20));
+        assert_eq!(c.get(3), None);
+
+        // Offset write with zero gap stays inline up to 16 dwords.
+        c.write(14, &[77, 88]);
+        assert!(matches!(c, super::RootConstants::Inline { .. }));
+        assert_eq!(c.as_slice().len(), 16);
+        assert_eq!(c.get(0), Some(10));
+        assert_eq!(c.get(5), Some(0));
+        assert_eq!(c.get(14), Some(77));
+        assert_eq!(c.get(15), Some(88));
+
+        // Writing past 16 dwords spills cleanly to heap preserving existing words.
+        c.write(18, &[99]);
+        assert!(matches!(c, super::RootConstants::Heap(_)));
+        assert_eq!(c.as_slice().len(), 19);
+        assert_eq!(c.get(0), Some(10));
+        assert_eq!(c.get(15), Some(88));
+        assert_eq!(c.get(17), Some(0));
+        assert_eq!(c.get(18), Some(99));
     }
 }

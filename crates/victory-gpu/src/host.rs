@@ -7106,6 +7106,160 @@ const SWEEP_SETTLE_MS: u64 = 5000;
 static IN_AIR: std::sync::RwLock<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> =
     std::sync::RwLock::new((Vec::new(), Vec::new()));
 
+const IN_AIR_PUBLISHED_CAP: usize = 32;
+const IN_AIR_PUBLISHED_TRIES: usize = 4;
+
+/// Lock-free seqlock snapshot of `IN_AIR` for recording threads calling
+/// `flights_write` / `flights_write_only` on every constant view check.
+struct InAirPublished {
+    seq: std::sync::atomic::AtomicU64,
+    written_len: std::sync::atomic::AtomicUsize,
+    written: [[std::sync::atomic::AtomicUsize; 2]; IN_AIR_PUBLISHED_CAP],
+    copies_len: std::sync::atomic::AtomicUsize,
+    copies: [[std::sync::atomic::AtomicUsize; 3]; IN_AIR_PUBLISHED_CAP],
+    written_bounds: [std::sync::atomic::AtomicUsize; 2],
+    copies_bounds: [std::sync::atomic::AtomicUsize; 2],
+}
+
+impl InAirPublished {
+    const fn new() -> Self {
+        Self {
+            seq: std::sync::atomic::AtomicU64::new(0),
+            written_len: std::sync::atomic::AtomicUsize::new(0),
+            written: [const { [const { std::sync::atomic::AtomicUsize::new(0) }; 2] }; IN_AIR_PUBLISHED_CAP],
+            copies_len: std::sync::atomic::AtomicUsize::new(0),
+            copies: [const { [const { std::sync::atomic::AtomicUsize::new(0) }; 3] }; IN_AIR_PUBLISHED_CAP],
+            written_bounds: [
+                std::sync::atomic::AtomicUsize::new(usize::MAX),
+                std::sync::atomic::AtomicUsize::new(0),
+            ],
+            copies_bounds: [
+                std::sync::atomic::AtomicUsize::new(usize::MAX),
+                std::sync::atomic::AtomicUsize::new(0),
+            ],
+        }
+    }
+
+    fn publish(&self, written: &[(usize, usize)], by_copy: &[(usize, usize, usize)]) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        let seq = self.seq.load(Relaxed);
+        self.seq.store(seq.wrapping_add(1), Relaxed);
+        std::sync::atomic::fence(Release);
+
+        let (mut wlow, mut whigh) = (usize::MAX, 0usize);
+        for &(a, b) in written {
+            wlow = wlow.min(a);
+            whigh = whigh.max(b);
+        }
+        self.written_bounds[0].store(wlow, Relaxed);
+        self.written_bounds[1].store(whigh, Relaxed);
+
+        let (mut clow, mut chigh) = (usize::MAX, 0usize);
+        for &(_, a, b) in by_copy {
+            clow = clow.min(a);
+            chigh = chigh.max(b);
+        }
+        self.copies_bounds[0].store(clow, Relaxed);
+        self.copies_bounds[1].store(chigh, Relaxed);
+
+        if written.len() <= IN_AIR_PUBLISHED_CAP {
+            for (cell, &(a, b)) in self.written.iter().zip(written) {
+                cell[0].store(a, Relaxed);
+                cell[1].store(b, Relaxed);
+            }
+            self.written_len.store(written.len(), Relaxed);
+        } else {
+            self.written_len.store(usize::MAX, Relaxed);
+        }
+
+        if by_copy.len() <= IN_AIR_PUBLISHED_CAP {
+            for (cell, &(o, a, b)) in self.copies.iter().zip(by_copy) {
+                cell[0].store(o, Relaxed);
+                cell[1].store(a, Relaxed);
+                cell[2].store(b, Relaxed);
+            }
+            self.copies_len.store(by_copy.len(), Relaxed);
+        } else {
+            self.copies_len.store(usize::MAX, Relaxed);
+        }
+
+        self.seq.store(seq.wrapping_add(2), Release);
+    }
+
+    fn consistent<T>(&self, mut read: impl FnMut() -> T) -> Option<T> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        for _ in 0..IN_AIR_PUBLISHED_TRIES {
+            let before = self.seq.load(Acquire);
+            if before & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let copy = read();
+            std::sync::atomic::fence(Acquire);
+            if self.seq.load(Relaxed) == before {
+                return Some(copy);
+            }
+        }
+        None
+    }
+
+    fn written_meets(&self, from: usize, to: usize) -> Option<bool> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if from >= to {
+            return Some(false);
+        }
+        let mut ranges = [(0usize, 0usize); IN_AIR_PUBLISHED_CAP];
+        let (low, high, len) = self.consistent(|| {
+            let low = self.written_bounds[0].load(Relaxed);
+            let high = self.written_bounds[1].load(Relaxed);
+            let len = self.written_len.load(Relaxed);
+            if to > low && from < high && len <= IN_AIR_PUBLISHED_CAP {
+                for (range, cell) in ranges.iter_mut().zip(&self.written).take(len) {
+                    *range = (cell[0].load(Relaxed), cell[1].load(Relaxed));
+                }
+            }
+            (low, high, len)
+        })?;
+        if to <= low || from >= high {
+            return Some(false);
+        }
+        if len == usize::MAX {
+            return None;
+        }
+        Some(touches(&ranges[..len], from, to))
+    }
+
+    fn copies_only(&self, owner: usize, from: usize, to: usize) -> Option<bool> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut entries = [(0usize, 0usize, 0usize); IN_AIR_PUBLISHED_CAP];
+        let (low, high, len) = self.consistent(|| {
+            let low = self.copies_bounds[0].load(Relaxed);
+            let high = self.copies_bounds[1].load(Relaxed);
+            let len = self.copies_len.load(Relaxed);
+            if to > low && from < high && len <= IN_AIR_PUBLISHED_CAP {
+                for (entry, cell) in entries.iter_mut().zip(&self.copies).take(len) {
+                    *entry = (cell[0].load(Relaxed), cell[1].load(Relaxed), cell[2].load(Relaxed));
+                }
+            }
+            (low, high, len)
+        })?;
+        if to <= low || from >= high {
+            return Some(true);
+        }
+        if len == usize::MAX {
+            return None;
+        }
+        Some(
+            entries[..len]
+                .iter()
+                .filter(|&&(_, a, b)| a < to && from < b)
+                .all(|&(o, _, _)| o == owner),
+        )
+    }
+}
+
+static IN_AIR_PUBLISHED: InAirPublished = InAirPublished::new();
+
 /// The line's `written` and `by_copy` are these now.
 fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)]) {
     let mut now = IN_AIR.write().unwrap_or_else(|e| e.into_inner());
@@ -7113,11 +7267,15 @@ fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)])
     now.0.extend_from_slice(written);
     now.1.clear();
     now.1.extend_from_slice(by_copy);
+    IN_AIR_PUBLISHED.publish(written, by_copy);
 }
 
 /// Whether title memory `[from, to)` lies in what flights in the air may
 /// write (with [`late`]).
 pub(crate) fn flights_write(from: usize, to: usize) -> bool {
+    if let Some(answer) = IN_AIR_PUBLISHED.written_meets(from, to) {
+        return answer;
+    }
     touches(&IN_AIR.read().unwrap_or_else(|e| e.into_inner()).0, from, to)
 }
 
@@ -7127,6 +7285,9 @@ pub(crate) fn flights_write(from: usize, to: usize) -> bool {
 /// lands in title memory only, so `copy`'s card side would not hold it).
 pub(crate) fn flights_write_only(copy: &crate::shadow::Shadow, from: usize, to: usize) -> bool {
     let owner = copy as *const crate::shadow::Shadow as usize;
+    if let Some(answer) = IN_AIR_PUBLISHED.copies_only(owner, from, to) {
+        return answer;
+    }
     let now = IN_AIR.read().unwrap_or_else(|e| e.into_inner());
     now.1
         .iter()
@@ -21172,5 +21333,41 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+
+    #[test]
+    fn in_air_published_matches_written_and_copies_and_overflows_cleanly() {
+        let p = InAirPublished::new();
+        // Empty initial state rejects written and allows copies_only.
+        assert_eq!(p.written_meets(0x1000, 0x2000), Some(false));
+        assert_eq!(p.copies_only(1, 0x1000, 0x2000), Some(true));
+
+        let written = [(0x2000, 0x3000), (0x5000, 0x6000)];
+        let copies = [(10usize, 0x2000usize, 0x3000usize), (20usize, 0x5000usize, 0x6000usize)];
+        p.publish(&written, &copies);
+
+        // Outside overall bounds -> fast reject.
+        assert_eq!(p.written_meets(0x1000, 0x2000), Some(false));
+        assert_eq!(p.written_meets(0x6000, 0x7000), Some(false));
+        // Inside gap -> false via touches.
+        assert_eq!(p.written_meets(0x3000, 0x5000), Some(false));
+        // Overlapping written ranges -> true.
+        assert_eq!(p.written_meets(0x2800, 0x3100), Some(true));
+        assert_eq!(p.written_meets(0x5000, 0x5100), Some(true));
+
+        // copies_only checks owner match on overlapping entries.
+        assert_eq!(p.copies_only(10, 0x2000, 0x2100), Some(true));
+        assert_eq!(p.copies_only(20, 0x2000, 0x2100), Some(false));
+        assert_eq!(p.copies_only(10, 0x2800, 0x5200), Some(false));
+        assert_eq!(p.copies_only(99, 0x3500, 0x4500), Some(true));
+
+        // Overflow (> 32 entries) falls back cleanly via None while preserving fast bounds reject.
+        let many_w: Vec<(usize, usize)> = (0..33).map(|i| (0x10_0000 + i * 0x1000, 0x10_0800 + i * 0x1000)).collect();
+        let many_c: Vec<(usize, usize, usize)> = (0..33).map(|i| (1, 0x10_0000 + i * 0x1000, 0x10_0800 + i * 0x1000)).collect();
+        p.publish(&many_w, &many_c);
+        assert_eq!(p.written_meets(0x1000, 0x2000), Some(false));
+        assert_eq!(p.written_meets(0x10_0000, 0x10_0100), None);
+        assert_eq!(p.copies_only(1, 0x1000, 0x2000), Some(true));
+        assert_eq!(p.copies_only(1, 0x10_0000, 0x10_0100), None);
     }
 }
