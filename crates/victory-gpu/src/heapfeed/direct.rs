@@ -288,7 +288,7 @@ pub(super) fn write_order() -> std::sync::MutexGuard<'static, ()> {
 /// their bytes in the card buffer. The feed's lock is not held.
 pub(super) fn wait_written(epoch: u64) {
     let writing = &WRITING[(epoch & 1) as usize];
-    for _ in 0..2_000 {
+    for _ in 0..20_000 {
         if writing.load(Acquire) == 0 {
             return;
         }
@@ -296,7 +296,7 @@ pub(super) fn wait_written(epoch: u64) {
     }
     let mut yields = 0u32;
     while writing.load(Acquire) != 0 {
-        if yields < 256 {
+        if yields < 1024 {
             yields += 1;
             std::thread::yield_now();
         } else {

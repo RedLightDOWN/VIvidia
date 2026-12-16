@@ -9941,31 +9941,44 @@ impl Host {
         // subresources inside them.
         let sent = unsafe {
             let mut barriers = Vec::new();
-            for op in &ops {
-                match op {
-                    Op::Upload { into, buffer, copies } => {
-                        buffers.push(buffer.clone());
-                        let Some(i) = find(&mut seen, &mut seen_index, into) else { continue };
-                        move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+            let mut upload_batch: Vec<(usize, &ID3D12Resource, &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)])> =
+                Vec::new();
+            let mut idx = 0usize;
+            while idx < ops.len() {
+                match &ops[idx] {
+                    Op::Upload { .. } => {
+                        upload_batch.clear();
+                        while idx < ops.len() {
+                            let Op::Upload { into, buffer, copies } = &ops[idx] else { break };
+                            buffers.push(buffer.clone());
+                            if let Some(i) = find(&mut seen, &mut seen_index, into) {
+                                move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                                upload_batch.push((i, buffer, copies.as_slice()));
+                            }
+                            idx += 1;
+                        }
                         if !barriers.is_empty() {
                             list.ResourceBarrier(&barriers);
                             barriers.clear();
                         }
-                        for &(subresource, footprint) in copies {
-                            let to = D3D12_TEXTURE_COPY_LOCATION {
-                                pResource: std::mem::transmute_copy(&seen[i].texture),
-                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                            };
-                            let from = D3D12_TEXTURE_COPY_LOCATION {
-                                pResource: std::mem::transmute_copy(buffer),
-                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-                            };
-                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                        for &(i, buffer, copies) in &upload_batch {
+                            for &(subresource, footprint) in copies {
+                                let to = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(&seen[i].texture),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                                };
+                                let from = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(buffer),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                                };
+                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            }
                         }
                     }
                     Op::Copy { from, into, subresources } => {
+                        idx += 1;
                         let (Some(f), Some(i)) = (
                             find(&mut seen, &mut seen_index, from),
                             find(&mut seen, &mut seen_index, into),
@@ -9993,6 +10006,7 @@ impl Host {
                         }
                     }
                     Op::Shows { handle, hosted } => {
+                        idx += 1;
                         let _ = find(&mut seen, &mut seen_index, hosted);
                         shows.push((*handle, hosted.clone()));
                     }
@@ -10052,7 +10066,7 @@ impl Host {
         }
         self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| uploads.iter().any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize))));
         // Each texture is taken once to the copy layout and once out of it.
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = FastSet::default();
         let mut to_copy = Vec::new();
         let mut back = Vec::new();
         for u in &uploads {
