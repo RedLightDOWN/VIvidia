@@ -2893,6 +2893,45 @@ static COPY_SUB_US: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atom
 /// 0=submitted.lock, 1=plan_block/settle, 2=sweep, 3=wait_slot, 4=object_send, 5=present_total, 6=present_dxgi.
 static PRE_SUBMIT_US: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
+/// Opt-in recording-thread profiler (`VICTORY_RECORD_PROFILE=1`, zero cost when off).
+/// Slots: 0=with_state_us, 1=with_state_calls, 2=bind_us, 3=table_lists_us,
+/// 4=root_args_us, 5=prepare_us, 6=set_targets_us, 7=draw_com_us,
+/// 8=memory_ready_us, 9=sampler_tables_us, 10=pso_heaps_us, 11=rt_struct_us,
+/// 12=stand_build_us, 13=input_buffers_us.
+pub(crate) static RECORD_PROF_US: [std::sync::atomic::AtomicU64; 14] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 14];
+
+#[inline]
+pub(crate) fn record_profile_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECORD_PROFILE").is_some_and(|v| v != "0"))
+}
+
+/// Zero-overhead RAII timer for `VICTORY_RECORD_PROFILE=1`.
+pub(crate) struct RecordSpan {
+    idx: usize,
+    started: Option<std::time::Instant>,
+}
+
+impl RecordSpan {
+    #[inline]
+    pub(crate) fn enter(idx: usize) -> Self {
+        Self {
+            idx,
+            started: record_profile_on().then(std::time::Instant::now),
+        }
+    }
+}
+
+impl Drop for RecordSpan {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(t) = self.started {
+            RECORD_PROF_US[self.idx].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+    }
+}
+
 #[inline]
 fn record_present_timing(
     frame: u64,
@@ -16607,6 +16646,30 @@ impl Meter {
                 tracing::info!(
                     "  outside-prepare breakdown (ms/frame): lock={:.2} plan_block={:.2} sweep={:.2} wait_slot={:.2} obj_send={:.2} present={:.2} (dxgi={:.2})",
                     ps[0], ps[1], ps[2], ps[3], ps[4], ps[5], ps[6]
+                );
+            }
+            if record_profile_on() {
+                let rp_total = RECORD_PROF_US[0].swap(0, Ordering::Relaxed) as f64 / lf;
+                let rp_calls = RECORD_PROF_US[1].swap(0, Ordering::Relaxed) as f64 / line_frames.max(1.0);
+                let rp_bind = RECORD_PROF_US[2].swap(0, Ordering::Relaxed) as f64 / lf;
+                let rp_tables = RECORD_PROF_US[3].swap(0, Ordering::Relaxed) as f64 / lf;
+                let rp_roots = RECORD_PROF_US[4].swap(0, Ordering::Relaxed) as f64 / lf;
+                let rp_prepare = RECORD_PROF_US[5].swap(0, Ordering::Relaxed) as f64 / lf;
+                let rp_targets = RECORD_PROF_US[6].swap(0, Ordering::Relaxed) as f64 / lf;
+                let rp_com = RECORD_PROF_US[7].swap(0, Ordering::Relaxed) as f64 / lf;
+                let rp_mem = RECORD_PROF_US[8].swap(0, Ordering::Relaxed) as f64 / lf;
+                let rp_samp = RECORD_PROF_US[9].swap(0, Ordering::Relaxed) as f64 / lf;
+                let rp_pso = RECORD_PROF_US[10].swap(0, Ordering::Relaxed) as f64 / lf;
+                let rp_rt = RECORD_PROF_US[11].swap(0, Ordering::Relaxed) as f64 / lf;
+                let rp_build = RECORD_PROF_US[12].swap(0, Ordering::Relaxed) as f64 / lf;
+                let rp_input = RECORD_PROF_US[13].swap(0, Ordering::Relaxed) as f64 / lf;
+                tracing::info!(
+                    "  record breakdown (ms/frame, all threads): total={:.2} (calls={:.0}) prepare={:.2} bind={:.2} (tables={:.2} roots={:.2}) draw_com={:.2} targets={:.2}",
+                    rp_total, rp_calls, rp_prepare, rp_bind, rp_tables, rp_roots, rp_com, rp_targets
+                );
+                tracing::info!(
+                    "  record sub-breakdown (ms/frame): pso_heaps={:.2} mem_ready={:.2} samplers={:.2} rt_struct={:.2} stand_build={:.2} input_bufs={:.2}",
+                    rp_pso, rp_mem, rp_samp, rp_rt, rp_build, rp_input
                 );
             }
             let gw: [f64; 11] = std::array::from_fn(|i| GPU_WAIT_US[i].swap(0, Ordering::Relaxed) as f64 / lf);

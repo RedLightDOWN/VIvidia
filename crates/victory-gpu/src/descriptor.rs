@@ -1535,6 +1535,23 @@ pub(crate) struct Record {
     pub(crate) carried: [u32; 5],
 }
 
+#[inline]
+pub(crate) fn staged_record_from_raw(raw: [u64; 4]) -> Option<Record> {
+    let words: [u32; 8] = [
+        raw[0] as u32,
+        (raw[0] >> 32) as u32,
+        raw[1] as u32,
+        (raw[1] >> 32) as u32,
+        raw[2] as u32,
+        (raw[2] >> 32) as u32,
+        raw[3] as u32,
+        (raw[3] >> 32) as u32,
+    ];
+    let [tag, i, generation, a, b, c, d, e] = words;
+    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT)
+        .then_some(Record { i, generation, carried: [a, b, c, d, e] })
+}
+
 /// The record at `handle` (a slot of a view heap), if it names a view that
 /// is no constant buffer view (those name host memory of the draw's own):
 /// what a staged view is found by (`stage`).
@@ -1975,5 +1992,35 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+
+    #[test]
+    fn staged_record_from_raw_matches_staged_record() {
+        let pack = |words: [u32; 8]| -> [u64; 4] {
+            [
+                u64::from(words[0]) | (u64::from(words[1]) << 32),
+                u64::from(words[2]) | (u64::from(words[3]) << 32),
+                u64::from(words[4]) | (u64::from(words[5]) << 32),
+                u64::from(words[6]) | (u64::from(words[7]) << 32),
+            ]
+        };
+
+        // Valid staged/placed view (kind != CONSTANT).
+        let placed = pack([super::VIEW_TAG, 7, 2u32 << super::KIND_SHIFT | 42, 1, 2, 3, 4, 5]);
+        let via_handle = super::staged_record(placed.as_ptr() as u64).expect("valid view tag");
+        let via_raw = super::staged_record_from_raw(placed).expect("valid raw view tag");
+        assert_eq!(via_raw.i, via_handle.i);
+        assert_eq!(via_raw.generation, via_handle.generation);
+        assert_eq!(via_raw.carried, via_handle.carried);
+
+        // Constant buffer view kind must be filtered out.
+        let constant = pack([super::VIEW_TAG, 7, super::CONSTANT << super::KIND_SHIFT | 42, 1, 2, 3, 4, 5]);
+        assert!(super::staged_record(constant.as_ptr() as u64).is_none());
+        assert!(super::staged_record_from_raw(constant).is_none());
+
+        // Wrong tag must be filtered out.
+        let wrong_tag = pack([0x1234_5678, 7, 2u32 << super::KIND_SHIFT | 42, 1, 2, 3, 4, 5]);
+        assert!(super::staged_record(wrong_tag.as_ptr() as u64).is_none());
+        assert!(super::staged_record_from_raw(wrong_tag).is_none());
     }
 }
