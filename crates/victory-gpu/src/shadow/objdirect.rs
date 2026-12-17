@@ -130,6 +130,7 @@ impl Drop for Write<'_> {
 /// place. Never reads the card back: direct copies are excluded from every
 /// read-back and only their guard conditions are re-checked here.
 #[cfg(feature = "diagnostics")]
+#[allow(dead_code)]
 pub(crate) mod check {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::sync::{Arc, Mutex, Weak};
