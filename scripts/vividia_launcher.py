@@ -1354,7 +1354,6 @@ class GlassDropdown(tk.Canvas):
 
         popup = tk.Toplevel(self.app)
         popup.overrideredirect(True)
-        popup.transient(self.app)
         popup.attributes("-topmost", True)
         t = self.app.theme
         popup.configure(bg=BORDER_LIGHT)
@@ -1416,10 +1415,13 @@ class GlassDropdown(tk.Canvas):
 
         x = self.winfo_rootx()
         y = self.winfo_rooty() + self.winfo_height() + 2
-        _, _, _, wh = get_work_area()
-        if y + total_h > wh + 20:
+        sh = max(self.winfo_screenheight(), get_work_area()[3])
+        if y + total_h > sh - 16:
             y = max(10, self.winfo_rooty() - total_h - 2)
         popup.geometry(f"{w}x{total_h}+{x}+{y}")
+        popup.deiconify()
+        popup.lift()
+        popup.update_idletasks()
         popup.bind("<Escape>", lambda _e: self.close_popup())
 
     def close_popup(self) -> None:
