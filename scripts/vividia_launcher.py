@@ -589,6 +589,16 @@ def build_command(cfg: dict) -> list[str]:
         if env_name not in extra:
             val = "1" if cfg.get(key, True) else "0"
             cmd.extend(["--set", f"{env_name}={val}"])
+    for env_name in (
+        "VICTORY_KEEP_GRAPHICS_PIPELINES",
+        "VICTORY_TIER_STAGE2",
+        "VICTORY_TIER_STAGE3",
+        "VICTORY_TIER_STAGE4",
+        "VICTORY_TIER_STAGE5",
+        "VICTORY_EARLY_DEPTH_RECOVER",
+    ):
+        if env_name not in extra:
+            cmd.extend(["--set", f"{env_name}=1"])
     if cfg.get("fast_warmup", False):
         cmd.extend(["--set", "VICTORY_PIPELINE_HOLD_PRIORITY=normal"])
     if cfg.get("preload", False):
