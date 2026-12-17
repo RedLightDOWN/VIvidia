@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 
 /// Bytes of a stripe: the heap's title range is cut into stripes of this
 /// size from address 0.
-const SPAN: usize = 64 << 10;
+const SPAN: usize = 4 << 10;
 
 /// Direct CPU-mapped card memory (`VICTORY_HEAP_DIRECT`: defaults on when
 /// `GPUUploadHeapSupported` is present; `0|off|false|no` disables). Read once.
