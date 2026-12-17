@@ -554,14 +554,16 @@ def build_command(cfg: dict) -> list[str]:
 
     if not cfg.get("ray_tracing", True):
         cmd.extend(["--set", "VICTORY_RT=0"])
+    extra = cfg.get("extra_args", "").strip()
     if cfg.get("copy_top", True):
         cmd.extend(["--set", "VICTORY_COPY_TOP=1"])
+    if cfg.get("object_direct", True) and "VICTORY_OBJECT_DIRECT" not in extra:
+        cmd.extend(["--set", "VICTORY_OBJECT_DIRECT=1"])
     if cfg.get("fast_warmup", False):
         cmd.extend(["--set", "VICTORY_PIPELINE_HOLD_PRIORITY=normal"])
     if cfg.get("preload", False):
         cmd.append("--preload")
 
-    extra = cfg.get("extra_args", "").strip()
     if extra:
         cmd.extend(shlex.split(extra, posix=False))
     return cmd
