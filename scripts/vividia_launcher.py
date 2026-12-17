@@ -202,6 +202,8 @@ def find_default_victory_exe() -> str:
     exe_dir = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else REPO_ROOT
     for c in [
         exe_dir / "victory.exe",
+        exe_dir / "target" / "release" / "victory.exe",
+        exe_dir.parent / "target" / "release" / "victory.exe",
         REPO_ROOT / "target" / "release" / "victory.exe",
         REPO_ROOT / "victory.exe",
         Path.cwd() / "victory.exe",
@@ -470,22 +472,27 @@ PRESETS = [
     ("推荐平衡", {
         "console": "series-x", "resolution": "1440", "display_mode": "borderless",
         "fps": "60", "dlss": "balanced", "framegen": "2", "fg_type": "auto", "ray_tracing": True, "copy_top": True,
+        "object_direct": True, "copies_on_graphics": True, "send_as_prepared": True, "v2_bind_dedup": True, "heap_direct": True,
     }),
     ("画质优先", {
         "console": "series-x", "resolution": "1440", "display_mode": "borderless",
         "fps": "60", "dlss": "quality", "framegen": "2", "fg_type": "auto", "ray_tracing": True, "copy_top": True,
+        "object_direct": True, "copies_on_graphics": True, "send_as_prepared": True, "v2_bind_dedup": True, "heap_direct": True,
     }),
     ("高帧流畅", {
         "console": "series-x", "resolution": "1440", "display_mode": "borderless",
         "fps": "60", "dlss": "balanced", "framegen": "2", "fg_type": "auto", "ray_tracing": False, "copy_top": True,
+        "object_direct": True, "copies_on_graphics": True, "send_as_prepared": True, "v2_bind_dedup": True, "heap_direct": True,
     }),
     ("4K 体验", {
         "console": "series-x", "resolution": "4k", "display_mode": "borderless",
         "fps": "60", "dlss": "performance", "framegen": "2", "fg_type": "auto", "ray_tracing": True, "copy_top": True,
+        "object_direct": True, "copies_on_graphics": True, "send_as_prepared": True, "v2_bind_dedup": True, "heap_direct": True,
     }),
     ("省显存模式", {
         "console": "series-s", "resolution": "1440", "display_mode": "borderless",
         "fps": "60", "dlss": "balanced", "framegen": "off", "fg_type": "auto", "ray_tracing": False, "copy_top": True,
+        "object_direct": True, "copies_on_graphics": True, "send_as_prepared": True, "v2_bind_dedup": True, "heap_direct": True,
     }),
 ]
 
