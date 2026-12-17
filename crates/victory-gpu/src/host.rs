@@ -608,15 +608,16 @@ fn async_copy_submit_on() -> bool {
 }
 
 /// Whether `small_and_heap_send` records buffer uploads directly on the
-/// graphics queue (`VICTORY_COPIES_ON_GRAPHICS=1`) to eliminate cross-queue
-/// copy-fence stalls (`behind a wait for the copy queue`).
+/// graphics queue (`VICTORY_COPIES_ON_GRAPHICS`, default on; `0|off|false|no`
+/// disables) to eliminate cross-queue copy-fence stalls (`behind a wait for the
+/// copy queue`).
 fn copies_on_graphics_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_COPIES_ON_GRAPHICS").is_ok_and(|v| {
+        let on = !std::env::var("VICTORY_COPIES_ON_GRAPHICS").is_ok_and(|v| {
             matches!(
                 v.trim().to_ascii_lowercase().as_str(),
-                "1" | "on" | "true" | "yes"
+                "0" | "off" | "false" | "no"
             )
         });
         if on {
