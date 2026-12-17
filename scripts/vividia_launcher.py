@@ -241,6 +241,11 @@ DEFAULT_CONFIG = {
     "fg_backend": "streamline",
     "ray_tracing": True,
     "copy_top": True,
+    "object_direct": True,
+    "copies_on_graphics": True,
+    "send_as_prepared": True,
+    "v2_bind_dedup": True,
+    "heap_direct": True,
     "fast_warmup": False,
     "preload": False,
     "extra_args": "",
@@ -285,6 +290,11 @@ I18N = {
         "sw_autofit": "防超帧缩放（自动适配屏幕/客户区）",
         "sw_rt": "启用光线追踪（关闭可显著减少掉帧）",
         "sw_copytop": "置顶拷贝优化 (COPY_TOP)",
+        "sw_objdirect": "对象显存直写 (OBJECT_DIRECT)",
+        "sw_copies_gfx": "图形队列拷贝 (COPIES_ON_GRAPHICS)",
+        "sw_sendprep": "提前提交准备组 (SEND_AS_PREPARED)",
+        "sw_v2dedup": "绑定状态去重 (V2_BIND_DEDUP)",
+        "sw_heapdirect": "堆直写条带 (HEAP_DIRECT)",
         "sw_fast": "加速首次管线编译",
         "sw_preload": "启动前完整预加载着色器",
         "wp_title": "壁纸库与动态主题配色",
@@ -385,6 +395,11 @@ I18N = {
         "sw_autofit": "Anti-Scaling (Auto-fit display / client area)",
         "sw_rt": "Ray Tracing (disable to reduce frame drops)",
         "sw_copytop": "Copy Top Optimization (COPY_TOP)",
+        "sw_objdirect": "Direct Object Writes (OBJECT_DIRECT)",
+        "sw_copies_gfx": "Graphics-Queue Copies (COPIES_ON_GRAPHICS)",
+        "sw_sendprep": "Early Prepared Submit (SEND_AS_PREPARED)",
+        "sw_v2dedup": "Binding State Dedup (V2_BIND_DEDUP)",
+        "sw_heapdirect": "Direct Heap Stripes (HEAP_DIRECT)",
         "sw_fast": "Fast First-Run Pipeline Compile",
         "sw_preload": "Full Shader Preload on Start",
         "wp_title": "Wallpaper Gallery & Dynamic Theme",
@@ -557,8 +572,16 @@ def build_command(cfg: dict) -> list[str]:
     extra = cfg.get("extra_args", "").strip()
     if cfg.get("copy_top", True):
         cmd.extend(["--set", "VICTORY_COPY_TOP=1"])
-    if cfg.get("object_direct", True) and "VICTORY_OBJECT_DIRECT" not in extra:
-        cmd.extend(["--set", "VICTORY_OBJECT_DIRECT=1"])
+    for key, env_name in (
+        ("object_direct", "VICTORY_OBJECT_DIRECT"),
+        ("copies_on_graphics", "VICTORY_COPIES_ON_GRAPHICS"),
+        ("send_as_prepared", "VICTORY_SEND_AS_PREPARED"),
+        ("v2_bind_dedup", "VICTORY_V2_BIND_DEDUP"),
+        ("heap_direct", "VICTORY_HEAP_DIRECT"),
+    ):
+        if env_name not in extra:
+            val = "1" if cfg.get(key, True) else "0"
+            cmd.extend(["--set", f"{env_name}={val}"])
     if cfg.get("fast_warmup", False):
         cmd.extend(["--set", "VICTORY_PIPELINE_HOLD_PRIORITY=normal"])
     if cfg.get("preload", False):
@@ -2422,6 +2445,11 @@ class LauncherApp(tk.Tk):
         self.auto_fit_var = tk.BooleanVar()
         self.rt_var = tk.BooleanVar()
         self.copy_top_var = tk.BooleanVar()
+        self.obj_direct_var = tk.BooleanVar()
+        self.copies_gfx_var = tk.BooleanVar()
+        self.send_prep_var = tk.BooleanVar()
+        self.v2_dedup_var = tk.BooleanVar()
+        self.heap_direct_var = tk.BooleanVar()
         self.fast_warmup_var = tk.BooleanVar()
         self.preload_var = tk.BooleanVar()
 
@@ -2431,8 +2459,13 @@ class LauncherApp(tk.Tk):
                 (0, 0, self._t("sw_autofit"), self.auto_fit_var),
                 (0, 1, self._t("sw_rt"), self.rt_var),
                 (1, 0, self._t("sw_copytop"), self.copy_top_var),
-                (1, 1, self._t("sw_fast"), self.fast_warmup_var),
-                (2, 0, self._t("sw_preload"), self.preload_var),
+                (1, 1, self._t("sw_objdirect"), self.obj_direct_var),
+                (2, 0, self._t("sw_copies_gfx"), self.copies_gfx_var),
+                (2, 1, self._t("sw_sendprep"), self.send_prep_var),
+                (3, 0, self._t("sw_v2dedup"), self.v2_dedup_var),
+                (3, 1, self._t("sw_heapdirect"), self.heap_direct_var),
+                (4, 0, self._t("sw_fast"), self.fast_warmup_var),
+                (4, 1, self._t("sw_preload"), self.preload_var),
             ]
         ):
             sw = AnimatedToggle(p, var, self.theme, command=self._on_manual_change, bg=SURFACE_BG)
@@ -2501,7 +2534,7 @@ class LauncherApp(tk.Tk):
                 p.coords(sw_win, cx, cy + 4)
                 p.register_backdrop(sw, cx, cy + 4, 44, 22)
                 p.coords(lbl_id, cx + 54, cy + 15)
-            return y + 3 * 30 + 16
+            return y + 5 * 30 + 16
 
         p.set_layout_fn(layout_settings)
 
@@ -3644,6 +3677,11 @@ class LauncherApp(tk.Tk):
         self.auto_fit_var.set(bool(self.cfg.get("auto_fit_window", True)))
         self.rt_var.set(bool(self.cfg.get("ray_tracing", True)))
         self.copy_top_var.set(bool(self.cfg.get("copy_top", True)))
+        self.obj_direct_var.set(bool(self.cfg.get("object_direct", True)))
+        self.copies_gfx_var.set(bool(self.cfg.get("copies_on_graphics", True)))
+        self.send_prep_var.set(bool(self.cfg.get("send_as_prepared", True)))
+        self.v2_dedup_var.set(bool(self.cfg.get("v2_bind_dedup", True)))
+        self.heap_direct_var.set(bool(self.cfg.get("heap_direct", True)))
         self.fast_warmup_var.set(bool(self.cfg.get("fast_warmup", False)))
         self.preload_var.set(bool(self.cfg.get("preload", False)))
         self.extra_var.set(self.cfg.get("extra_args", ""))
@@ -3663,6 +3701,11 @@ class LauncherApp(tk.Tk):
         self.cfg["auto_fit_window"] = self.auto_fit_var.get()
         self.cfg["ray_tracing"] = self.rt_var.get()
         self.cfg["copy_top"] = self.copy_top_var.get()
+        self.cfg["object_direct"] = self.obj_direct_var.get()
+        self.cfg["copies_on_graphics"] = self.copies_gfx_var.get()
+        self.cfg["send_as_prepared"] = self.send_prep_var.get()
+        self.cfg["v2_bind_dedup"] = self.v2_dedup_var.get()
+        self.cfg["heap_direct"] = self.heap_direct_var.get()
         self.cfg["fast_warmup"] = self.fast_warmup_var.get()
         self.cfg["preload"] = self.preload_var.get()
         self.cfg["extra_args"] = self.extra_var.get().strip()
