@@ -21,8 +21,8 @@
    - Optional upscaler interposition routing compatible dispatches through NVIDIA Streamline (DLSS Super Resolution / DLSS Frame Generation / Multi-Frame Generation) or AMD FSR 3.
 3. **D3D12.X Translation & Discrete Memory Coherency (`victory-gpu`, `victory-simd`, `victory-formats`)**
    - **Asynchronous Submission & Relay Pipeline**: Submits command lists ahead (`late` mode) with a dedicated `victory-relay` landing thread, asynchronous list/allocator reset (`lander`), configurable in-flight cap (`LATE_MOST=384`, overridable via `VICTORY_LATE_MOST`), and lock-free allocator reset outside pool locks (`copy_list`, `small_list`).
-   - **Low-Overhead Per-Draw Binding (`draw.rs`)**: Eliminates per-draw COM `GetGPUVirtualAddress()` calls via cached `Shadow::buffer_offset()`, borrows cached shadows via `Memo::find_ref()` without `Arc` refcount churn, deduplicates root arguments (`Sent`), and avoids redundant COM clones in upload-block views.
-   - **Copy-Queue & Texture Staging**: Unified `small_and_heap_send` copy batching with pre-cached `ID3D12CommandList` / `ID3D12GraphicsCommandList7` interfaces (`CopyCmd`), 4-worker texture staging (`victory-textures-0..3`), background mip resource creation (`mips.rs`), and throttled DXGI VRAM queries (`cardmem.rs`).
+   - **Low-Overhead Per-Draw Binding (`draw.rs`, `shadow.rs`, `v2_bind.rs`)**: Eliminates per-draw COM `GetGPUVirtualAddress()` calls via cached `Shadow::buffer_offset()`, borrows cached shadows via `Memo::find_ref()` without `Arc` refcount churn, expands thread-local `shadow::KEPT_ANSWERS` (`16` slots) to cache non-`fed` and in-class `bufobj` lookups lock-free, and deduplicates root/OM/topology state (`VICTORY_V2_BIND_DEDUP=1`).
+   - **Graphics-Queue Copies, Early Prepared Groups & Direct Upload (`host.rs`, `sendprep.rs`, `heapfeed/direct.rs`)**: Runs host-initiated copies on the graphics queue by default (`VICTORY_COPIES_ON_GRAPHICS=1`, eliminating cross-queue waits), submits early ready command groups ahead of the final call group (`VICTORY_SEND_AS_PREPARED=1`), uses 4 KiB `heapfeed::direct` stripes (`VICTORY_HEAP_DIRECT`) + `VICTORY_OBJECT_DIRECT=1` for 91%–97% in-place buffer writes, and supports PGO Release builds (`victory-hle/pgo-flush`).
    - **Hardware DXR Ray Tracing + Non-RT Irradiance Fallback**: Supports hardware DXR 1.1 acceleration structures and inline ray queries (`rt.rs`, `bvh.rs`, `shaders/replace/`); when `VICTORY_RT=0`, falls back to `ambient.rs` screen-space irradiance & emissive lighting (`Role::LightMixer`, `Role::LightMixEmitters`, `Role::Miss`, `Role::Radiance`, `Role::Air`) so indoor scenes and emissive displays remain properly lit.
 4. **RDNA2 / GFX10-to-DXIL Recompiler (`victory-shader`, `victory-pipeline`)**
    - Lifts console shader binaries into SSA IR, structurizes control flow, resolves descriptor/buffer lineage, and lowers `Wave64` programs to `Wave32` Shader Model 6.6 DXIL.
@@ -52,16 +52,16 @@
 
 ---
 
-## Project Status (2026-12-09)
+## Project Status (2026-12-17)
 
 | Area | Status | Notes |
 |---|---|---|
 | **PE Boot, HLE & Audio** | Operational | Console PE32+ binaries and `hle-probe` fixtures load, bind imports, run virtualized saves/storage, and decode audio cleanly. |
 | **Shader Compiler (Wave32)** | Operational | Vertex, pixel, mesh, and compute shaders lower to SM 6.6 DXIL with disk caching and `shaders/replace/` overrides. |
 | **Hardware DXR & Non-RT Fallback** | Operational | Hardware DXR 1.1 ray tracing runs by default; `VICTORY_RT=0` activates `ambient.rs` indoor/emissive irradiance fallback. |
-| **Performance (RTX 4090, 1440p + DLSS Balanced + 2x FG + RT On)** | GPU-Bound (90%–98% busy) | Heavy city scenes (`9,000–11,955 draws/frame`): `35.0–37.0` native fps (`70–74` fps with 2x FG), `MaxPrep <= 9.8 ms`, `MaxGpuWait <= 0.4 ms` (`GpuWaitBreakdowns = 0`). Standard scenes (`4,800–5,600 draws/frame`): `41–48` native fps (`82–95` fps FG) at `97%–99%` GPU utilization. |
+| **Performance (i9-13900K + RTX 4090, Win11, PGO Release)** | Operational | 75s `W+A` circling: **`41.29–41.68` avg native fps** (median `40.90–42.00`, max `49.80`), heavy `6.5k–7.9k draws` **`40.37–40.59 fps`** (`75.5%–77.9%` GPU busy, `preparing 1.85–1.90 ms`, copy-queue wait `0.000 ms`, `HITCHES: 0`). See [docs/findings.md](docs/findings.md) for full test environment & benchmark tables. |
 | **DualSense Adaptive Triggers & Haptics** | Operational | Single-pipe SDL3 `SDL_SendGamepadEffect` + `SDL_SetGamepadLED` + 4-channel WASAPI haptics; stable over USB and Bluetooth. |
-| **Automated Verification** | Passing | `victory-gpu` (439/439), `victory-hle` (306/306), `victory` (96/96), `cargo xtask policy` (650 files ok). |
+| **Automated Verification** | Passing | `cargo xtask policy` (`678 files ok`), `victory-gpu` (`553 passed; 0 failed`), `victory-hle` (`318 passed; 0 failed`), `cargo clippy --workspace --all-targets -- -D warnings`. |
 
 ---
 
@@ -132,16 +132,14 @@ Optional third-party SDKs (NVIDIA Streamline / DLSS, AMD FSR 3, DirectX Agility 
 
 ## Documentation Index
 
-- [HANDOVER-VIvidia.md](HANDOVER-VIvidia.md) — 中文项目状态、架构与优化交付说明
 - [docs/architecture.md](docs/architecture.md) — System architecture & execution pipeline
 - [docs/asset-policy.md](docs/asset-policy.md) — Clean-room repository asset policy
 - [docs/dlss.md](docs/dlss.md) — NVIDIA DLSS / Frame Generation / Streamline integration
 - [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md) — Hardware DXR ray tracing & `ambient.rs` fallback design
-- [docs/lightmixer-emissive-fix.md](docs/lightmixer-emissive-fix.md) — Non-RT LightMixer emissive & irradiance fallback notes
 - [docs/windows-memory.md](docs/windows-memory.md) — Windows commit limit & pagefile troubleshooting
 - [docs/linux-proton.md](docs/linux-proton.md) — Experimental Linux / Proton notes
 - [docs/replay.md](docs/replay.md) — Diagnostics frame capture & replay guide
 - [docs/native-graphics-proposal.md](docs/native-graphics-proposal.md) — In-app graphics controls design
 - [docs/bug-journal.md](docs/bug-journal.md) — Engineering bug & root-cause journal
-- [docs/findings.md](docs/findings.md) — Hardware & performance profiling findings
+- [docs/findings.md](docs/findings.md) — Hardware, test environment & performance benchmark findings
 - [shaders/replace/README.md](shaders/replace/README.md) — Replacement HLSL shader authoring guide
