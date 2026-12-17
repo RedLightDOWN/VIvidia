@@ -4020,6 +4020,7 @@ struct Kept {
     from: u64,
     until: u64,
     end: u64,
+    object: Option<Arc<crate::bufobj::Object>>,
     copy: std::rc::Rc<Arc<Shadow>>,
 }
 
@@ -4056,7 +4057,7 @@ impl Found {
 }
 
 /// Answers a thread keeps at a time.
-const KEPT: usize = 4;
+const KEPT: usize = 16;
 
 thread_local! {
     /// The thread's kept answers and the place of the next one.
@@ -4094,7 +4095,13 @@ fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> 
     let opened = OPENED.load(Ordering::Acquire);
     KEPT_ANSWERS.with_borrow(|(kept, _)| {
         kept.iter()
-            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
+            .find(|k| {
+                k.opened == opened
+                    && k.from <= address
+                    && address < k.until
+                    && end <= k.end
+                    && k.object.as_ref().is_none_or(|o| o.in_class())
+            })
             .map(|k| f(&k.copy))
     })
 }
@@ -5097,30 +5104,34 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             };
             let entry = &map[&key];
             if let Some(shadow) = &entry.shadow {
-                // The fed heap, which is no buffer object's: its copy stands
-                // until the table is opened, and the thread keeps the answer
-                // (under the read lock: the count is the table's as read).
-                if entry.object.is_none() && shadow.fed {
+                let keep_it = match &entry.object {
+                    None => {
+                        if !shadow.fed {
+                            note_small(shadow);
+                        }
+                        true
+                    }
+                    Some(object) if object.in_class() => true,
+                    Some(_) if shadow.uploaded.is_some() => false,
+                    Some(_) => {
+                        note_small(shadow);
+                        false
+                    }
+                };
+                if keep_it {
                     #[cfg(feature = "diagnostics")]
-                    KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+                    if entry.object.is_none() && shadow.fed {
+                        KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+                    }
                     keep(Kept {
                         opened: OPENED.load(Ordering::Acquire),
                         from,
                         until,
                         end: entry.end,
+                        object: entry.object.clone(),
                         copy: std::rc::Rc::new(shadow.clone()),
                     });
-                }
-                match &entry.object {
-                    // A buffer object in its class: its copy as made.
-                    Some(object) if object.in_class() => return Some(shadow.clone()),
-                    // One that left its class: once its uploaded copy is
-                    // replaced (below), the mirrored copy.
-                    Some(_) if shadow.uploaded.is_some() => {}
-                    _ => {
-                        note_small(shadow);
-                        return Some(shadow.clone());
-                    }
+                    return Some(shadow.clone());
                 }
             }
             let bytes = entry.end - key.0;
