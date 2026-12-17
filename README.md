@@ -183,3 +183,5 @@ cargo build --release --locked -p victory --bin victory
 - [docs/bug-journal.md](docs/bug-journal.md) — Engineering bug & root-cause journal
 - [docs/findings.md](docs/findings.md) — Hardware, test environment & performance benchmark findings
 - [shaders/replace/README.md](shaders/replace/README.md) — Replacement HLSL shader authoring guide
+
+Verification: `buildcheck-bdf301b918`
