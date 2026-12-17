@@ -1,7 +1,7 @@
-//! `VICTORY_HEAP_DIRECT` (opt-in, default off): the fed heap's card buffer in
-//! card memory the CPU maps (GPU_UPLOAD, `Shadow::fed_copy`), and an
-//! announcement written into it in place where that is as safe as the
-//! queued copy it replaces.
+//! `VICTORY_HEAP_DIRECT` (defaults on when `GPUUploadHeapSupported` is present;
+//! `0|off|false|no` disables): the fed heap's card buffer in card memory the
+//! CPU maps (`GPU_UPLOAD`, `Shadow::fed_copy`), and an announcement written
+//! into it in place where that is as safe as the queued copy it replaces.
 //!
 //! The queued copy (`Feed::queue`) puts the bytes up on the copy queue just
 //! ahead of the next submission, and every submission waits for the copy
@@ -32,16 +32,20 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 /// size from address 0.
 const SPAN: usize = 64 << 10;
 
-/// Opt-in CPU-mapped card memory (`VICTORY_HEAP_DIRECT=1|on|true|auto`). Read once.
+/// Direct CPU-mapped card memory (`VICTORY_HEAP_DIRECT`: defaults on when
+/// `GPUUploadHeapSupported` is present; `0|off|false|no` disables). Read once.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| requested(std::env::var("VICTORY_HEAP_DIRECT").ok().as_deref()))
 }
 
 fn requested(value: Option<&str>) -> bool {
-    value.is_some_and(|v| {
+    !value.is_some_and(|v| {
         let v = v.trim();
-        v == "1" || v.eq_ignore_ascii_case("auto") || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+        v == "0"
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
     })
 }
 
@@ -390,12 +394,12 @@ mod tests {
     }
 
     #[test]
-    fn direct_is_opt_in_by_default() {
-        assert!(!super::requested(None));
+    fn direct_defaults_on_and_honors_off() {
+        assert!(super::requested(None));
         for value in ["auto", "1", "on", " TRUE "] {
             assert!(super::requested(Some(value)), "{value}");
         }
-        for value in ["0", "off", " false ", "OFF", "unknown"] {
+        for value in ["0", "off", " false ", "OFF", "NO", "no "] {
             assert!(!super::requested(Some(value)), "{value}");
         }
     }
