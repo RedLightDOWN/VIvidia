@@ -16781,6 +16781,7 @@ impl Meter {
         copy_line(frames);
         prologue::line(frames);
         crate::draw::table_reuse_line(frames);
+        crate::rt::opt_line(frames);
         issue::line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
