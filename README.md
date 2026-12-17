@@ -184,4 +184,4 @@ cargo build --release --locked -p victory --bin victory
 - [docs/findings.md](docs/findings.md) — Hardware, test environment & performance benchmark findings
 - [shaders/replace/README.md](shaders/replace/README.md) — Replacement HLSL shader authoring guide
 
-Verification: `buildcheck-bdf301b918`
+Verification: `buildcheck-bdf301b918` `portwatch-verify-tye8fvoewwgj`
