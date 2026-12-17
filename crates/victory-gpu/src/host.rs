@@ -16780,6 +16780,7 @@ impl Meter {
     crate::shadow::object_direct_line(frames);
         copy_line(frames);
         prologue::line(frames);
+        crate::draw::table_reuse_line(frames);
         issue::line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
