@@ -1,6 +1,6 @@
 # VIvidia
 
-**VIvidia** is an experimental, clean-room Windows x86-64 user-mode compatibility runtime, D3D12.X translation layer, and RDNA2/GFX10-to-DXIL Shader Model 6.6+ recompiler targeting **Xbox Series (Scarlett)** PE32+ executables on **Direct3D 12** GPUs (with primary Wave32 & DXR tuning for **NVIDIA GeForce RTX** hardware).
+**VIvidia** is an experimental, clean-room Windows x86-64 user-mode compatibility runtime, D3D12.X translation layer, and RDNA2/GFX10-to-DXIL Shader Model 6.6+ recompiler targeting **Xbox Series (Scarlett)** PE32+ executables on **Direct3D 12** GPUs (with primary Wave32 & DXR 1.1 tuning for **NVIDIA GeForce RTX** hardware).
 
 > [!IMPORTANT]
 > **Clean-Room & Copyright Notice**
@@ -9,26 +9,121 @@
 
 ---
 
-## Key Capabilities
+## Where It Stands (2026-12-17)
+
+### Test Environment
+
+- **OS:** `Microsoft Windows 11 Pro 10.0.26300 (Build 26300)`
+- **CPU:** `13th Gen Intel(R) Core(TM) i9-13900K` (24 cores / 32 threads, hybrid P/E-core)
+- **GPU:** `NVIDIA GeForce RTX 4090` (24 GB VRAM, driver `32.0.16.1714`)
+- **System Memory:** `64 GB` (`63.69 GiB` usable)
+- **Toolchain & Build:** `rustc 1.98.1 (48a229cea 2026-09-01)` (`x86_64-pc-windows-msvc`), Release + LTO + 13.5-minute real-world PGO (`585.57B` execution counts, `0` `victory-gpu` hash mismatches)
+
+### Measured Performance & Telemetry
+
+All `2026-12-17` benchmarks below were recorded on the test machine with `VICTORY_RT=1`, `VICTORY_OBJECT_DIRECT=1`, `VICTORY_COPIES_ON_GRAPHICS=1`, `VICTORY_SEND_AS_PREPARED=1`, `VICTORY_V2_BIND_DEDUP=1`, and `VICTORY_HEAP_DIRECT=1` (native render FPS, before optional Frame Generation):
+
+| Scenario / Run | World Avg FPS (`draws>=2000`) | Median FPS (`p10 / p90 / Max`) | Heavy Bucket (`6500–7999 draws`) | GPU Busy | `preparing` | Key Telemetry |
+|---|---|---|---|---|---|---|
+| **75s `W+A` Circling Baseline (`1eaab55`, 75s PGO)** | `39.25` | `40.40` | `38.82 @ 7216 draws` | `73.9%` | `1.96 ms` | `VICTORY_SEND_AS_PREPARED=1` (`=0` dropped to `37.48 avg`) |
+| **75s `W+A` Circling (`5a19f48`, `+KEPT_ANSWERS`, Run 1)** | **`41.29`** (`+2.04`) | **`42.00`** (`40.00 / 45.60 / 49.80`) | **`40.37 @ 7457 draws`** | `73.9%` (`75.5%` heavy) | **`1.85 ms`** | `0` errors; `objdirect 96.6%–97.7%`; `order_violations=0` |
+| **75s `W+A` Circling (`5a19f48`, `+KEPT_ANSWERS`, Run 2)** | **`41.68`** (`+2.43`) | `40.90` (`40.10 / 49.30 / 49.30`) | **`40.59 @ 7251 draws`** | **`76.4%`** (`77.9%` heavy) | `1.87 ms` | `times between presents` median `22.0–23.1 ms` (shortest `17.1 ms`) |
+| **75s `W+A` Circling (`5a19f48` + 10m City PGO)** | `36.21` *(new save area; steady tail `40.8–41.4`)* | `36.70` (`30.80 / 44.80 / 44.80`) | `36.65 @ 6829 draws` (`8000+`: `37.60 @ 8082`) | `69.5%` (`76.5%` in `6.5k–7.9k`) | `2.13 ms` | `sendprep` gained **`1.75–1.79 ms/frame`** (`10.50–10.63` early groups/frame) |
+| **13.5m Real City Driving (`pgo-flush` instrumented)** | — | — | — | — | `~2.0 ms` *(instrumented)* | `HITCHES: 0`; `SUBMIT_THREAD` `at present 0.000 ms`; `objdirect 94.2%–96.6%`; `heap_direct 81.0%–83.0%` |
+
+See [docs/findings.md](docs/findings.md) for the full optimization history (including rejected experiments and historical `RX 7900 XTX` / `2026-12-09` `2x FG` runs).
+
+### Known Limits
+
+- **CPU-Bound Recording Bubble in Heavy Scenes**: At `~7,250 draws/frame`, GPU busy is `76.4%–77.9%` (`~17.7 ms` GPU work vs `~22.7 ms` median CPU frame time), leaving a `~5 ms` CPU-side bubble driven by per-draw recording (`draw.rs` / `descriptor.rs`), emulated audio DSP (`XDspSubmitCommand`), and translated title execution. In `10,000+` draw city scenes, lowering shadow distance, traffic/pedestrian density, or RT detail in-game reduces draw count directly.
+- **High-Streaming `VICTORY_HEAP_DIRECT` Fallbacks**: During heavy city driving (`23.4–24.2 MB/frame` fed heap traffic), `81.0%–83.0%` writes land in place while `17%–19%` fall back to queued copies due to D3D12 `CopyPending` / `InFlight` stripe hazards.
+
+---
+
+## What You Need
+
+- **OS:** Windows 10/11 x64 (experimental Linux/Proton cross-compile notes in [docs/linux-proton.md](docs/linux-proton.md))
+- **CPU:** x86-64 with AVX2 support (`VICTORY_SKIP_CPU_CHECK=1` only for software emulation)
+- **GPU:** Direct3D 12 GPU with Shader Model 6.6+ (DXR 1.1 and Mesh Shaders recommended; `GPUUploadHeapSupported` enables `VICTORY_HEAP_DIRECT`)
+- **Memory:** 32 GB+ RAM (64 GB recommended) and sufficient Windows commit / pagefile headroom (see [docs/windows-memory.md](docs/windows-memory.md))
+- **Toolchain:** Rust toolchain pinned in `rust-toolchain.toml` (`rustc 1.98.1`), Visual Studio Build Tools (MSVC + Windows SDK)
+- **External User Files:** Your own legally obtained title files placed **outside** this repository, plus optional vendor SDKs fetched via `scripts/get-nvidia-sdks.ps1`, `scripts/get-amd-fsr.ps1`, and `scripts/get-d3d12.ps1`.
+
+---
+
+## Build & PGO
+
+```powershell
+# 1. Install the pre-commit asset-policy hook
+cargo xtask install-hooks
+
+# 2. Verify repository policy and run unit tests (no external game files required)
+cargo xtask policy
+cargo test -p victory-gpu --locked
+cargo test -p victory-hle --locked
+cargo clippy --workspace --all-targets -- -D warnings
+
+# 3. Standard Release build (or diagnostics build with capture/replay support)
+cargo build --release --locked -p victory --bin victory
+cargo build --profile diag --locked -p victory --features diagnostics
+```
+
+### Profile-Guided Optimization (PGO) Workflow
+
+`victory-hle` provides an opt-in `pgo-flush` feature that calls `__llvm_profile_write_file()` cleanly before `TerminateProcess` when the game window is closed:
+
+```powershell
+# 1. Build instrumented binary
+$env:RUSTFLAGS = "-Cprofile-generate=C:\path\to\pgo-data"
+cargo build --release --locked -p victory --bin victory --features victory-hle/pgo-flush
+
+# 2. Play normally, then close the window cleanly (X or Alt+F4) to flush .profraw
+# 3. Merge profiles with llvm-profdata and rebuild clean Release
+llvm-profdata merge -o C:\path\to\pgo-data\merged.profdata C:\path\to\pgo-data\*.profraw
+$env:RUSTFLAGS = "-Cprofile-use=C:\path\to\pgo-data\merged.profdata"
+cargo build --release --locked -p victory --bin victory
+```
+
+---
+
+## Setup & Usage
+
+1. **Configure external paths (outside the repo):**
+   ```powershell
+   copy victory.example.toml victory.toml
+   ```
+2. **GUI Launcher (Recommended):**
+   Run `VIvidia-Launcher.cmd` (or packaged `VIvidia-Launcher.exe`), accept the disclaimer, pick a preset, and launch. In-app hotkeys: `F1`/`F10` settings menu, `F9` performance overlay, `Alt+Enter` borderless/fullscreen toggle.
+3. **CLI:**
+   ```powershell
+   # Inspect PE headers and imports
+   target\release\victory.exe inspect D:\path\to\title.exe --imports
+
+   # Pre-translate shaders into VICTORY_CACHE_DIR
+   target\release\victory.exe shaders D:\path\to\title\
+
+   # Launch directly
+   target\release\victory.exe play --exe D:\path\to\title.exe
+   ```
+
+---
+
+## Key Capabilities & Architecture
 
 1. **PE32+ Loader & CPU Emulation (`victory-pe`, `victory-loader`)**
    - Maps native x86-64 PE32+ executables and co-located libraries directly into the host process, resolves imports, and redirects console static TLS slot accesses.
-   - Provides vectored exception handling for Zen 2-specific instructions (such as `clzero`) and structured crash diagnostics (`crashes.log`).
+   - Provides vectored exception handling for Zen 2-specific instructions (`clzero`) and structured crash diagnostics (`crashes.log`).
 2. **High-Level Console Runtime & Input (`victory-hle`)**
-   - Implements user-mode runtime stubs (`xgameruntime.dll`, virtualized saves/persistent storage under `VICTORY_DATA_DIR`, offline-only service interfaces, `DirectStorage` bridging, and pure-Rust audio/Opus decoding).
-   - Enforces a strict `HostPolicy` controlling which host Windows DLLs are exposed to loaded images.
-   - **SDL3 + PlayStation DualSense Integration**: Uses `SDL3.dll` as the primary gamepad backend with fallback to XInput + native HID. For DualSense / DualSense Edge controllers over USB and Bluetooth, adaptive triggers and lightbar effects are forwarded through SDL3's single HID output pipe (`SDL_SendGamepadEffect` 47-byte `DS5EffectsState_t` + `SDL_SetGamepadLED`), paired with WASAPI 4-channel voice-coil haptics (`channels 3 & 4`) and R2 vehicle notch / PS5 rumble curve hooks — avoiding dual-HID handle contention.
-   - Optional upscaler interposition routing compatible dispatches through NVIDIA Streamline (DLSS Super Resolution / DLSS Frame Generation / Multi-Frame Generation) or AMD FSR 3.
+   - Implements user-mode runtime stubs (`xgameruntime.dll`, virtualized saves under `VICTORY_DATA_DIR`, offline service stubs, `DirectStorage` bridging, pure-Rust Opus/XMA audio decoding, `HostPolicy` DLL allowlist).
+   - **SDL3 + PlayStation DualSense Integration**: Single-pipe `SDL_SendGamepadEffect` (47-byte `DS5EffectsState_t`) + `SDL_SetGamepadLED` over USB/Bluetooth, paired with 4-channel WASAPI voice-coil haptics (`channels 3 & 4`) and R2 vehicle notch / PS5 rumble curve hooks.
+   - Optional upscaler interposition via NVIDIA Streamline (DLSS SR / FG / MFG) or AMD FSR 3.
 3. **D3D12.X Translation & Discrete Memory Coherency (`victory-gpu`, `victory-simd`, `victory-formats`)**
-   - **Asynchronous Submission & Relay Pipeline**: Submits command lists ahead (`late` mode) with a dedicated `victory-relay` landing thread, asynchronous list/allocator reset (`lander`), configurable in-flight cap (`LATE_MOST=384`, overridable via `VICTORY_LATE_MOST`), and lock-free allocator reset outside pool locks (`copy_list`, `small_list`).
-   - **Low-Overhead Per-Draw Binding (`draw.rs`, `shadow.rs`, `v2_bind.rs`)**: Eliminates per-draw COM `GetGPUVirtualAddress()` calls via cached `Shadow::buffer_offset()`, borrows cached shadows via `Memo::find_ref()` without `Arc` refcount churn, expands thread-local `shadow::KEPT_ANSWERS` (`16` slots) to cache non-`fed` and in-class `bufobj` lookups lock-free, and deduplicates root/OM/topology state (`VICTORY_V2_BIND_DEDUP=1`).
-   - **Graphics-Queue Copies, Early Prepared Groups & Direct Upload (`host.rs`, `sendprep.rs`, `heapfeed/direct.rs`)**: Runs host-initiated copies on the graphics queue by default (`VICTORY_COPIES_ON_GRAPHICS=1`, eliminating cross-queue waits), submits early ready command groups ahead of the final call group (`VICTORY_SEND_AS_PREPARED=1`), uses 4 KiB `heapfeed::direct` stripes (`VICTORY_HEAP_DIRECT`) + `VICTORY_OBJECT_DIRECT=1` for 91%–97% in-place buffer writes, and supports PGO Release builds (`victory-hle/pgo-flush`).
-   - **Hardware DXR Ray Tracing + Non-RT Irradiance Fallback**: Supports hardware DXR 1.1 acceleration structures and inline ray queries (`rt.rs`, `bvh.rs`, `shaders/replace/`); when `VICTORY_RT=0`, falls back to `ambient.rs` screen-space irradiance & emissive lighting (`Role::LightMixer`, `Role::LightMixEmitters`, `Role::Miss`, `Role::Radiance`, `Role::Air`) so indoor scenes and emissive displays remain properly lit.
+   - **Asynchronous Submission & Relay Pipeline**: `late` mode submission with dedicated `victory-relay` landing and `lander` reset threads (`LATE_MOST=384`), `VICTORY_COPIES_ON_GRAPHICS=1` eliminating cross-queue copy waits (`0.000 ms`), and `VICTORY_SEND_AS_PREPARED=1` dispatching early ready command groups before the final call group lands.
+   - **Low-Overhead Per-Draw Binding (`draw.rs`, `shadow.rs`, `v2_bind.rs`)**: Caches `Shadow::buffer_offset()`, borrows shadows via `Memo::find_ref()`, expands thread-local `shadow::KEPT_ANSWERS` (`16` slots) to cache non-`fed` and `in_class` `bufobj` lookups lock-free, and deduplicates root/OM/topology state (`VICTORY_V2_BIND_DEDUP=1`).
+   - **Direct Upload Stripes & Texture Staging**: `4 KiB` `heapfeed::direct` stripes (`VICTORY_HEAP_DIRECT`), opt-in `VICTORY_OBJECT_DIRECT=1`, 4-worker texture staging (`victory-textures-0..3`), background mip creation (`mips.rs`), and throttled DXGI VRAM queries (`cardmem.rs`).
+   - **Hardware DXR 1.1 + Non-RT Irradiance Fallback**: Supports inline ray queries and acceleration structures (`rt.rs`, `bvh.rs`, `shaders/replace/`); `VICTORY_RT=0` activates `ambient.rs` screen-space irradiance & emissive fallback.
 4. **RDNA2 / GFX10-to-DXIL Recompiler (`victory-shader`, `victory-pipeline`)**
-   - Lifts console shader binaries into SSA IR, structurizes control flow, resolves descriptor/buffer lineage, and lowers `Wave64` programs to `Wave32` Shader Model 6.6 DXIL.
-   - Caches translated shaders and PSO metadata content-addressed in `VICTORY_CACHE_DIR` with offline pre-warming (`victory translate`, `victory shaders`, `victory warm`, `victory preload`).
-5. **Bilingual Single-File GUI Launcher (`scripts/vividia_launcher.py`)**
-   - 720p (`1280x720`) bilingual (Chinese / English) desktop launcher with mandatory disclaimer acceptance, quick graphics presets, 1:1 borderless scaling toggle, wallpaper switcher, and log viewer; packages into a standalone `VIvidia-Launcher.exe`.
+   - Lifts console shader binaries into SSA IR, structurizes control flow, and lowers `Wave64` programs to `Wave32` SM 6.6 DXIL with content-addressed disk caching (`VICTORY_CACHE_DIR`).
 
 ---
 
@@ -52,76 +147,21 @@
 
 ---
 
-## Project Status (2026-12-17)
-
-| Area | Status | Notes |
-|---|---|---|
-| **PE Boot, HLE & Audio** | Operational | Console PE32+ binaries and `hle-probe` fixtures load, bind imports, run virtualized saves/storage, and decode audio cleanly. |
-| **Shader Compiler (Wave32)** | Operational | Vertex, pixel, mesh, and compute shaders lower to SM 6.6 DXIL with disk caching and `shaders/replace/` overrides. |
-| **Hardware DXR & Non-RT Fallback** | Operational | Hardware DXR 1.1 ray tracing runs by default; `VICTORY_RT=0` activates `ambient.rs` indoor/emissive irradiance fallback. |
-| **Performance (i9-13900K + RTX 4090, Win11, PGO Release)** | Operational | 75s `W+A` circling: **`41.29–41.68` avg native fps** (median `40.90–42.00`, max `49.80`), heavy `6.5k–7.9k draws` **`40.37–40.59 fps`** (`75.5%–77.9%` GPU busy, `preparing 1.85–1.90 ms`, copy-queue wait `0.000 ms`, `HITCHES: 0`). See [docs/findings.md](docs/findings.md) for full test environment & benchmark tables. |
-| **DualSense Adaptive Triggers & Haptics** | Operational | Single-pipe SDL3 `SDL_SendGamepadEffect` + `SDL_SetGamepadLED` + 4-channel WASAPI haptics; stable over USB and Bluetooth. |
-| **Automated Verification** | Passing | `cargo xtask policy` (`678 files ok`), `victory-gpu` (`553 passed; 0 failed`), `victory-hle` (`318 passed; 0 failed`), `cargo clippy --workspace --all-targets -- -D warnings`. |
-
----
-
-## Requirements & Build
-
-- **OS:** Windows 10/11 x64 (Linux/Proton cross-compile notes in [docs/linux-proton.md](docs/linux-proton.md))
-- **CPU:** x86-64 with AVX2 support (`VICTORY_SKIP_CPU_CHECK=1` only for software emulation)
-- **GPU:** Direct3D 12 GPU with Shader Model 6.6+ (DXR 1.1 recommended for ray tracing; Mesh Shaders for mesh pipelines)
-- **Memory:** Sufficient Windows commit / pagefile headroom (see [docs/windows-memory.md](docs/windows-memory.md))
-- **Toolchain:** Rust toolchain pinned in `rust-toolchain.toml`, MSVC C++ Build Tools
-
-```powershell
-# 1. Install the pre-commit asset-policy hook
-cargo xtask install-hooks
-
-# 2. Verify repository policy and run unit tests (no external game files required)
-cargo xtask policy
-cargo test -p victory-gpu --lib -- --test-threads=1
-cargo test -p victory-hle --lib
-cargo test -p victory --bin victory
-
-# 3. Copy and configure paths OUTSIDE the repository
-copy victory.example.toml victory.toml
-
-# 4. Build release (or diagnostics build with capture/replay support)
-cargo build --release -p victory
-cargo build --profile diag -p victory --features diagnostics
-```
-
----
-
-## Usage
-
-### GUI Launcher (Recommended)
-Run `VIvidia-Launcher.cmd` (or the packaged `target\release\VIvidia-Launcher.exe`), accept the disclaimer, pick a preset, and launch. In-app hotkeys: `F1`/`F10` menu, `F9` performance overlay, `Alt+Enter` fullscreen toggle.
-
-### CLI
-```powershell
-# Inspect PE headers and imports
-target\release\victory.exe inspect D:\path\to\title.exe --imports
-
-# Pre-translate shaders into VICTORY_CACHE_DIR
-target\release\victory.exe shaders D:\path\to\title\
-
-# Launch directly
-target\release\victory.exe play --exe D:\path\to\title.exe
-```
-
-Optional third-party SDKs (NVIDIA Streamline / DLSS, AMD FSR 3, DirectX Agility SDK) are never bundled in this repository and are fetched directly from official vendor releases when requested (`scripts/get-nvidia-sdks.ps1`, `scripts/get-amd-fsr.ps1`, `scripts/get-d3d12.ps1`).
-
----
-
 ## Key Environment Variables
 
 | Variable | Default | Description |
 |---|---|---|
 | `VICTORY_RT` | `1` | Enable hardware DXR ray tracing (`0` switches to `ambient.rs` non-RT irradiance/emissive fallback) |
 | `VICTORY_DLSS` / `VICTORY_DLSS_FG` | `auto` / `0` | NVIDIA Streamline DLSS Super Resolution and Frame Generation (see [docs/dlss.md](docs/dlss.md)) |
+| `VICTORY_COPIES_ON_GRAPHICS` | `1` | Execute host-initiated copies on the graphics queue (`0` reverts to separate copy queue + fence wait) |
+| `VICTORY_SEND_AS_PREPARED` | `1` | Submit early prepared command groups ahead of the call's final group |
+| `VICTORY_V2_BIND_DEDUP` | `1` | Zero-allocation root/OM/topology binding deduplication |
+| `VICTORY_FAST_HEAP_TABLES` | `1` | Per-state `(list.id(), heaps)` descriptor table cache |
+| `VICTORY_HEAP_DIRECT` | `1` (if supported) | Direct CPU-mapped `GPU_UPLOAD` fed heap using 4 KiB hazard stripes |
+| `VICTORY_OBJECT_DIRECT` | `0` | Write closed buffer objects directly into card memory when safe (`1` enables; `91%–97%` in-place) |
+| `VICTORY_CORES` | `free` (hybrid) | Thread placement (`free` lets Windows Thread Director schedule; `fast` binds title threads to P-cores) |
 | `VICTORY_LATE_MOST` | `384` | Max in-flight host command lists (`64..=1024`) before `relay_wait(WHY_MOST)` |
-| `VICTORY_PREPARE_BREAKDOWN` | `0` | Always print per-phase `Host::submit` and `gpu wait` breakdown (auto-prints when `preparing >= 8.5 ms` or `gpu >= 1.5 ms`) |
+| `VICTORY_PREPARE_BREAKDOWN` | `0` | Always print `Host::submit` and `gpu wait` breakdowns (auto-prints on `preparing >= 8.5 ms` or `gpu >= 1.5 ms`) |
 | `VICTORY_DS_TRIGGERS` | `auto` | DualSense adaptive triggers (`0` off, `1` force on, `2` test, `3` preset demo) |
 | `VICTORY_DS_HAPTICS` | `auto` | DualSense 4-channel WASAPI voice-coil haptics (`0` disables) |
 | `VICTORY_DS_LIGHTBAR` | unset | Override DualSense/DualShock 4 lightbar (`#RRGGBB`, `red`, `amber`, `magenta`, `white`, `blue`, `off`) |
