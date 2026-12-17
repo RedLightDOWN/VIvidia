@@ -30,6 +30,8 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
+mod plan;
+
 /// What describes a table bound by address.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Described {
@@ -136,6 +138,12 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     } else {
         [(SRV, byte(11)), (UAV, byte(13)), (CBV, byte(15))]
     };
+    if !persistent
+        // SAFETY: `layout + 24` covers live title layout words matching `runs`.
+        && unsafe { plan::append(layout, count, runs, out) }
+    {
+        return Some(count);
+    }
     let mut at = layout + 24;
     out.reserve(runs.iter().map(|r| r.1 as usize).sum());
     for (class, n) in runs {
