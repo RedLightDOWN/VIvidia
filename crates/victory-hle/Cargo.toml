@@ -64,6 +64,8 @@ tempfile.workspace = true
 diagnostics = ["victory-gpu/diagnostics", "victory-loader/diagnostics"]
 # NVIDIA's Aftermath (`victory-gpu` `aftermath.rs`).
 aftermath = ["victory-gpu/aftermath"]
+# Flush LLVM PGO profile directly before `TerminateProcess` during `-Cprofile-generate` runs.
+pgo-flush = []
 
 [lints]
 workspace = true

@@ -462,6 +462,15 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     victory_gpu::pipeline::save_pipeline_cache();
+    #[cfg(feature = "pgo-flush")]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: LLVM profiler runtime symbol linked when `-Cprofile-generate` is enabled.
+        let rc = unsafe { __llvm_profile_write_file() };
+        tracing::info!(rc, "pgo: __llvm_profile_write_file");
+    }
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
