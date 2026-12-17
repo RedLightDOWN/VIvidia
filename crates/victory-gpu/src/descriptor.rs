@@ -363,6 +363,17 @@ const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
+    /// Content key of the recorded view description (independent of reused host
+    /// scratch CPU descriptor handles).
+    pub(crate) fn view_key(&self) -> (u32, [u32; 6]) {
+        (self.described, self.desc)
+    }
+
+    pub(crate) fn resolved_view_key(&self) -> Option<[u32; 6]> {
+        const TEXTURE_2D: u32 = 4;
+        self.host_desc(TEXTURE_2D)
+    }
+
     /// The view description in the host's type (the same layout).
     pub(crate) fn desc(
         &self,

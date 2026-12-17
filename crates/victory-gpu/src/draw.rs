@@ -21,6 +21,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
 use crate::host::HostList;
+use crate::list::v2_bind;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
@@ -2337,17 +2338,49 @@ struct Had {
 #[derive(Default)]
 struct Sent {
     had: [Vec<Had>; 2],
+    fast: Option<Box<v2_bind::FastSent>>,
 }
 
 impl Sent {
+    fn fast_mut(&mut self) -> Option<&mut v2_bind::FastSent> {
+        if v2_bind::enabled() {
+            #[cfg(test)]
+            for point in &mut self.had {
+                point.iter_mut().for_each(|h| h.kind = 0);
+            }
+            Some(self.fast.get_or_insert_with(|| Box::new(v2_bind::FastSent::new())))
+        } else {
+            #[cfg(test)]
+            if let Some(fast) = self.fast.as_deref_mut() {
+                fast.invalidate_all();
+            }
+            None
+        }
+    }
+
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
     fn begin(&mut self, compute: bool) {
-        self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
+        if let Some(fast) = self.fast_mut() {
+            fast.begin(compute);
+        } else {
+            self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
+        }
+    }
+
+    fn invalidate_all(&mut self) {
+        if let Some(fast) = self.fast.as_deref_mut() {
+            fast.invalidate_all();
+        }
+        for point in &mut self.had {
+            point.iter_mut().for_each(|h| h.kind = 0);
+        }
     }
 
     fn forget(&mut self, compute: bool, param: u32) {
-        if let Some(h) = self.had[usize::from(compute)].get_mut(param as usize) {
+        if let Some(fast) = self.fast_mut() {
+            fast.forget(compute, param, Arg::Constants as u8);
+        } else if let Some(h) = self.had[usize::from(compute)].get_mut(param as usize) {
             h.kind = 0;
         }
     }
@@ -2367,15 +2400,23 @@ impl Sent {
     /// An open list with the root signature of `param` set; the address is
     /// in memory that lives until the list has run, the handle in the bound
     /// heap.
+    #[inline(never)]
     unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
         use crate::tablefill::{N, add};
         let table = kind == Arg::Table;
-        let had = self.at(compute, param);
-        if (had.kind, had.value) == (kind as u8, value) {
+        let emit = if let Some(fast) = self.fast_mut() {
+            fast.check_and_update_slot(compute, param, kind as u8, value)
+        } else {
+            let had = self.at(compute, param);
+            let next = (kind as u8, value);
+            let emit = (had.kind, had.value) != next;
+            (had.kind, had.value) = next;
+            emit
+        };
+        if !emit {
             add(if table { N::RootTablesSame } else { N::RootViewsSame }, 1);
             return;
         }
-        (had.kind, had.value) = (kind as u8, value);
         add(if table { N::RootTables } else { N::RootViews }, 1);
         let l = &list.list;
         // SAFETY: the caller's.
@@ -2397,6 +2438,12 @@ impl Sent {
     /// Update the same per-list state used by begin and forget, returning
     /// the word range the caller must write at this bind point.
     fn update_constants(&mut self, compute: bool, param: u32, values: &[u32]) -> std::ops::Range<usize> {
+        if let Some(fast) = self.fast_mut() {
+            return match fast.check_and_update_constants(compute, param, Arg::Constants as u8, values) {
+                Some((start, count)) => start..(start + count),
+                None => 0..0,
+            };
+        }
         let had = self.at(compute, param);
         let previous = (had.kind == Arg::Constants as u8).then_some(had.words.as_slice());
         let range = constant_span(previous, values);
@@ -2615,7 +2662,7 @@ impl State {
             kept_pipelines_list,
             kept_pipelines,
             host_roots,
-            sent: _,
+            sent,
             host_heaps,
             heap_tables,
             ambient_tables,
@@ -2685,6 +2732,7 @@ impl State {
         *kept_pipelines_list = 0;
         kept_pipelines.reuse();
         *host_roots = [0; 2];
+        sent.invalidate_all();
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
         ambient_tables.reuse();
@@ -2769,8 +2817,8 @@ impl State {
     }
 
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
-        if self.cache_topology(topology) {
-            emit_topology(list, topology);
+        if self.cache_topology(topology) || v2_bind::enabled() {
+            emit_topology_dedup(list, &mut self.sent, topology);
         }
     }
 
@@ -3019,6 +3067,8 @@ impl State {
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
+        let mut rtv_keys = [v2_bind::OmTargetKey::default(); v2_bind::MAX_RTVS];
+        let mut cacheable = true;
         let collect_rr = crate::rr::gbuffer::active();
         let mut gb_slots = if collect_rr { Vec::with_capacity(self.target_views.len()) } else { Vec::new() };
         for record in &self.target_views {
@@ -3036,7 +3086,19 @@ impl State {
                     .desc()
                     .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
                 if let Some(desc) = null {
-                    rtvs.push(host.rtv(rtvs.len() as u32, None, Some(&desc)));
+                    let slot = rtvs.len();
+                    if slot < v2_bind::MAX_RTVS
+                        && let Some(resolved) = record.resolved_view_key()
+                    {
+                        rtv_keys[slot] = v2_bind::OmTargetKey {
+                            host_resource: 0,
+                            described: 1,
+                            desc: resolved,
+                        };
+                    } else {
+                        cacheable = false;
+                    }
+                    rtvs.push(host.rtv(slot as u32, None, Some(&desc)));
                 }
                 continue;
             };
@@ -3047,17 +3109,35 @@ impl State {
             }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
+            let slot = rtvs.len();
+            if slot < v2_bind::MAX_RTVS {
+                let (described, raw_desc) = record.view_key();
+                rtv_keys[slot] = v2_bind::OmTargetKey {
+                    host_resource: windows::core::Interface::as_raw(texture) as usize,
+                    described,
+                    desc: raw_desc,
+                };
+            } else {
+                cacheable = false;
+            }
+            rtvs.push(host.rtv(slot as u32, Some(texture), record.desc().as_ref()));
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
         let mut gb_depth_fmt = 0u32;
+        let mut dsv_key = None;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
             let dd = record.depth_desc();
             gb_depth_fmt = dd.as_ref().map_or(0, |d| d.Format.0 as u32);
             self.depth_state = depth_state(texture, dd.as_ref());
+            let (described, raw_desc) = record.view_key();
+            dsv_key = Some(v2_bind::OmDepthKey {
+                host_resource: windows::core::Interface::as_raw(texture) as usize,
+                described,
+                desc: raw_desc,
+            });
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, dd.as_ref()))
@@ -3066,15 +3146,8 @@ impl State {
             crate::rr::gbuffer::bound(&gb_slots, self.depth, gb_depth_fmt);
         }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
-        // SAFETY: an open list; the views were just made.
-        unsafe {
-            list.list.OMSetRenderTargets(
-                rtvs.len() as u32,
-                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
-                false,
-                dsv.as_ref().map(std::ptr::from_ref),
-            )
-        };
+        let key_slice = &rtv_keys[..rtvs.len().min(v2_bind::MAX_RTVS)];
+        emit_targets_dedup(list, &mut self.sent, &rtvs, dsv, key_slice, dsv_key, cacheable);
         self.scratch.rtvs = rtvs;
     }
 
@@ -3289,6 +3362,7 @@ impl State {
     fn set_again(&mut self, list: &HostList) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.sent.invalidate_all();
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
@@ -3299,9 +3373,12 @@ impl State {
             // of the pass that draws a twin into its depth plane).
             // SAFETY: an open list.
             unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
+            if let Some(fast) = self.sent.fast_mut() {
+                fast.set_om_empty();
+            }
         }
         if self.topology_set {
-            emit_topology(list, self.topology);
+            emit_topology_dedup(list, &mut self.sent, self.topology);
         }
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
@@ -8769,7 +8846,7 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     }
 }
 
-fn emit_topology(list: &HostList, topology: u32) {
+fn map_topology(topology: u32) -> i32 {
     let host = match topology {
         RECTANGLES => 4,
         TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
@@ -8778,10 +8855,46 @@ fn emit_topology(list: &HostList, topology: u32) {
         }
         t => t,
     };
+    host as i32
+}
+
+fn emit_topology_dedup(list: &HostList, sent: &mut Sent, topology: u32) {
+    let host = map_topology(topology);
+    if let Some(fast) = sent.fast_mut()
+        && !fast.check_and_update_topology(host)
+    {
+        return;
+    }
     // SAFETY: an open list.
+    unsafe { list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host)) };
+}
+
+fn emit_targets_dedup(
+    list: &HostList,
+    sent: &mut Sent,
+    rtvs: &[D3D12_CPU_DESCRIPTOR_HANDLE],
+    dsv: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    rtv_keys: &[v2_bind::OmTargetKey],
+    dsv_key: Option<v2_bind::OmDepthKey>,
+    cacheable: bool,
+) {
+    if let Some(fast) = sent.fast_mut() {
+        if cacheable && rtvs.len() <= v2_bind::MAX_RTVS && rtv_keys.len() == rtvs.len() {
+            if !fast.check_and_update_om(rtv_keys, dsv_key) {
+                return;
+            }
+        } else {
+            fast.clear_om();
+        }
+    }
+    // SAFETY: an open list and live descriptor handles.
     unsafe {
-        list.list
-            .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
+        list.list.OMSetRenderTargets(
+            rtvs.len() as u32,
+            (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
+            false,
+            dsv.as_ref().map(std::ptr::from_ref),
+        )
     };
 }
 
