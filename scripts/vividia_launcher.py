@@ -355,7 +355,7 @@ I18N = {
         "res_opts": ["2560 × 1440 (1440p)", "1080p 渲染升频 1440p", "3840 × 2160 (4K)"],
         "disp_opts": ["无边框全屏（推荐，防缩放）", "独占全屏", "窗口模式"],
         "fps_opts": ["60 FPS（推荐）", "40 FPS", "30 FPS（原版）", "120 FPS", "无上限 (1000)"],
-        "dlss_opts": ["平衡 Balanced（推荐）", "质量 Quality（高画质）", "性能 Performance（高帧）", "DLAA 原生抗锯齿", "关闭（原生缩放）"],
+        "dlss_opts": ["平衡 Balanced（推荐）", "质量 Quality（高画质）", "性能 Performance（高帧）", "DLAA 原生抗锯齿"],
         "fg_opts": ["2x 超帧（推荐）", "3x 超帧", "4x 超帧", "5x 超帧", "6x 超帧（需支持 MVFG）", "关闭超帧"],
         "fg_type_opts": ["自动（RTX 40/50 用 DLSS）", "NVIDIA DLSS 帧生成", "AMD FSR 3 帧生成"],
         "fg_backend_opts": ["Streamline 硬件步调（推荐）", "NGX 软步调（兼容回退）"],
@@ -460,7 +460,7 @@ I18N = {
         "res_opts": ["2560 × 1440 (1440p)", "1080p Upscaled to 1440p", "3840 × 2160 (4K)"],
         "disp_opts": ["Borderless Fullscreen (Recommended)", "Exclusive Fullscreen", "Windowed"],
         "fps_opts": ["60 FPS (Recommended)", "40 FPS", "30 FPS (Stock)", "120 FPS", "Uncapped (1000)"],
-        "dlss_opts": ["Balanced (Recommended)", "Quality (Sharper)", "Performance (Faster)", "DLAA (Native AA)", "Off (Title Scaler)"],
+        "dlss_opts": ["Balanced (Recommended)", "Quality (Sharper)", "Performance (Faster)", "DLAA (Native AA)"],
         "fg_opts": ["2x FG (Recommended)", "3x FG", "4x FG", "5x FG", "6x FG (MVFG)", "Off"],
         "fg_type_opts": ["Auto (DLSS on RTX 40/50)", "NVIDIA DLSS Frame Gen", "AMD FSR 3 Frame Gen"],
         "fg_backend_opts": ["Streamline Hardware Pacing (Recommended)", "NGX Software Pacing (Fallback)"],
@@ -501,7 +501,7 @@ CONSOLE_MAP = [("Xbox Series X", "series-x"), ("Xbox Series S", "series-s")]
 RES_MAP = [("1440p", "1440"), ("1080→1440p", "1080to1440"), ("4K", "4k")]
 DISP_MAP = [("borderless", "borderless"), ("fullscreen", "fullscreen"), ("windowed", "windowed")]
 FPS_MAP = [("60", "60"), ("40", "40"), ("30", "30"), ("120", "120"), ("1000", "1000")]
-DLSS_MAP = [("balanced", "balanced"), ("quality", "quality"), ("performance", "performance"), ("dlaa", "dlaa"), ("off", "off")]
+DLSS_MAP = [("balanced", "balanced"), ("quality", "quality"), ("performance", "performance"), ("dlaa", "dlaa")]
 FG_MAP = [("2", "2"), ("3", "3"), ("4", "4"), ("5", "5"), ("6", "6"), ("off", "off")]
 FG_TYPE_MAP = [("auto", "auto"), ("dlss", "dlss"), ("fsr", "fsr")]
 FG_BACKEND_MAP = [("streamline", "streamline"), ("ngx", "ngx")]
@@ -3689,7 +3689,11 @@ class LauncherApp(tk.Tk):
         self.res_var.set(self._map_opt_label("res_opts", RES_MAP, self.cfg.get("resolution", "1440")))
         self.disp_var.set(self._map_opt_label("disp_opts", DISP_MAP, self.cfg.get("display_mode", "borderless")))
         self.fps_var.set(self._map_opt_label("fps_opts", FPS_MAP, str(self.cfg.get("fps", "60"))))
-        self.dlss_var.set(self._map_opt_label("dlss_opts", DLSS_MAP, self.cfg.get("dlss", "balanced")))
+        dlss_val = self.cfg.get("dlss", "balanced")
+        if dlss_val == "off":
+            dlss_val = "dlaa"
+            self.cfg["dlss"] = "dlaa"
+        self.dlss_var.set(self._map_opt_label("dlss_opts", DLSS_MAP, dlss_val))
         self.fg_var.set(self._map_opt_label("fg_opts", FG_MAP, str(self.cfg.get("framegen", "2"))))
         self.fg_type_var.set(self._map_opt_label("fg_type_opts", FG_TYPE_MAP, self.cfg.get("fg_type", "auto")))
         self.fg_backend_var.set(self._map_opt_label("fg_backend_opts", FG_BACKEND_MAP, self.cfg.get("fg_backend", "streamline")))
