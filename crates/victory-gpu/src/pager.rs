@@ -177,14 +177,34 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// and the layer's own heaps; a third leaves that memory its room while
 /// staying near the 2500 MB the setup guide recommends there.
 /// [`lower_budget`] still only ever lowers.
+const AUTO_FLOOR: u64 = 2880 << 20;
+const EIGHT_GB_AUTO_CEIL: u64 = 4000 << 20;
+
+/// The pool budget to lower the title's to. An explicit budget takes precedence.
+/// Without one, cards under 7 GiB start at a third of the available budget.
+/// Cards from 7 to under 10 GiB start at three fifths, limited to 4000 MiB.
+/// Both tiers target a 2880 MiB floor, capped at half the process budget.
+/// The 7 to under 10 GiB tier also caps the result at two thirds of the
+/// process budget. On larger cards the title's own budget stands.
 fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if asked != 0 {
         return asked;
     }
-    if physical == 0 || physical >= (10 << 30) {
+    if process_budget == 0 || !crate::heaps::low_end(physical) {
         return 0;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    let floor = AUTO_FLOOR.min(process_budget / 2);
+    if physical < crate::heaps::TINY_CARD {
+        return (process_budget.min(physical) / 3).max(floor) & !0xFFFF;
+    }
+    let avail = process_budget.min(physical);
+    let target = (avail * 3 / 5).min(EIGHT_GB_AUTO_CEIL);
+    cap_eight_gb_budget(target.max(floor), process_budget) & !0xFFFF
+}
+
+fn cap_eight_gb_budget(target: u64, process_budget: u64) -> u64 {
+    let cap = process_budget - process_budget.div_ceil(3);
+    target.min(cap)
 }
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
@@ -1269,10 +1289,11 @@ mod tests {
         // An asked-for budget always stands, whatever the card.
         assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
         assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
-        // No ask: a third of the smaller of process budget and the adapter's
-        // physical memory, gated on the physical size being under 10 GiB.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
+        // 7..10 GiB cards start at 3/5 of available budget, capped at 4000 MiB and 2/3 process budget.
+        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), 4000 * MIB);
+        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), ((6 << 30) * 3 / 5) & !0xFFFF);
+        // Under 7 GiB uses 1/3 with 2880 MiB floor (capped at half process budget).
+        assert_eq!(auto_stream_budget(0, 6 << 30, 6 << 30), 2880 * MIB);
         // A larger adapter whose process budget currently sits below the
         // gate (pressure, or a low --card-budget) is not a small card.
         assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);

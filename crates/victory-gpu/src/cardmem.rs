@@ -155,15 +155,15 @@ static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, 
 /// (and after [`HELD`] where none begins). `None`: the system reports none,
 /// or no host is made yet (the frame line's telemetry asks too, and must
 /// not make one).
-fn look() -> (Option<Figures>, u64) {
+fn look() -> (Option<Figures>, u64, Option<Option<Figures>>) {
     // Before the look is kept: a later caller with a host gets its own.
     let Some(host) = crate::host::host_if_initialized() else {
-        return (None, 0);
+        return (None, 0, None);
     };
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| at.elapsed() < HELD && PLACED_SINCE.load(Relaxed) < (64 << 20)) {
-        return (l.figures, l.heaps);
+        return (l.figures, l.heaps, None);
     }
     let asked = ASKED.load(Relaxed);
     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
@@ -178,13 +178,138 @@ fn look() -> (Option<Figures>, u64) {
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    let refreshed = l.figures;
+    (l.figures, l.heaps, Some(refreshed))
+}
+
+/// The WDDM spill guard applies from 7 through 17 GiB of dedicated VRAM.
+const SPILL_GUARD_MIN_DEDICATED: u64 = crate::heaps::TINY_CARD;
+const SPILL_GUARD_MAX_DEDICATED: u64 = 17 << 30;
+const SPILL_SUSTAINED_LOOKS: u32 = 12;
+const SPILL_TRIM_COOLDOWN_LOOKS: u32 = 150;
+
+#[inline]
+const fn spill_guard_eligible(dedicated: u64) -> bool {
+    dedicated >= SPILL_GUARD_MIN_DEDICATED && dedicated <= SPILL_GUARD_MAX_DEDICATED
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct WddmSpillAction {
+    warn: bool,
+    trim: bool,
+    sustained: u32,
+}
+
+#[derive(Default)]
+struct WddmSpillGuard {
+    over_streak: u32,
+    cooldown: u32,
+    warned: bool,
+}
+
+impl WddmSpillGuard {
+    const fn new() -> Self {
+        Self { over_streak: 0, cooldown: 0, warned: false }
+    }
+
+    fn observe(&mut self, dedicated: u64, figures: Figures) -> WddmSpillAction {
+        if !spill_guard_eligible(dedicated) {
+            self.over_streak = 0;
+            return WddmSpillAction::default();
+        }
+        if figures.system > 0 && figures.used > figures.system {
+            self.over_streak = self.over_streak.saturating_add(1);
+            if self.over_streak >= SPILL_SUSTAINED_LOOKS {
+                let warn = !self.warned;
+                self.warned = true;
+                let trim = self.cooldown == 0;
+                if trim {
+                    self.cooldown = SPILL_TRIM_COOLDOWN_LOOKS;
+                } else {
+                    self.cooldown -= 1;
+                }
+                return WddmSpillAction { warn, trim, sustained: self.over_streak };
+            }
+        } else {
+            self.over_streak = 0;
+            self.cooldown = self.cooldown.saturating_sub(1);
+        }
+        WddmSpillAction { warn: false, trim: false, sustained: self.over_streak }
+    }
+}
+
+static WDDM_SPILL_GUARD: Mutex<WddmSpillGuard> = Mutex::new(WddmSpillGuard::new());
+static SPILL_TRIM_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn check_wddm_spill_guard(figures: Option<Figures>) {
+    let Some(figures) = figures else { return };
+    let dedicated = crate::heaps::dedicated();
+    if !spill_guard_eligible(dedicated) {
+        return;
+    }
+    let action = WDDM_SPILL_GUARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .observe(dedicated, figures);
+    if action.warn {
+        tracing::warn!(
+            used_mb = figures.used >> 20,
+            budget_mb = figures.system >> 20,
+            dedicated_mb = dedicated >> 20,
+            sustained_looks = action.sustained,
+            "WDDM VRAM budget exceeded; trimming non-essential caches"
+        );
+    }
+    if action.trim {
+        SPILL_TRIM_ASKED.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub(crate) fn trim_spill() {
+    if !SPILL_TRIM_ASKED.load(Relaxed) || !SPILL_TRIM_ASKED.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    trim_spill_caches();
+}
+
+fn trim_spill_caches() {
+    crate::texheap::keep_empty(spare_least());
+    crate::mips::trim_if_needed();
+    crate::heaps::trim_idle();
+}
+
+fn trim_empty_heaps(refreshed: Option<Option<Figures>>) {
+    if let Some(figures) = refreshed {
+        let dedicated = crate::heaps::dedicated();
+        if dedicated == 0 || dedicated <= SPILL_GUARD_MAX_DEDICATED {
+            crate::texheap::keep_empty(spare_bytes(figures, crate::texheap::empty_bytes()));
+        }
+        check_wddm_spill_guard(figures);
+    }
+}
+
+/// The most bytes of empty heaps the streamed textures' pools keep together.
+pub(crate) const SPARE_MOST: u64 = 1 << 30;
+
+/// The bytes of empty heaps the pools keep together however tight the card
+/// is, retaining the heaps that emptied most recently.
+pub(crate) fn spare_least() -> u64 {
+    4 * crate::texheap::block()
+}
+
+/// How many bytes of empty heaps the streamed textures' pools keep together.
+pub(crate) fn spare_bytes(figures: Option<Figures>, kept: u64) -> u64 {
+    let least = spare_least();
+    let room = figures.map_or(0, |f| f.target().saturating_sub(f.used.saturating_sub(kept)));
+    (room / 2).clamp(least, SPARE_MOST)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
-    look().0
+    let (figures, _, refreshed) = look();
+    trim_empty_heaps(refreshed);
+    figures
 }
 
 /// The texture detail the player asked for (`victory_game` `settings.rs`
@@ -212,9 +337,18 @@ pub fn ask_texture_drop(levels: u32) {
 const MOST_TEXTURE_DROP: u32 = 2;
 
 /// The levels below the title's choice; read at every band the title
-/// chooses.
+/// chooses. On `< 10 GiB` cards at default (`0`), automatically drops 1 band
+/// to prevent WDDM VRAM spill and frame-time hitches.
 pub fn texture_drop() -> u32 {
-    TEXTURE_DROP.load(Relaxed) as u32
+    let asked = TEXTURE_DROP.load(Relaxed) as u32;
+    if asked == 0 && crate::heaps::low_end(crate::heaps::dedicated()) {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!("card memory: < 10 GiB GPU detected; automatically dropping 1 texture mip band to fit VRAM");
+        });
+        return 1;
+    }
+    asked
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -235,7 +369,8 @@ pub fn texture_drop_status() -> String {
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
+    let (Some(f), at_look, refreshed) = look() else { return true };
+    trim_empty_heaps(refreshed);
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
     f.used + grown + bytes <= f.target()
 }
@@ -334,7 +469,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::block()),
             mb(all.saturating_sub(pooled))
         )
     });
@@ -358,4 +493,34 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wddm_spill_guard_triggers_only_for_eligible_cards_after_sustained_overshoot() {
+        assert!(!spill_guard_eligible(6 << 30));
+        assert!(spill_guard_eligible(8 << 30));
+        assert!(spill_guard_eligible(12 << 30));
+        assert!(!spill_guard_eligible(24 << 30));
+
+        let mut guard = WddmSpillGuard::new();
+        let over = Figures { budget: 7 << 30, system: 7 << 30, used: (7 << 30) + (512 << 20) };
+        for _ in 0..(SPILL_SUSTAINED_LOOKS - 1) {
+            assert_eq!(guard.observe(8 << 30, over), WddmSpillAction { warn: false, trim: false, sustained: guard.over_streak });
+        }
+        assert_eq!(
+            guard.observe(8 << 30, over),
+            WddmSpillAction { warn: true, trim: true, sustained: SPILL_SUSTAINED_LOOKS }
+        );
+        // Immediate next overshoot cools down trim and does not re-warn.
+        assert_eq!(
+            guard.observe(8 << 30, over),
+            WddmSpillAction { warn: false, trim: false, sustained: SPILL_SUSTAINED_LOOKS + 1 }
+        );
+        // 24 GiB card is ineligible and never trims.
+        assert_eq!(guard.observe(24 << 30, over), WddmSpillAction::default());
+    }
 }

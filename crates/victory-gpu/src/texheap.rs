@@ -39,31 +39,58 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
-    fn victory_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn victory_d3d12ma_create(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        block: u64,
+        track: i32,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
     fn victory_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
         desc: *const D3D12_RESOURCE_DESC,
         state: i32,
-        grow: i32,
+        check_growth: extern "C" fn(u64) -> i32,
         texture: *mut *mut c_void,
         bytes: *mut u64,
         how: *mut u32,
         saved: *mut u64,
     ) -> HRESULT;
     fn victory_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
-    fn victory_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn victory_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, spare: *mut u64);
+    fn victory_d3d12ma_empty_bytes(heaps: *mut c_void) -> u64;
+    fn victory_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64);
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
 /// such heaps (the allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
+pub(crate) const SMALL_CARD_BLOCK: u64 = 32 << 20;
+pub(crate) const TINY_CARD_BLOCK: u64 = 16 << 20;
+const SMALL_CARD: u64 = 10 << 30;
+
+pub(crate) fn block_for(dedicated: u64) -> u64 {
+    match dedicated {
+        0 => BLOCK,
+        d if d < crate::heaps::TINY_CARD => TINY_CARD_BLOCK,
+        d if d < SMALL_CARD => SMALL_CARD_BLOCK,
+        _ => BLOCK,
+    }
+}
+
+static CHOSEN: AtomicU64 = AtomicU64::new(BLOCK);
+
+pub(crate) fn block() -> u64 {
+    CHOSEN.load(Ordering::Relaxed)
+}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -85,7 +112,9 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    victory_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    let block = block_for(host.adapter_memory());
+                    CHOSEN.store(block, Ordering::Relaxed);
+                    victory_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, 0, &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
@@ -94,7 +123,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        block() >> 20
                     );
                     Some(allocator)
                 }
@@ -105,6 +134,10 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             }
         })
         .as_ref()
+}
+
+extern "C" fn check_growth(bytes: u64) -> i32 {
+    i32::from(crate::cardmem::may_grow(bytes))
 }
 
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
@@ -120,7 +153,6 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -129,7 +161,7 @@ pub(crate) fn texture(
             host.device.as_raw(),
             desc,
             state.0,
-            grow.into(),
+            check_growth,
             &mut texture,
             &mut bytes,
             &mut how,
@@ -181,11 +213,43 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
 /// the first texture. A pass over the heaps: for a line, not a frame.
 pub(crate) fn blocks() -> Option<[u64; 3]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
-    let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
+    let (mut count, mut pooled, mut spare, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe {
-        victory_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
+        victory_d3d12ma_blocks(allocator.0, &mut count, &mut pooled, &mut spare);
         victory_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+/// Bytes of completely empty texture heaps currently held by the pools.
+pub(crate) fn empty_bytes() -> u64 {
+    let Some(allocator) = ALLOCATOR.get().and_then(|a| a.as_ref()) else {
+        return 0;
+    };
+    // SAFETY: the allocator is live for the run.
+    unsafe { victory_d3d12ma_empty_bytes(allocator.0) }
+}
+
+/// Releases oldest empty texture heaps until at most `max_bytes` remain empty.
+pub(crate) fn keep_empty(max_bytes: u64) {
+    let Some(allocator) = ALLOCATOR.get().and_then(|a| a.as_ref()) else {
+        return;
+    };
+    // SAFETY: the allocator is live for the run.
+    unsafe { victory_d3d12ma_keep_empty(allocator.0, max_bytes) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_cards_choose_smaller_texture_blocks() {
+        assert_eq!(block_for(0), BLOCK);
+        assert_eq!(block_for(6 << 30), TINY_CARD_BLOCK);
+        assert_eq!(block_for(8 << 30), SMALL_CARD_BLOCK);
+        assert_eq!(block_for(10 << 30), BLOCK);
+        assert_eq!(block_for(24 << 30), BLOCK);
+    }
 }

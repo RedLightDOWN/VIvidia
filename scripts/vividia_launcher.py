@@ -23,7 +23,9 @@ import tkinter.font as tkfont
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps, ImageTk
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps, ImageTk, JpegImagePlugin, PngImagePlugin, TiffImagePlugin  # noqa: F401
+
+Image.preinit()
 
 
 APP_TITLE = "VIvidia"
@@ -250,8 +252,87 @@ DEFAULT_CONFIG = {
     "heap_direct": True,
     "fast_warmup": False,
     "preload": False,
+    "vram_notice_ack": False,
     "extra_args": "",
 }
+
+
+def detect_primary_gpu_vram_mb() -> tuple[str, int]:
+    """Return (gpu_name, dedicated_vram_mb) via DXGI, honoring VICTORY_SIMULATE_VRAM_MB."""
+    sim_raw = os.environ.get("VICTORY_SIMULATE_VRAM_MB", "").strip()
+    sim_mb = int(sim_raw) if sim_raw.isdigit() and int(sim_raw) >= 2048 else 0
+    best_name, best_vram = "", 0
+    try:
+        class GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", ctypes.c_uint32),
+                ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        class LUID(ctypes.Structure):
+            _fields_ = [("LowPart", ctypes.c_uint32), ("HighPart", ctypes.c_int32)]
+
+        class DXGI_ADAPTER_DESC1(ctypes.Structure):
+            _fields_ = [
+                ("Description", ctypes.c_wchar * 128),
+                ("VendorId", ctypes.c_uint32),
+                ("DeviceId", ctypes.c_uint32),
+                ("SubSysId", ctypes.c_uint32),
+                ("Revision", ctypes.c_uint32),
+                ("DedicatedVideoMemory", ctypes.c_size_t),
+                ("SharedSystemMemory", ctypes.c_size_t),
+                ("AdapterLuid", LUID),
+                ("Flags", ctypes.c_uint32),
+            ]
+
+        dxgi = ctypes.windll.dxgi
+        iid_factory1 = GUID(
+            0x770AAE78,
+            0xF26F,
+            0x4DBA,
+            (ctypes.c_ubyte * 8)(0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87),
+        )
+        factory = ctypes.c_void_p()
+        if dxgi.CreateDXGIFactory1(ctypes.byref(iid_factory1), ctypes.byref(factory)) == 0 and factory.value:
+            vtbl = ctypes.cast(
+                ctypes.cast(factory, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0],
+                ctypes.POINTER(ctypes.c_void_p),
+            )
+            release_fn = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtbl[2])
+            enum_adapters1 = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)
+            )(vtbl[12])
+            idx = 0
+            while True:
+                adapter = ctypes.c_void_p()
+                hr = enum_adapters1(factory, idx, ctypes.byref(adapter))
+                if hr != 0 or not adapter.value:
+                    break
+                avtbl = ctypes.cast(
+                    ctypes.cast(adapter, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0],
+                    ctypes.POINTER(ctypes.c_void_p),
+                )
+                a_release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(avtbl[2])
+                get_desc1 = ctypes.WINFUNCTYPE(
+                    ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(DXGI_ADAPTER_DESC1)
+                )(avtbl[10])
+                desc = DXGI_ADAPTER_DESC1()
+                if get_desc1(adapter, ctypes.byref(desc)) == 0:
+                    # Skip software adapter (DXGI_ADAPTER_FLAG_SOFTWARE = 2)
+                    if (desc.Flags & 2) == 0 and desc.DedicatedVideoMemory > best_vram:
+                        best_vram = int(desc.DedicatedVideoMemory)
+                        best_name = desc.Description.replace("NVIDIA GeForce ", "").strip()
+                a_release(adapter)
+                idx += 1
+            release_fn(factory)
+    except Exception:
+        pass
+    real_mb = best_vram >> 20
+    if sim_mb > 0:
+        return (best_name or "Simulated GPU", min(real_mb, sim_mb) if real_mb > 0 else sim_mb)
+    return (best_name, real_mb)
 
 
 I18N = {
@@ -339,6 +420,15 @@ I18N = {
         "err_no_game_msg": "请先在“画面与参数”里选择游戏主程序 (.exe)。",
         "err_launch_title": "启动失败",
         "err_param": "参数错误: {exc}",
+        "vram_guard_title": "检测到显存受限（中端显卡自动优化）",
+        "vram_guard_msg": (
+            "检测到当前显卡显存为 {vram_gb:.1f} GB（{gpu}，低于 10 GB）。\n\n"
+            "为防止爆显存导致的严重掉帧、贴图撕裂或闪退，VIvidia 将在保持完整光追的前提下，"
+            "自动启用中端显卡保护并微调部分渲染画质（32 MB 紧凑纹理堆、4,000 MB 流式池、"
+            "WDDM 溢出清理与流式纹理 Mip 自动降 1 级，肉眼几乎无感）。"
+        ),
+        "vram_guard_badge": "中端显存保护已开启",
+        "vram_guard_ok": "我知道了",
         "info_zip_title": "日志打包",
         "dlg_wp": "选择本地壁纸",
         "dlg_victory": "选择 victory.exe",
@@ -416,6 +506,16 @@ I18N = {
         "btn_save": "Save Config",
         "btn_disclaimer": "View Disclaimer",
         "btn_copy_cmd": "Copy Command",
+        "vram_guard_title": "Limited GPU VRAM Detected (Auto Optimization)",
+        "vram_guard_msg": (
+            "Detected {vram_gb:.1f} GB VRAM ({gpu}, under 10 GB).\n\n"
+            "To prevent VRAM exhaustion, severe stuttering, or crashes while keeping full Ray Tracing enabled, "
+            "VIvidia will automatically enable mid-range GPU optimizations and slightly lower streaming texture detail "
+            "(32 MB texture heaps, 4,000 MB streaming pool, WDDM spill guard, and 1-band texture mip drop — "
+            "virtually unnoticeable in gameplay)."
+        ),
+        "vram_guard_badge": "Mid-Range VRAM Guard",
+        "vram_guard_ok": "Got it",
         "disc_title": "VIvidia Important Disclaimer",
         "disc_hint": "Please scroll through and read all terms below before continuing.",
         "disc_progress": "Read {pct}%",
@@ -1679,6 +1779,9 @@ class LauncherApp(tk.Tk):
         self._shadow_entries: list[tuple[int, float, float]] = []
         self._disclaimer_active = False
         self._disclaimer_panel: FrostedPanel | None = None
+        self._vram_notice_active = False
+        self._vram_notice_panel: FrostedPanel | None = None
+        self._vram_notice_shown = False
         self._open_dropdown: GlassDropdown | None = None
         self._toast_photo: ImageTk.PhotoImage | None = None
         self._toast_item: int | None = None
@@ -2024,13 +2127,19 @@ class LauncherApp(tk.Tk):
             except Exception:
                 pass
             self._splash_canvas = None
-        self._start_tab_slide(distance=24.0, duration=0.26)
+        det_gpu, det_vram = detect_primary_gpu_vram_mb()
+        self._detected_gpu_name, self._detected_vram_mb = det_gpu, det_vram
+        if not self.cfg.get("disclaimer_accepted", False):
+            self._show_disclaimer(required=True)
+        elif 0 < det_vram < 10240 and not self.cfg.get("vram_notice_ack", False):
+            self._vram_notice_shown = True
+            self._show_vram_notice()
+        else:
+            self._start_tab_slide(distance=24.0, duration=0.26)
         self.after(280, self._detect_hw_and_last_run_async)
         self.after(340, self._prewarm_wallpaper_thumbs_async)
         self.after(1000, self._poll_process)
         self.after(33, self._tick_pulse)
-        if not self.cfg.get("disclaimer_accepted", False):
-            self.after(80, lambda: self._show_disclaimer(required=True))
 
     def _tick_splash(self) -> None:
         sc = self._splash_canvas
@@ -2149,7 +2258,7 @@ class LauncherApp(tk.Tk):
         cfg = dict(DEFAULT_CONFIG)
         if CONFIG_PATH.is_file():
             try:
-                loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
                 if isinstance(loaded, dict):
                     cfg.update(loaded)
             except Exception:
@@ -2668,7 +2777,10 @@ class LauncherApp(tk.Tk):
     def _detect_hw_and_last_run_async(self) -> None:
         def worker() -> None:
             logs_dir = VICTORY_HOME / "logs"
-            gpu = ""
+            det_gpu, det_vram_mb = detect_primary_gpu_vram_mb()
+            self._detected_gpu_name = det_gpu
+            self._detected_vram_mb = det_vram_mb
+            gpu = det_gpu
             fps_txt = ""
             vram_txt = ""
             try:
@@ -2719,11 +2831,23 @@ class LauncherApp(tk.Tk):
             parts.append(("上局 " if lang == "zh" else "Last ") + fps_txt)
         if vram_txt:
             parts.append(("显存 " if lang == "zh" else "VRAM ") + vram_txt)
+        det_vram = getattr(self, "_detected_vram_mb", 0)
+        if 0 < det_vram < 10240:
+            parts.append(self._t("vram_guard_badge"))
         return " · ".join(parts) if parts else self._t("hw_ready")
 
     def _refresh_hw_label(self) -> None:
         if hasattr(self, "home_hw_var"):
             self.home_hw_var.set(self._format_hw_summary())
+        det_vram = getattr(self, "_detected_vram_mb", 0)
+        if (
+            0 < det_vram < 10240
+            and not getattr(self, "_disclaimer_active", False)
+            and not getattr(self, "_vram_notice_shown", False)
+            and not self.cfg.get("vram_notice_ack", False)
+        ):
+            self._vram_notice_shown = True
+            self._show_vram_notice()
 
     def _prewarm_wallpaper_thumbs_async(self) -> None:
         if self._thumb_preloading:
@@ -3181,6 +3305,8 @@ class LauncherApp(tk.Tk):
         ]
         if self._disclaimer_panel is not None:
             all_panels.append(self._disclaimer_panel)
+        if self._vram_notice_panel is not None:
+            all_panels.append(self._vram_notice_panel)
         for p in all_panels:
             p.place_forget()
 
@@ -3193,6 +3319,13 @@ class LauncherApp(tk.Tk):
             self._disclaimer_panel.place(**kw)
             kw["_slides"] = False
             self._active_places.append((self._disclaimer_panel, kw))
+        elif self._vram_notice_active and self._vram_notice_panel is not None:
+            pw = min(640, max(480, w - 120))
+            ph = self._vram_notice_panel._layout_fn(pw, h) if self._vram_notice_panel._layout_fn else 270
+            kw = {"in_": self.canvas, "relx": 0.5, "rely": 0.5, "y": 20, "anchor": "center", "width": pw, "height": ph}
+            self._vram_notice_panel.place(**kw)
+            kw["_slides"] = False
+            self._active_places.append((self._vram_notice_panel, kw))
         elif self.current_tab == "home":
             lw, lh = self._home_left_size
             rw, rh = self._home_right_size
@@ -3315,7 +3448,6 @@ class LauncherApp(tk.Tk):
         agree_btn = PillButton(
             panel,
             text=self._t("disc_agree"),
-            state="disabled" if required else "normal",
             bg=t["accent"] if not required else "#1A202C",
             fg=t["accent_fg"] if not required else "#64748B",
             font=("Microsoft YaHei UI", 10, "bold"),
@@ -3324,6 +3456,7 @@ class LauncherApp(tk.Tk):
             pady=8,
             surface=SURFACE_BG,
         )
+        agree_btn.configure(state="disabled" if required else "normal")
 
         def close_disclaimer() -> None:
             self._disclaimer_active = False
@@ -3425,6 +3558,123 @@ class LauncherApp(tk.Tk):
         self._toggle_language()
         if self._disclaimer_active:
             self._show_disclaimer(required=required)
+
+    def _show_vram_notice(self) -> None:
+        self._close_open_dropdown()
+        t = self.theme
+        if self._vram_notice_panel is not None:
+            try:
+                self._vram_notice_panel.destroy()
+            except Exception:
+                pass
+            self._vram_notice_panel = None
+
+        det_gpu = getattr(self, "_detected_gpu_name", "") or "GPU"
+        det_vram = getattr(self, "_detected_vram_mb", 0)
+        self._vram_notice_active = True
+        panel = FrostedPanel(self.canvas, border_color=t["accent"], bg=SURFACE_BG, padx=24, pady=20)
+        self._vram_notice_panel = panel
+
+        badge_id = panel.create_text(
+            24,
+            24,
+            text=self._t("vram_guard_badge").upper(),
+            fill=t["accent"],
+            font=("Microsoft YaHei UI", 8, "bold"),
+            anchor="w",
+        )
+        title_id = panel.create_text(
+            24,
+            48,
+            text=self._t("vram_guard_title"),
+            fill="#FFFFFF",
+            font=("Microsoft YaHei UI", 13, "bold"),
+            anchor="w",
+        )
+        lang_sw = PillButton(
+            panel,
+            text=self._t("lang_btn"),
+            command=self._switch_vram_notice_lang,
+            bg=SURFACE_BTN,
+            fg="#FFFFFF",
+            border=BORDER_SUBTLE,
+            font=("Microsoft YaHei UI", 9, "bold"),
+            radius=0,
+            padx=10,
+            pady=4,
+            surface=SURFACE_BG,
+        )
+        SmoothHoverMixin.attach(lang_sw, lambda: SURFACE_BTN, lambda: SURFACE_BTN_HOVER)
+        lsw, lsh = lang_sw.winfo_reqwidth(), lang_sw.winfo_reqheight()
+        lang_win = panel.create_window(520, 16, window=lang_sw, width=lsw, height=lsh, anchor="nw")
+
+        msg_text = self._t("vram_guard_msg").format(gpu=det_gpu, vram_gb=det_vram / 1024.0)
+        body_id = panel.create_text(
+            24,
+            78,
+            text=msg_text,
+            fill="#CBD5E1",
+            font=("Microsoft YaHei UI", 9),
+            anchor="nw",
+            width=560,
+        )
+        ok_btn = PillButton(
+            panel,
+            text=self._t("vram_guard_ok"),
+            command=self._dismiss_vram_notice,
+            bg=t["accent"],
+            fg=t["accent_fg"],
+            border="",
+            font=("Microsoft YaHei UI", 9, "bold"),
+            padx=24,
+            pady=8,
+            radius=0,
+            surface=SURFACE_BG,
+        )
+        SmoothHoverMixin.attach(ok_btn, lambda: t["accent"], lambda: t["accent_hover"])
+        obw, obh = ok_btn.winfo_reqwidth(), ok_btn.winfo_reqheight()
+        ok_win = panel.create_window(460, 210, window=ok_btn, width=obw, height=obh, anchor="nw")
+
+        def layout_vram(pw: int, _avail_h: int = 720) -> int:
+            px = 24
+            inner_w = pw - 48
+            panel.clear_backdrops()
+            panel.coords(badge_id, px, 24)
+            panel.coords(title_id, px, 48)
+            lx = px + inner_w - lsw
+            panel.coords(lang_win, lx, 16)
+            panel.itemconfigure(lang_win, width=lsw, height=lsh)
+            panel.register_backdrop(lang_sw, lx, 16, lsw, lsh)
+            panel.coords(body_id, px, 78)
+            panel.itemconfigure(body_id, width=inner_w)
+            bbox = panel.bbox(body_id)
+            body_bottom = bbox[3] if bbox else 178
+            by = body_bottom + 22
+            ox = px + inner_w - obw
+            panel.coords(ok_win, ox, by)
+            panel.itemconfigure(ok_win, width=obw, height=obh)
+            panel.register_backdrop(ok_btn, ox, by, obw, obh)
+            return by + obh + 22
+
+        panel.set_layout_fn(layout_vram)
+        self._render_background(relayout=True)
+
+    def _switch_vram_notice_lang(self) -> None:
+        self._toggle_language()
+        if self._vram_notice_active:
+            self._show_vram_notice()
+
+    def _dismiss_vram_notice(self) -> None:
+        self._vram_notice_active = False
+        self.cfg["vram_notice_ack"] = True
+        self._save_config(silent=True)
+        if self._vram_notice_panel is not None:
+            try:
+                self._vram_notice_panel.destroy()
+            except Exception:
+                pass
+            self._vram_notice_panel = None
+        self._render_background(relayout=True)
 
     def _toggle_language(self) -> None:
         self._close_open_dropdown()
@@ -3878,6 +4128,15 @@ class LauncherApp(tk.Tk):
         if not self.cfg["game_exe"] or not game_exe.is_file():
             messagebox.showerror(self._t("err_no_game_title"), self._t("err_no_game_msg"))
             self._show_tab("settings")
+            return
+        det_gpu = getattr(self, "_detected_gpu_name", "")
+        det_vram = getattr(self, "_detected_vram_mb", 0)
+        if det_vram == 0:
+            det_gpu, det_vram = detect_primary_gpu_vram_mb()
+            self._detected_gpu_name, self._detected_vram_mb = det_gpu, det_vram
+        if 0 < det_vram < 10240 and not self.cfg.get("vram_notice_ack", False):
+            self._vram_notice_shown = True
+            self._show_vram_notice()
             return
         try:
             env = os.environ.copy()

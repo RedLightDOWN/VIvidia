@@ -1811,10 +1811,24 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
+/// Trims kept mip textures when VRAM approaches or exceeds the card budget target.
+pub(crate) fn trim_if_needed() {
+    let tight = crate::cardmem::figures().is_some_and(|f| f.used.saturating_add(f.reserve()) >= f.target());
+    if !tight {
+        return;
+    }
+    with_mips(|m| {
+        if !m.store.kept.is_empty() {
+            m.store.trim();
+        }
+    });
+}
+
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
     with_mips(|m| m.store.trim());
+    crate::cardmem::trim_spill();
 }
 
 /// Diagnostics builds with `VICTORY_KEPT_CHECK=1` (read once): a change

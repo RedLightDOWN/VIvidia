@@ -2200,6 +2200,8 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    crate::mips::trim_if_needed();
+    crate::heaps::trim_idle();
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -19483,6 +19485,19 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
         .fold(state, |s, &(_, _, bits)| s & !bits)
 }
 
+fn simulated_vram_bytes() -> Option<u64> {
+    static SIM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *SIM.get_or_init(|| {
+        let raw = std::env::var("VICTORY_SIMULATE_VRAM_MB").ok()?;
+        let mb = raw.trim().parse::<u64>().ok()?.max(2048);
+        tracing::warn!(
+            simulated_vram_mb = mb,
+            "VICTORY_SIMULATE_VRAM_MB active: clamping reported VRAM and DXGI budget for mid-range GPU testing"
+        );
+        Some(mb << 20)
+    })
+}
+
 impl Host {
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
@@ -19507,6 +19522,10 @@ impl Host {
         // the first world frame in seven runs, and the memory line,
         // seconds later, was the first to show it. We reserve nothing
         // and make the swap chain once, at the start.)
+        if let Some(sim) = simulated_vram_bytes() {
+            let sim_budget = sim.saturating_sub(768 << 20).max(sim * 9 / 10);
+            own.Budget = own.Budget.min(sim_budget);
+        }
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
@@ -19529,10 +19548,16 @@ impl Host {
     /// size), or 0 where it cannot be asked. Unlike [`Self::video_memory`]'s
     /// budget this does not move with other processes or `--card-budget`.
     pub(crate) fn adapter_memory(&self) -> u64 {
-        self.adapter
+        let real = self
+            .adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .map_or(0, |d| d.DedicatedVideoMemory as u64)
+            .map_or(0, |d| d.DedicatedVideoMemory as u64);
+        match simulated_vram_bytes() {
+            Some(sim) if real > 0 => real.min(sim),
+            Some(sim) => sim,
+            None => real,
+        }
     }
 
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
