@@ -1273,6 +1273,32 @@ pub struct SpatialAudioInit {
     pub force_stereo_rva: usize,
 }
 
+/// The room of the record pool ([`RecordPool`]): where the title keeps its
+/// extent, laid out once behind the frame heaps of one memory region.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordRoom {
+    /// The call of the function that lays the frame heaps out; the pool is
+    /// made from the extent after it returns.
+    pub laid_out: CallSite,
+    /// Offsets in the image: the records' address (u64) and their size in
+    /// bytes (u32).
+    pub records: usize,
+    pub bytes: usize,
+    /// The region's address and its size in bytes (u64 each). The records
+    /// are the last thing the title puts in it.
+    pub region: usize,
+    pub region_size: usize,
+    /// A record's size, and the most records the title's code is safe with.
+    pub record: usize,
+    pub most: usize,
+    /// In the pool's allocator, behind its lock: `mov [rsi],eax` (the
+    /// record's index, to the caller) and `mov rax,rdi` (its address). With
+    /// no record left rdi is null here, and the record is written next.
+    pub taken: Function,
+    /// The index (u32) of the record that stands for none.
+    pub none: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1306,6 +1332,7 @@ pub struct Hooks {
     pub wcheap: Option<WcHeapWrites>,
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
+    pub record_room: Option<RecordRoom>,
     /// The title's 16-bit range allocator: its slot ensure wrapped in the
     /// allocator's own lock, and its free-node check made to reject the -1
     /// link (issue #395, `apps/larp` `hooks.rs` `range_allocator`).
@@ -1729,6 +1756,17 @@ const HOOKS: &[Hooks] = &[Hooks {
         perspective: 0x6D0,
     }),
     subrender: Some(&crate::subrender::SUBRENDER),
+    record_room: Some(RecordRoom {
+        laid_out: CallSite { rva: 0xCB_A720, bytes: [0xE8, 0x4B, 0xDA, 0x00, 0x00] },
+        records: 0x77A_E2F8,
+        bytes: 0x77A_E300,
+        region: 0x77A_EB08,
+        region_size: 0x77A_EB18,
+        record: 48,
+        most: 40_000,
+        taken: Function { rva: 0x4F3_FC06, entry: &[0x89, 0x06, 0x48, 0x89, 0xF8], rip_relative: &[] },
+        none: 0x6BA_7C30,
+    }),
     capacities: Some(Capacities {
         wc_heap: [(0x618_6268, 0x4FD0_0000), (0x618_62B8, 0x8970_0000)],
         wc_heap_allocator: 0x71C_2808,

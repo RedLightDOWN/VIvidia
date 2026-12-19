@@ -87,6 +87,22 @@ pub fn code_key(bytes: &[u8]) -> u64 {
     })
 }
 
+/// Shared memory required by replacement code on every host, keyed by the same
+/// (length, FNV-1a) as CODE. The last field is the allocation in bytes.
+const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
+
+fn lds_rule(len: usize, fnv: u64) -> Option<u32> {
+    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
+}
+
+/// Only hash candidates. This runs once per lowering attempt, on the original code.
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    if !LDS_BYTES.iter().any(|e| e.0 == code.len()) {
+        return cs.lds_bytes();
+    }
+    lds_rule(code.len(), code_key(code)).unwrap_or_else(|| cs.lds_bytes())
+}
+
 /// What is overridden for one program. The default overrides nothing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Rules {
@@ -328,6 +344,29 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 /// bounded view slot (`lower::Lower::note_slot`) instead of whole-heap access.
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
 
+const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
+const LOCAL_WAVE_BODY: &[(u64, usize, usize)] = include!("by_hash/local_wave_body.rs");
+const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
+
+fn cube_arrays_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_CUBE_ARRAYS").ok().as_deref().map(str::trim) != Some("0"))
+}
+
+fn local_wave_body_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_LOCAL_WAVE_BODY").ok().as_deref().map(str::trim) != Some("0")
+    })
+}
+
+fn rounded_point_samples_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_ROUNDED_POINT_SAMPLES").ok().as_deref().map(str::trim) != Some("0")
+    })
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -349,6 +388,12 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// [`BOUNDED_SCALAR_READS`].
     pub bounded_scalar_reads: bool,
+    /// [`CUBE_ARRAYS`].
+    pub cube_array_sample: Option<usize>,
+    /// Byte range `[from, to)` where half-wave operations are sufficient.
+    pub local_wave_body: Option<(usize, usize)>,
+    /// [`ROUNDED_POINT_SAMPLES`].
+    pub rounded_points: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -369,6 +414,12 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        cube_array_sample: CUBE_ARRAYS.iter().find(|e| e.0 == h && cube_arrays_on()).map(|e| e.1),
+        local_wave_body: LOCAL_WAVE_BODY
+            .iter()
+            .find(|e| e.0 == h && super::host_uses_wave32() && local_wave_body_on())
+            .map(|e| (e.1, e.2)),
+        rounded_points: ROUNDED_POINT_SAMPLES.contains(&h) && rounded_point_samples_on(),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
@@ -388,6 +439,9 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             bounded_scalar_reads: false,
+            cube_array_sample: None,
+            local_wave_body: None,
+            rounded_points: false,
             uint_buffer: None,
         }) };
 }
@@ -623,7 +677,7 @@ fn rules_digest_with_scoped(
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, uint_buffer,
+            bounded_scalar_reads, cube_array_sample, local_wave_body, rounded_points, uint_buffer,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -645,6 +699,18 @@ fn rules_digest_with_scoped(
         }
         if bounded_scalar_reads {
             f.u64(9);
+        }
+        if let Some(offset) = cube_array_sample {
+            f.u64(13);
+            f.usize(offset);
+        }
+        if let Some((from, to)) = local_wave_body {
+            f.u64(14);
+            f.usize(from);
+            f.usize(to);
+        }
+        if rounded_points {
+            f.u64(15);
         }
         any = true;
     }

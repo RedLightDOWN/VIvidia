@@ -382,6 +382,47 @@ fn sleep_enabled() -> bool {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlSleep {
+    Auto,
+    Always,
+    Off,
+}
+
+fn parse_sl_sleep(value: &str) -> SlSleep {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => SlSleep::Auto,
+        "1" | "on" | "true" | "always" => SlSleep::Always,
+        "0" | "off" | "false" | "never" => SlSleep::Off,
+        _ => {
+            tracing::warn!(value, "Invalid VICTORY_SL_REFLEX_SLEEP, using auto");
+            SlSleep::Auto
+        }
+    }
+}
+
+fn sl_sleep_now() -> bool {
+    static POLICY: OnceLock<SlSleep> = OnceLock::new();
+    let policy = *POLICY.get_or_init(|| {
+        let policy = parse_sl_sleep(&std::env::var("VICTORY_SL_REFLEX_SLEEP").unwrap_or_default());
+        match policy {
+            SlSleep::Auto => {}
+            SlSleep::Always => tracing::info!(
+                "VICTORY_SL_REFLEX_SLEEP=1 forces slReflexSleep even while an unlocked DLSS Frame Generation stack is active"
+            ),
+            SlSleep::Off => tracing::info!(
+                "VICTORY_SL_REFLEX_SLEEP=0 disables slReflexSleep through Streamline, keeping frame markers"
+            ),
+        }
+        policy
+    });
+    match policy {
+        SlSleep::Auto => !(matches!(crate::dlssfg::running(), Some(crate::dlssfg::Generator::Dlss)) && crate::slfg::live()),
+        SlSleep::Always => true,
+        SlSleep::Off => false,
+    }
+}
+
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
@@ -389,17 +430,22 @@ pub fn tick_begin() {
     let frame = number();
     if sleep_enabled() {
         let _zone = victory_tracy::zone!("Reflex: the driver's sleep before the game tick");
-        let before = Instant::now();
-        let refused = if api.streamline {
-            crate::slfg::reflex_sleep(frame) != 0
+        if api.streamline {
+            if sl_sleep_now() {
+                let before = Instant::now();
+                if crate::slfg::reflex_sleep(frame) != 0 {
+                    REFUSED.fetch_add(1, Relaxed);
+                }
+                slept(before.elapsed().as_micros() as u64);
+            }
         } else {
+            let before = Instant::now();
             // SAFETY: the host device.
-            unsafe { (api.sleep)(api.device as *mut c_void) != 0 }
-        };
-        if refused {
-            REFUSED.fetch_add(1, Relaxed);
+            if unsafe { (api.sleep)(api.device as *mut c_void) != 0 } {
+                REFUSED.fetch_add(1, Relaxed);
+            }
+            slept(before.elapsed().as_micros() as u64);
         }
-        slept(before.elapsed().as_micros() as u64);
     }
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
@@ -467,13 +513,26 @@ pub(crate) fn submit_begin() {
     mark(api, frame, Kind::SubmitStart);
 }
 
+static SUBMIT_ENDED: AtomicU64 = AtomicU64::new(0);
+
+/// Ends RenderSubmit before a blocking flip-pacing wait so CPU sleep is not counted as GPU submission time.
+pub(crate) fn submit_end_before_pace() {
+    let Some(api) = api() else { return };
+    let Some((frame, _)) = submitting().current else { return };
+    if frame != 0 && SUBMIT_ENDED.swap(frame, Relaxed) != frame {
+        mark(api, frame, Kind::SubmitEnd);
+    }
+}
+
 /// The title presents: the frame its submission ends and its present
 /// begins with, for [`present_end`]; 0 without the mode.
 pub(crate) fn present_begin() -> u64 {
     let Some(api) = api() else { return 0 };
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
-    mark(api, frame, Kind::SubmitEnd);
+    if SUBMIT_ENDED.swap(0, Relaxed) != frame {
+        mark(api, frame, Kind::SubmitEnd);
+    }
     mark(api, frame, Kind::PresentStart);
     PRESENTING.store(frame, Relaxed);
     frame

@@ -274,6 +274,47 @@ enum Why {
     NoHeap,
 }
 
+#[derive(Clone, Debug)]
+struct AliasPolicy {
+    own: Vec<i32>,
+    whole: Vec<i32>,
+    min: f64,
+    automatic: bool,
+}
+
+impl AliasPolicy {
+    fn new(own: Option<&str>, whole: Option<&str>, min: Option<&str>) -> Self {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
+        let formats = |text: &str| {
+            text.split(|c: char| c == ',' || c.is_whitespace())
+                .filter_map(|v| v.parse::<i32>().ok())
+                .collect()
+        };
+        Self {
+            // Keep R11G11B10_FLOAT scene color separate by default to prevent cyan/blue aliasing artifacts.
+            own: own.map_or_else(|| vec![DXGI_FORMAT_R11G11B10_FLOAT.0], formats),
+            whole: whole.map_or_else(Vec::new, formats),
+            min: min
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0),
+            automatic: own.is_none(),
+        }
+    }
+
+    fn current() -> &'static Self {
+        static POLICY: std::sync::LazyLock<AliasPolicy> = std::sync::LazyLock::new(|| {
+            AliasPolicy::new(
+                std::env::var("VICTORY_ALIAS_OWN").ok().as_deref(),
+                std::env::var("VICTORY_ALIAS_WHOLE").ok().as_deref(),
+                std::env::var("VICTORY_ALIAS_SHARE_MIN").ok().as_deref(),
+            )
+        });
+        &POLICY
+    }
+}
+
 /// Which heap a resource of `desc` goes in on a host whose heaps hold one
 /// kind: targets, other textures, buffers.
 fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
@@ -289,6 +330,32 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
+    let policy = AliasPolicy::current();
+    match try_layout(members, range, placement, policy) {
+        Err(Why::NoHeap)
+            if policy.automatic
+                && members
+                    .range(range.0..range.1)
+                    .any(|(_, m)| m.end <= range.1 && policy.own.contains(&m.desc.Format.0)) =>
+        {
+            tracing::warn!("alias pool: retrying without automatic R11G11B10 isolation");
+            let fallback = AliasPolicy {
+                own: Vec::new(),
+                automatic: false,
+                ..policy.clone()
+            };
+            try_layout(members, range, placement, &fallback)
+        }
+        result => result,
+    }
+}
+
+fn try_layout(
+    members: &BTreeMap<usize, Member>,
+    range: (usize, usize),
+    placement: u64,
+    policy: &AliasPolicy,
+) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
     // (The pages come in address order.)
@@ -361,11 +428,42 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             spans,
         });
     }
+    let own_fmt: Vec<bool> = ones.iter().map(|o| policy.own.contains(&o.desc.Format.0)).collect();
+    let whole_fmt: Vec<bool> = ones.iter().map(|o| policy.whole.contains(&o.desc.Format.0)).collect();
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
     for there in by_page.values() {
         for &i in there {
+            if own_fmt[i] {
+                continue;
+            }
             for &j in there {
-                shares[i][j] = i != j;
+                shares[i][j] = i != j && !own_fmt[j];
+            }
+        }
+    }
+    if policy.min > 0.0 || !policy.whole.is_empty() {
+        for i in 0..ones.len() {
+            for j in i + 1..ones.len() {
+                if !shares[i][j] {
+                    continue;
+                }
+                let min = if whole_fmt[i] || whole_fmt[j] { 1.0 } else { policy.min };
+                let smaller = ones[i].bytes.min(ones[j].bytes).max(1) as f64;
+                let shared = ones[i]
+                    .spans
+                    .iter()
+                    .filter_map(|&(page, lo, hi)| {
+                        ones[j]
+                            .spans
+                            .iter()
+                            .find(|&&(p, _, _)| p == page)
+                            .map(|&(_, blo, bhi)| hi.min(bhi).saturating_sub(lo.max(blo)) as u64)
+                    })
+                    .sum::<u64>() as f64;
+                if shared / smaller < min {
+                    shares[i][j] = false;
+                    shares[j][i] = false;
+                }
             }
         }
     }

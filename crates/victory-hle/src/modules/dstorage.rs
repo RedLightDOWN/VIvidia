@@ -1146,10 +1146,18 @@ extern "system" fn submit(this: QueueRef) {
         return;
     };
     let mut lanes = scheduler.lock();
+    let has_reads = lanes
+        .lanes
+        .get(&id)
+        .is_some_and(|l| l.unsubmitted.iter().any(|c| matches!(c, Command::Read(..))));
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
     lanes.submit(id);
-    scheduler.work.notify_all();
+    let any_queued = has_reads || lanes.lanes.values().any(|l| !l.reads.is_empty());
+    drop(lanes);
+    if any_queued {
+        scheduler.work.notify_all();
+    }
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1426,6 +1434,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let reader = state.reader();
     let file = reader.as_ref().unwrap_or(&state.file);
     let mut done = 0;
+    let mut retried_resources = false;
     let read = loop {
         if done == out.len() {
             break Ok(());
@@ -1433,6 +1442,14 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         match file.seek_read(&mut out[done..], request.offset + done as u64) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
+            Err(error)
+                if !retried_resources
+                    && error.raw_os_error()
+                        == Some(windows_sys::Win32::Foundation::ERROR_NO_SYSTEM_RESOURCES as i32) =>
+            {
+                retried_resources = true;
+                std::thread::yield_now();
+            }
             Err(error) => break Err(from_win32(&error)),
         }
     };

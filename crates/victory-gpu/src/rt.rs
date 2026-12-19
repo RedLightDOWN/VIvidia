@@ -1305,7 +1305,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
 /// own bytes and not the 64 KiB a buffer of its own is placed on; one slab is one piece of a heap of
 /// `crate::heaps` (made and released without the kernel's allocation). Not measured: the sizes
 /// of the prebuilt structures alive (the report gives their bytes against the slabs').
-const SLAB: u64 = 4 << 20;
+const SLAB: u64 = 2 << 20;
 
 /// A structure over this many bytes has a slab of its own, of its size: one over half a slab
 /// would leave the rest of it to smaller ones only (as `crate::pieces` gives a piece over half
@@ -2055,8 +2055,9 @@ static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 // ---- the hooks ----
 
 /// Reads a `T` of title memory.
+#[inline]
 fn read<T: Copy + Default>(at: u64) -> Option<T> {
-    if at == 0 {
+    if at < 0x1_0000 {
         return None;
     }
     if let Some(v) = opt::windowed(at) {
@@ -2065,6 +2066,11 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes.
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
+    if crate::perf_flags::rt_fast_read()
+        && crate::safecopy::copy_known(at as *const u8, bytes.as_mut_ptr(), bytes.len())
+    {
+        return Some(v);
+    }
     crate::host::read_into(at as *const u8, bytes).then_some(v)
 }
 
@@ -4156,11 +4162,22 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint4 d1 = src.Load4(at + 16u);
     uint4 d2 = src.Load4(at + 32u);
     uint4 d3 = src.Load4(at + 48u);
+    float4 f0 = asfloat(d0);
+    float4 f1 = asfloat(d1);
+    float4 f2 = asfloat(d2);
+    bool valid_xform = all(isfinite(f0)) && all(isfinite(f1)) && all(isfinite(f2))
+        && any(f0.xyz != 0.0f) && any(f1.xyz != 0.0f) && any(f2.xyz != 0.0f);
     // Of the flags byte only the four D3D12 instance flags: the title's can hold 0xC0.
     d3.y &= 0x0FFFFFFFu;
     uint2 blas = d3.zw;
     uint copy = 4294967295u;
-    if (blas.x != 0u || blas.y != 0u) {
+    if (!valid_xform) {
+        d0 = uint4(0x3f800000u, 0u, 0u, 0u);
+        d1 = uint4(0u, 0x3f800000u, 0u, 0u);
+        d2 = uint4(0u, 0u, 0x3f800000u, 0u);
+        d3.x &= 0x00FFFFFFu;
+        d3.zw = uint2(0u, 0u);
+    } else if (blas.x != 0u || blas.y != 0u) {
         uint lo = 0u;
         uint hi = entries;
         while (lo < hi) {

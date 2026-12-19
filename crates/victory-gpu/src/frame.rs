@@ -10,7 +10,7 @@
 //! the clock to presentation if a title paces by them.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -123,17 +123,45 @@ fn last(kind: u32) -> &'static AtomicU64 {
     &LAST[(kind as usize).min(LAST.len() - 1)]
 }
 
+fn parse_flip_rebase(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        let v = v.trim();
+        v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no")
+    })
+}
+
+fn flip_rebase() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| parse_flip_rebase(std::env::var("VICTORY_FLIP_REBASE").ok().as_deref()))
+}
+
+fn parse_catch_up(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+fn catch_up() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = parse_catch_up(std::env::var("VICTORY_FRAME_CATCH_UP").ok().as_deref());
+        if enabled {
+            tracing::info!("frame pacing: VICTORY_FRAME_CATCH_UP=1, short waits can take the latest missed tick");
+        }
+        enabled
+    })
+}
+
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
 /// let the next one end on the same tick), and how long until it.
-fn next_tick(kind: u32) -> (u64, Duration, Duration) {
+fn next_tick(kind: u32) -> (u64, Duration, Duration, Instant) {
+    let now = Instant::now();
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
+        start: now,
         interval: SIXTIETH,
         first: 0,
     });
-    let elapsed = c.start.elapsed().as_nanos();
+    let elapsed = now.saturating_duration_since(c.start).as_nanos();
     let interval = c.interval;
     let interval_ns = interval.as_nanos().max(1);
     let tick =
@@ -143,6 +171,7 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
         tick,
         Duration::from_nanos(at.saturating_sub(elapsed) as u64),
         interval,
+        now,
     )
 }
 /// Device method: blocks until the next tick (or the time-out); an origin
@@ -160,24 +189,30 @@ pub(crate) extern "system" fn wait(
     victory_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait, interval) = next_tick(kind);
+    let (mut tick, mut wait, interval, now) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
+    let poll = limit < interval;
     // A poll: its time is up before the clock's next tick can come.
-    let _timed = crate::framewaits::call(if limit < interval {
+    let _timed = crate::framewaits::call(if poll {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
     });
-    // A blocking wait for an event that has happened since the last wait
-    // for it ended (a frame took longer than a tick) ends at once, on the
-    // tick that passed: sleeping on to the next one cost 17 ms of every
-    // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
-    // time-out shorter than a tick) answer as before.
-    if limit >= wait && tick > last(kind).load(Ordering::Relaxed) + 1 {
+    if tick > last(kind).load(Ordering::Relaxed) + 1 && (catch_up() || limit >= wait) {
         tick -= 1;
         wait = Duration::ZERO;
+        if flip_rebase() && !poll {
+            let mut clock = clock();
+            if let Some(c) = clock.as_mut() {
+                c.start = now;
+                c.first = tick;
+            }
+        }
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
+    if !origin && !poll && !wait.is_zero() {
+        crate::reflex::submit_end_before_pace();
+    }
     let hr = if wait > limit {
         sleep_then_spin(limit);
         TIMEOUT

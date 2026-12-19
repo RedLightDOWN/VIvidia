@@ -67,6 +67,12 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn rt_fast_read() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "VICTORY_RT_FAST_READ", "RT VEH-protected fast memory read")
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
