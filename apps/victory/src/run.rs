@@ -149,30 +149,52 @@ pub fn run(
     //   VICTORY_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   VICTORY_PROMPTS=xbox: keep stock Xbox prompts
     {
-        let style = match prompts_asked(std::env::var_os("VICTORY_PROMPTS").as_deref()) {
-            PromptsAsked::Auto => auto_prompt_style(),
-            PromptsAsked::Xbox => None,
-            PromptsAsked::Forced(style) => Some(style),
-        };
-        if let Some(style) = style {
-            let label = match style {
-                victory_game::prompts::Style::PlayStation => "PlayStation symbols",
-                victory_game::prompts::Style::KeyCaps => "Keyboard key caps",
-            };
-            
-            if style == victory_game::prompts::Style::KeyCaps
-                && victory_hle::modules::gameinput::mouse::mnk_enabled()
-            {
-                victory_game::prompts::use_bound_keys(
-                    victory_hle::modules::gameinput::mouse::bound_keys(),
-                );
-            }
-            
-            if let Some(b) = build {
-                match unsafe { victory_game::prompts::hook::install(&image, b.key_prompts, style) } {
-                    Ok(()) => println!("prompts        {label}: hook placed"),
-                    Err(refused) => println!("prompts        {label}: {refused}"),
+        use victory_game::prompts::Style;
+        let asked = prompts_asked(std::env::var_os("VICTORY_PROMPTS").as_deref());
+        if victory_hle::modules::gameinput::mouse::mnk_enabled() {
+            victory_game::prompts::use_bound_keys(
+                victory_hle::modules::gameinput::mouse::bound_keys(),
+            );
+        }
+        if let Some(b) = build {
+            match asked {
+                PromptsAsked::Auto => {
+                    let at_start = auto_prompt_style();
+                    let pick: victory_game::prompts::hook::Pick = Box::new(move || {
+                        use victory_hle::modules::gameinput::LastInput;
+                        match victory_hle::modules::gameinput::last_input() {
+                            None => at_start,
+                            Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
+                            Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
+                            Some(LastInput::Pad) => None,
+                        }
+                    });
+                    match unsafe {
+                        victory_game::prompts::hook::install(
+                            &image,
+                            b.key_prompts,
+                            vec![Style::KeyCaps, Style::PlayStation],
+                            pick,
+                        )
+                    } {
+                        Ok(()) => println!("prompts        live auto (KBM / PlayStation / Xbox): hook placed"),
+                        Err(refused) => println!("prompts        live auto: {refused}"),
+                    }
                 }
+                PromptsAsked::Forced(style) => {
+                    let label = match style {
+                        Style::PlayStation => "PlayStation symbols",
+                        Style::KeyCaps => "Keyboard key caps",
+                    };
+                    let pick: victory_game::prompts::hook::Pick = Box::new(move || Some(style));
+                    match unsafe {
+                        victory_game::prompts::hook::install(&image, b.key_prompts, vec![style], pick)
+                    } {
+                        Ok(()) => println!("prompts        {label}: hook placed"),
+                        Err(refused) => println!("prompts        {label}: {refused}"),
+                    }
+                }
+                PromptsAsked::Xbox => {}
             }
         }
         victory_hle::modules::gameinput::install_dualsense_triggers();

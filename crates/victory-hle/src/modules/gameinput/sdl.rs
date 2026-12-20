@@ -219,6 +219,7 @@ struct Snapshot {
     down: u32,
     /// The changes of the slot's state the thread has seen.
     changes: u32,
+    is_sony: bool,
 }
 
 /// Between the thread and the source.
@@ -241,6 +242,13 @@ impl Source for Sdl {
             self.packets.gone(slot);
             return None;
         };
+        if pad.state.pressed() {
+            super::note_input(if pad.is_sony {
+                super::LastInput::PlayStationPad
+            } else {
+                super::LastInput::Pad
+            });
+        }
         self.packets.read(slot, pad.changes, pad.down, &pad.state);
         Some(pad.state)
     }
@@ -521,6 +529,7 @@ impl Thread<'_> {
                 state: raw.state(),
                 down: raw.down(),
                 changes: self.changes[slot],
+                is_sony: sony.is_some(),
             });
             plug_changed = true;
         }
@@ -545,6 +554,7 @@ impl Thread<'_> {
                     state: raw.state(),
                     down: raw.down(),
                     changes: self.changes[slot],
+                    is_sony: pad.sony.is_some(),
                 });
             }
         }

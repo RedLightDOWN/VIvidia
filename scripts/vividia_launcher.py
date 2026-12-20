@@ -429,6 +429,15 @@ I18N = {
         ),
         "vram_guard_badge": "中端显存保护已开启",
         "vram_guard_ok": "我知道了",
+        "fps120_badge": "帧率上限提示",
+        "fps120_title": "120 FPS 上限可能导致帧数低谷",
+        "fps120_msg": (
+            "选择 120 FPS 上限在部分场景下可能会引发帧率低谷或超帧同步瞬卡。\n\n"
+            "通常更推荐使用 60 FPS 上限（开启 2× 超帧即可稳定输出 120 FPS）；"
+            "不过您仍可按自己的需要保留 120 FPS 上限。"
+        ),
+        "fps120_use60": "改用 60 FPS（推荐）",
+        "fps120_keep120": "仍使用 120 FPS",
         "info_zip_title": "日志打包",
         "dlg_wp": "选择本地壁纸",
         "dlg_victory": "选择 victory.exe",
@@ -444,7 +453,7 @@ I18N = {
         "console_opts": ["Xbox Series X（高画质）", "Xbox Series S（低显存）"],
         "res_opts": ["2560 × 1440 (1440p)", "1080p 渲染升频 1440p", "3840 × 2160 (4K)"],
         "disp_opts": ["无边框全屏（推荐，防缩放）", "独占全屏", "窗口模式"],
-        "fps_opts": ["60 FPS（推荐）", "40 FPS", "30 FPS（原版）", "120 FPS", "无上限 (1000)"],
+        "fps_opts": ["60 FPS（推荐）", "40 FPS", "30 FPS（原版）", "120 FPS"],
         "dlss_opts": ["平衡 Balanced（推荐）", "质量 Quality（高画质）", "性能 Performance（高帧）", "DLAA 原生抗锯齿"],
         "fg_opts": ["2x 超帧（推荐）", "3x 超帧", "4x 超帧", "5x 超帧", "6x 超帧（需支持 MVFG）", "关闭超帧"],
         "fg_type_opts": ["自动（RTX 40/50 用 DLSS）", "NVIDIA DLSS 帧生成", "AMD FSR 3 帧生成"],
@@ -516,6 +525,15 @@ I18N = {
         ),
         "vram_guard_badge": "Mid-Range VRAM Guard",
         "vram_guard_ok": "Got it",
+        "fps120_badge": "Frame Rate Cap Notice",
+        "fps120_title": "120 FPS Cap May Cause Frame-Time Dips",
+        "fps120_msg": (
+            "Selecting a 120 FPS cap can cause frame-time dips or Frame Generation pacing stalls in some scenes.\n\n"
+            "A 60 FPS cap is recommended (outputs a smooth 120 FPS with 2x Frame Gen), "
+            "though you can still keep 120 FPS if you prefer."
+        ),
+        "fps120_use60": "Switch to 60 FPS (Recommended)",
+        "fps120_keep120": "Keep 120 FPS",
         "disc_title": "VIvidia Important Disclaimer",
         "disc_hint": "Please scroll through and read all terms below before continuing.",
         "disc_progress": "Read {pct}%",
@@ -559,7 +577,7 @@ I18N = {
         "console_opts": ["Xbox Series X (High Quality)", "Xbox Series S (Low VRAM)"],
         "res_opts": ["2560 × 1440 (1440p)", "1080p Upscaled to 1440p", "3840 × 2160 (4K)"],
         "disp_opts": ["Borderless Fullscreen (Recommended)", "Exclusive Fullscreen", "Windowed"],
-        "fps_opts": ["60 FPS (Recommended)", "40 FPS", "30 FPS (Stock)", "120 FPS", "Uncapped (1000)"],
+        "fps_opts": ["60 FPS (Recommended)", "40 FPS", "30 FPS (Stock)", "120 FPS"],
         "dlss_opts": ["Balanced (Recommended)", "Quality (Sharper)", "Performance (Faster)", "DLAA (Native AA)"],
         "fg_opts": ["2x FG (Recommended)", "3x FG", "4x FG", "5x FG", "6x FG (MVFG)", "Off"],
         "fg_type_opts": ["Auto (DLSS on RTX 40/50)", "NVIDIA DLSS Frame Gen", "AMD FSR 3 Frame Gen"],
@@ -600,7 +618,7 @@ PRESETS = [
 CONSOLE_MAP = [("Xbox Series X", "series-x"), ("Xbox Series S", "series-s")]
 RES_MAP = [("1440p", "1440"), ("1080→1440p", "1080to1440"), ("4K", "4k")]
 DISP_MAP = [("borderless", "borderless"), ("fullscreen", "fullscreen"), ("windowed", "windowed")]
-FPS_MAP = [("60", "60"), ("40", "40"), ("30", "30"), ("120", "120"), ("1000", "1000")]
+FPS_MAP = [("60", "60"), ("40", "40"), ("30", "30"), ("120", "120")]
 DLSS_MAP = [("balanced", "balanced"), ("quality", "quality"), ("performance", "performance"), ("dlaa", "dlaa")]
 FG_MAP = [("2", "2"), ("3", "3"), ("4", "4"), ("5", "5"), ("6", "6"), ("off", "off")]
 FG_TYPE_MAP = [("auto", "auto"), ("dlss", "dlss"), ("fsr", "fsr")]
@@ -1782,6 +1800,9 @@ class LauncherApp(tk.Tk):
         self._vram_notice_active = False
         self._vram_notice_panel: FrostedPanel | None = None
         self._vram_notice_shown = False
+        self._fps120_notice_active = False
+        self._fps120_notice_panel: FrostedPanel | None = None
+        self._prev_fps_val = str(self.cfg.get("fps", "60"))
         self._open_dropdown: GlassDropdown | None = None
         self._toast_photo: ImageTk.PhotoImage | None = None
         self._toast_item: int | None = None
@@ -3307,6 +3328,8 @@ class LauncherApp(tk.Tk):
             all_panels.append(self._disclaimer_panel)
         if self._vram_notice_panel is not None:
             all_panels.append(self._vram_notice_panel)
+        if self._fps120_notice_panel is not None:
+            all_panels.append(self._fps120_notice_panel)
         for p in all_panels:
             p.place_forget()
 
@@ -3326,6 +3349,13 @@ class LauncherApp(tk.Tk):
             self._vram_notice_panel.place(**kw)
             kw["_slides"] = False
             self._active_places.append((self._vram_notice_panel, kw))
+        elif self._fps120_notice_active and self._fps120_notice_panel is not None:
+            pw = min(620, max(480, w - 120))
+            ph = self._fps120_notice_panel._layout_fn(pw, h) if self._fps120_notice_panel._layout_fn else 250
+            kw = {"in_": self.canvas, "relx": 0.5, "rely": 0.5, "y": 20, "anchor": "center", "width": pw, "height": ph}
+            self._fps120_notice_panel.place(**kw)
+            kw["_slides"] = False
+            self._active_places.append((self._fps120_notice_panel, kw))
         elif self.current_tab == "home":
             lw, lh = self._home_left_size
             rw, rh = self._home_right_size
@@ -3676,6 +3706,147 @@ class LauncherApp(tk.Tk):
             self._vram_notice_panel = None
         self._render_background(relayout=True)
 
+    def _show_fps120_notice(self) -> None:
+        self._close_open_dropdown()
+        t = self.theme
+        if self._fps120_notice_panel is not None:
+            try:
+                self._fps120_notice_panel.destroy()
+            except Exception:
+                pass
+            self._fps120_notice_panel = None
+
+        self._fps120_notice_active = True
+        panel = FrostedPanel(self.canvas, border_color=t["accent"], bg=SURFACE_BG, padx=24, pady=20)
+        self._fps120_notice_panel = panel
+
+        badge_id = panel.create_text(
+            24,
+            24,
+            text=self._t("fps120_badge").upper(),
+            fill=t["accent"],
+            font=("Microsoft YaHei UI", 8, "bold"),
+            anchor="w",
+        )
+        title_id = panel.create_text(
+            24,
+            48,
+            text=self._t("fps120_title"),
+            fill="#FFFFFF",
+            font=("Microsoft YaHei UI", 13, "bold"),
+            anchor="w",
+        )
+        lang_sw = PillButton(
+            panel,
+            text=self._t("lang_btn"),
+            command=self._switch_fps120_notice_lang,
+            bg=SURFACE_BTN,
+            fg="#FFFFFF",
+            border=BORDER_SUBTLE,
+            font=("Microsoft YaHei UI", 9, "bold"),
+            radius=0,
+            padx=10,
+            pady=4,
+            surface=SURFACE_BG,
+        )
+        SmoothHoverMixin.attach(lang_sw, lambda: SURFACE_BTN, lambda: SURFACE_BTN_HOVER)
+        lsw, lsh = lang_sw.winfo_reqwidth(), lang_sw.winfo_reqheight()
+        lang_win = panel.create_window(520, 16, window=lang_sw, width=lsw, height=lsh, anchor="nw")
+
+        body_id = panel.create_text(
+            24,
+            78,
+            text=self._t("fps120_msg"),
+            fill="#CBD5E1",
+            font=("Microsoft YaHei UI", 9),
+            anchor="nw",
+            width=540,
+        )
+        use60_btn = PillButton(
+            panel,
+            text=self._t("fps120_use60"),
+            command=self._fps120_choose_60,
+            bg=t["accent"],
+            fg=t["accent_fg"],
+            border="",
+            font=("Microsoft YaHei UI", 9, "bold"),
+            padx=18,
+            pady=8,
+            radius=0,
+            surface=SURFACE_BG,
+        )
+        SmoothHoverMixin.attach(use60_btn, lambda: t["accent"], lambda: t["accent_hover"])
+        u6w, u6h = use60_btn.winfo_reqwidth(), use60_btn.winfo_reqheight()
+        use60_win = panel.create_window(220, 200, window=use60_btn, width=u6w, height=u6h, anchor="nw")
+
+        keep120_btn = PillButton(
+            panel,
+            text=self._t("fps120_keep120"),
+            command=self._dismiss_fps120_notice,
+            bg=SURFACE_BTN,
+            fg="#FFFFFF",
+            border=BORDER_SUBTLE,
+            font=("Microsoft YaHei UI", 9, "bold"),
+            padx=18,
+            pady=8,
+            radius=0,
+            surface=SURFACE_BG,
+        )
+        SmoothHoverMixin.attach(keep120_btn, lambda: SURFACE_BTN, lambda: SURFACE_BTN_HOVER)
+        k12w, k12h = keep120_btn.winfo_reqwidth(), keep120_btn.winfo_reqheight()
+        keep120_win = panel.create_window(420, 200, window=keep120_btn, width=k12w, height=k12h, anchor="nw")
+
+        def layout_fps120(pw: int, _avail_h: int = 720) -> int:
+            px = 24
+            inner_w = pw - 48
+            panel.clear_backdrops()
+            panel.coords(badge_id, px, 24)
+            panel.coords(title_id, px, 48)
+            lx = px + inner_w - lsw
+            panel.coords(lang_win, lx, 16)
+            panel.itemconfigure(lang_win, width=lsw, height=lsh)
+            panel.register_backdrop(lang_sw, lx, 16, lsw, lsh)
+            panel.coords(body_id, px, 78)
+            panel.itemconfigure(body_id, width=inner_w)
+            bbox = panel.bbox(body_id)
+            body_bottom = bbox[3] if bbox else 172
+            by = body_bottom + 22
+            kx = px + inner_w - k12w
+            ux = kx - 12 - u6w
+            panel.coords(use60_win, ux, by)
+            panel.itemconfigure(use60_win, width=u6w, height=u6h)
+            panel.register_backdrop(use60_btn, ux, by, u6w, u6h)
+            panel.coords(keep120_win, kx, by)
+            panel.itemconfigure(keep120_win, width=k12w, height=k12h)
+            panel.register_backdrop(keep120_btn, kx, by, k12w, k12h)
+            return by + max(u6h, k12h) + 22
+
+        panel.set_layout_fn(layout_fps120)
+        self._render_background(relayout=True)
+
+    def _switch_fps120_notice_lang(self) -> None:
+        self._toggle_language()
+        if self._fps120_notice_active:
+            self._show_fps120_notice()
+
+    def _fps120_choose_60(self) -> None:
+        self.cfg["fps"] = "60"
+        self._prev_fps_val = "60"
+        self._sync_from_cfg()
+        self._refresh_preset_buttons()
+        self._save_config(silent=True)
+        self._dismiss_fps120_notice()
+
+    def _dismiss_fps120_notice(self) -> None:
+        self._fps120_notice_active = False
+        if self._fps120_notice_panel is not None:
+            try:
+                self._fps120_notice_panel.destroy()
+            except Exception:
+                pass
+            self._fps120_notice_panel = None
+        self._render_background(relayout=True)
+
     def _toggle_language(self) -> None:
         self._close_open_dropdown()
         self._collect_to_cfg()
@@ -3938,7 +4109,12 @@ class LauncherApp(tk.Tk):
         self.console_var.set(self._map_opt_label("console_opts", CONSOLE_MAP, self.cfg.get("console", "series-x")))
         self.res_var.set(self._map_opt_label("res_opts", RES_MAP, self.cfg.get("resolution", "1440")))
         self.disp_var.set(self._map_opt_label("disp_opts", DISP_MAP, self.cfg.get("display_mode", "borderless")))
-        self.fps_var.set(self._map_opt_label("fps_opts", FPS_MAP, str(self.cfg.get("fps", "60"))))
+        fps_val = str(self.cfg.get("fps", "60"))
+        if fps_val == "1000":
+            fps_val = "60"
+            self.cfg["fps"] = "60"
+        self._prev_fps_val = fps_val
+        self.fps_var.set(self._map_opt_label("fps_opts", FPS_MAP, fps_val))
         dlss_val = self.cfg.get("dlss", "balanced")
         if dlss_val == "off":
             dlss_val = "dlaa"
@@ -3998,9 +4174,14 @@ class LauncherApp(tk.Tk):
             self._field_dropdowns["fg_backend"].set_state("normal" if dlss_fg else "disabled")
 
     def _on_manual_change(self) -> None:
+        prev_fps = getattr(self, "_prev_fps_val", str(self.cfg.get("fps", "60")))
         self._collect_to_cfg()
+        new_fps = str(self.cfg.get("fps", "60"))
+        self._prev_fps_val = new_fps
         self._refresh_preset_buttons()
         self._refresh_preview()
+        if new_fps == "120" and prev_fps != "120":
+            self._show_fps120_notice()
 
     def _apply_preset(self, name: str) -> None:
         for pname, preset in PRESETS:

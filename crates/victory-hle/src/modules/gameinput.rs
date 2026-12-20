@@ -40,6 +40,47 @@ pub fn playstation_pad_present() -> bool {
     playstation::present()
 }
 
+/// The kind of device the player used last, for live auto-switching prompts (`VICTORY_PROMPTS=auto`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastInput {
+    /// A key, a mouse button/wheel, or deliberate mouse movement.
+    KeyboardMouse,
+    /// An Xbox / generic host pad read through XInput or SDL.
+    Pad,
+    /// A DualSense / DualSense Edge / DualShock 4 read over native HID or SDL.
+    PlayStationPad,
+}
+
+static LAST_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+impl LastInput {
+    const fn code(self) -> u8 {
+        match self {
+            Self::KeyboardMouse => 1,
+            Self::Pad => 2,
+            Self::PlayStationPad => 3,
+        }
+    }
+
+    const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::KeyboardMouse),
+            2 => Some(Self::Pad),
+            3 => Some(Self::PlayStationPad),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn note_input(input: LastInput) {
+    LAST_INPUT.store(input.code(), Ordering::Relaxed);
+}
+
+/// The kind of device the player used last; `None` until any input is seen.
+pub fn last_input() -> Option<LastInput> {
+    LastInput::from_code(LAST_INPUT.load(Ordering::Relaxed))
+}
+
 /// Whether PlayStation capacitive touchpad world-map navigation should keep
 /// the `mapmouse` camera hooks installed even under `VICTORY_CONTROLS=pad`.
 pub(crate) fn playstation_touchpad_map_enabled() -> bool {
@@ -1010,6 +1051,7 @@ impl State {
             keys.clear();
         }
         let any_pad = pads.iter().any(Option::is_some);
+        let any_pad_pressed = pads.iter().flatten().any(PadState::pressed);
         let mapped = !blocked && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
             // Relative mouse packets received during the other device's turn
@@ -1017,6 +1059,9 @@ impl State {
             mouse::discard_motion();
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        if !blocked && !any_pad_pressed && (!keys.is_empty() || typed.pressed()) {
+            note_input(LastInput::KeyboardMouse);
+        }
         let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
@@ -1811,6 +1856,9 @@ mod host {
                         | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
                         | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
                     let pad = convert(&state.Gamepad);
+                    if pad.pressed() {
+                        note_input(LastInput::Pad);
+                    }
                     self.packets.read(slot, state.dwPacketNumber, down, &pad);
                     return Some(pad);
                 }
@@ -1823,6 +1871,9 @@ mod host {
                 .count();
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
                 ps_slot(slot, ps_id);
+                if ps_pad.pressed() {
+                    note_input(LastInput::PlayStationPad);
+                }
                 ACTIVITY.observe(slot, &ps_pad, now());
                 return Some(ps_pad);
             }
