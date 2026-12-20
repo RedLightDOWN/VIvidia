@@ -3432,6 +3432,7 @@ class LauncherApp(tk.Tk):
             self._disclaimer_panel = None
 
         self._disclaimer_active = True
+        self._disclaimer_required = required
         panel = FrostedPanel(self.canvas, border_color=BORDER_SUBTLE, bg=SURFACE_BG, padx=22, pady=18)
         self._disclaimer_panel = panel
 
@@ -3826,8 +3827,6 @@ class LauncherApp(tk.Tk):
 
     def _switch_fps120_notice_lang(self) -> None:
         self._toggle_language()
-        if self._fps120_notice_active:
-            self._show_fps120_notice()
 
     def _fps120_choose_60(self) -> None:
         self.cfg["fps"] = "60"
@@ -3881,6 +3880,12 @@ class LauncherApp(tk.Tk):
             self._populate_wallpaper_grid()
             self._wp_grid_populated = True
         self._refresh_hw_label()
+        if getattr(self, "_vram_notice_active", False):
+            self._show_vram_notice()
+        if getattr(self, "_fps120_notice_active", False):
+            self._show_fps120_notice()
+        if getattr(self, "_disclaimer_active", False):
+            self._show_disclaimer(required=getattr(self, "_disclaimer_required", True))
 
     def _show_tab(self, tab: str) -> None:
         if self._disclaimer_active or tab == self.current_tab:

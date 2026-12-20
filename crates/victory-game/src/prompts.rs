@@ -387,16 +387,14 @@ fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows
-/// the first of its keys that has a label; without, the stand-in pad's key.
-/// When KBM bindings are active and the right stick axes have no keyboard key
-/// (the mouse drives the right stick), right-stick prompts show `Mouse` / `M↑`
-/// instead of the controller `(R)` stick icon.
+/// The labels for `controls`: for each control, the label of its bound key,
+/// or of the first of its keys that has a label; without, the stand-in pad's key.
 fn labels_for(
     bound: Option<&[(PadControl, Vec<u8>)]>,
     controls: &[PadControl],
 ) -> Option<Vec<&'static str>> {
     if let Some(bound) = bound {
-        let direct: Option<Vec<&'static str>> = controls
+        return controls
             .iter()
             .map(|&control| {
                 bound
@@ -406,39 +404,11 @@ fn labels_for(
                     .find_map(|&key| key_label(key))
             })
             .collect();
-        if direct.is_some() {
-            return direct;
-        }
-        return right_stick_mouse_labels(controls);
     }
     controls
         .iter()
         .map(|&control| key_label(fallback_key(control)))
         .collect()
-}
-
-/// Mouse key-cap labels for unbound right-stick icons in KBM mode.
-fn right_stick_mouse_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    if controls.is_empty()
-        || !controls.iter().all(|c| {
-            matches!(
-                c,
-                PadControl::RightStickUp
-                    | PadControl::RightStickDown
-                    | PadControl::RightStickLeft
-                    | PadControl::RightStickRight
-            )
-        })
-    {
-        return None;
-    }
-    match controls {
-        [PadControl::RightStickUp] => Some(vec!["M\u{2191}"]),
-        [PadControl::RightStickDown] => Some(vec!["M\u{2193}"]),
-        [PadControl::RightStickLeft] => Some(vec!["M\u{2190}"]),
-        [PadControl::RightStickRight] => Some(vec!["M\u{2192}"]),
-        _ => Some(vec!["Mouse"]),
-    }
 }
 
 /// The key cap: a rounded square, clockwise.
@@ -1685,22 +1655,8 @@ mod tests {
         assert_eq!(labels_for(Some(&bound), &[PadControl::A]), Some(vec!["Shift"]));
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger]), Some(vec!["LMB"]));
         assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y]), Some(vec!["Space", "5"]));
-        // Not bound to keyboard keys (the right stick is the mouse): show Mouse key caps
-        // instead of leaving the controller (R) stick icon.
-        assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), Some(vec!["M\u{2191}"]));
-        assert_eq!(
-            labels_for(
-                Some(&bound),
-                &[
-                    PadControl::RightStickUp,
-                    PadControl::RightStickLeft,
-                    PadControl::RightStickDown,
-                    PadControl::RightStickRight,
-                ]
-            ),
-            Some(vec!["Mouse"])
-        );
-        // Unbound non-stick control still keeps its gamepad picture.
+        // Unbound controls keep their original gamepad pictures.
+        assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), None);
         assert_eq!(labels_for(Some(&bound), &[PadControl::View]), None);
         // Without bindings, the stand-in pad's keys.
         assert_eq!(labels_for(None, &[PadControl::A]), Some(vec!["\u{21B5}"]));
