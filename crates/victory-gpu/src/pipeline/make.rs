@@ -675,10 +675,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 }
                 BudgetedWait::Wait(budget) => {
                     wait_budgeted(p, frame, budget);
-                    if p.made.get().is_none() {
-                        // This pipeline has now lost a draw to the budget once;
-                        // the next ask waits in full (below), so an unknown
-                        // one-time draw can only be lost once, never forever.
+                    if p.made.get().is_none() && crate::viking_drop::over(Arc::as_ptr(p) as usize) {
+                        // This pipeline has exhausted its compile grace window;
+                        // the next ask waits in full, so an unknown one-time
+                        // draw can only be lost once, never forever.
                         p.dropped_once.store(true, Ordering::Relaxed);
                     }
                 }
@@ -759,11 +759,13 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let budget = parse_wait_budget(std::env::var("VICTORY_PIPELINE_WAIT_MS").ok().as_deref());
+        let budget = parse_wait_budget(
+            crate::viking_drop::budget(std::env::var("VICTORY_PIPELINE_WAIT_MS").ok()).as_deref(),
+        );
         if let Some(d) = budget {
             tracing::info!(
                 budget_ms = d.as_millis() as u64,
-                "pipelines: graphics pipelines use opt-in per-frame wait budget (VICTORY_PIPELINE_WAIT_MS)"
+                "pipelines: graphics pipelines use per-frame wait budget (VICTORY_PIPELINE_WAIT_MS)"
             );
         }
         budget
@@ -1684,6 +1686,7 @@ fn progress() {
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     note_hold_ended();
                     HOLD.store(false, Ordering::Relaxed);
+                    crate::drivercache::gameplay_entered();
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
                     // thread since the start, as in the "host pipelines: all
@@ -1739,6 +1742,7 @@ fn progress() {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
         note_hold_ended();
         HOLD.store(false, Ordering::Relaxed);
+        crate::drivercache::gameplay_entered_unheld();
     }
 }
 
@@ -1989,14 +1993,68 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next(worker: usize) -> Arc<Pending> {
+fn next(worker: usize, steady: usize, play_cap: usize) -> Option<Arc<Pending>> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(worker) {
-            return p;
+        let held = holding_input();
+        if leaves(worker, steady, held) {
+            queue.done(worker);
+            return None;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        let pool = WORKERS.load(Ordering::Relaxed) as usize;
+        let phases = AT_PHASES.load(Ordering::Relaxed);
+        let limit = active_workers(pool, steady, play_cap, crate::queue::presented(), held, phases);
+        if worker < limit
+            && let Some(p) = queue.pop(worker)
+        {
+            return Some(p);
+        }
+        queue.done(worker);
+        if worker >= limit {
+            let (q, _) = AVAILABLE
+                .wait_timeout(queue, Duration::from_millis(250))
+                .unwrap_or_else(|e| e.into_inner());
+            queue = q;
+        } else {
+            queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        }
     }
+}
+
+pub(crate) fn busy() -> bool {
+    BUSY.load(Ordering::Relaxed) > 0
+}
+
+pub(crate) fn is_startup_held() -> bool {
+    HOLD.load(Ordering::Relaxed)
+}
+
+const IN_PLAY_AFTER_PRESENTS: u64 = 120;
+
+fn in_play_worker_cap(steady: usize, configured: Option<&str>) -> usize {
+    match configured.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => steady,
+        Some(n) => steady.min(n),
+        None => steady.min(2),
+    }
+}
+
+fn active_workers(
+    pool: usize,
+    steady: usize,
+    play_cap: usize,
+    presented: u64,
+    held: bool,
+    at_phases: bool,
+) -> usize {
+    let limit = if held {
+        pool
+    } else if at_phases || presented < IN_PLAY_AFTER_PRESENTS {
+        steady
+    } else {
+        play_cap
+    };
+    pool.min(limit)
 }
 
 /// How many workers make pipelines: three quarters of the logical
@@ -2092,6 +2150,7 @@ fn wait_for_commit_headroom(worker: usize) {
             "host pipeline workers: low Windows memory headroom; throttling bulk compile to 2 workers until memory drains"
         );
     }
+    let _ = crate::drivercache::trim_for_compile_headroom(&|| !bulk_building());
     while (commit < RESUME_BYTES || phys < RESUME_BYTES) && bulk_building() {
         std::thread::sleep(Duration::from_millis(100));
         match avail_memory_headroom() {
@@ -2106,7 +2165,7 @@ fn wait_for_commit_headroom(worker: usize) {
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
-fn total_ram_gib() -> Option<u64> {
+pub(crate) fn total_ram_gib() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut mem = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
@@ -2183,6 +2242,7 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let (steady, while_held) = worker_count();
+        let play_cap = in_play_worker_cap(steady, std::env::var("VICTORY_IN_PLAY_WORKERS").ok().as_deref());
         for i in 0..while_held {
             let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
             if let Some(stack) = worker_stack() {
@@ -2200,16 +2260,14 @@ fn workers() -> bool {
                     };
                     let mut raised: Option<bool> = None;
                     loop {
-                        if leaves(i, steady, holding_input()) {
-                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            return;
-                        }
                         if bulk_building() {
                             wait_for_commit_headroom(i);
                         }
                         let asked = Instant::now();
-                        let p = next(i);
+                        let Some(p) = next(i, steady, play_cap) else {
+                            WORKERS.fetch_sub(1, Ordering::Relaxed);
+                            return;
+                        };
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then

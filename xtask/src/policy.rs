@@ -17,7 +17,7 @@ const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "views", "interface", "ps1", "cmd",
-    "sh", "py", "cpp", "h",
+    "sh", "py", "cpp", "h", "c",
     "cbvs", "srvs", "tsrvs", "tuavs",
 ];
 const ALLOWED_NAMES: &[&str] = &[
@@ -29,10 +29,14 @@ const ALLOWED_NAMES: &[&str] = &[
     "LICENSE",
     "LICENSE-MIT",
     "LICENSE-APACHE",
+    "COPYING",
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
 const EXCEPTIONS: &[(&str, &str)] = &[(
+    "third-party/libdeflate-1.27/lib/crc32_tables.h",
+    "libdeflate 1.27 (MIT, third-party source we build): its CRC lookup tables, plain C constants, no game data",
+), (
     "crates/victory-formats/src/bcpack-tables.bin",
     "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
 )];

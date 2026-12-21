@@ -73,6 +73,37 @@ pub(crate) fn rt_fast_read() -> bool {
     env_bool(&ON, "VICTORY_RT_FAST_READ", "RT VEH-protected fast memory read")
 }
 
+/// Pooled mip-read staging buffers (`crate::mips`, `VICTORY_MIPS_READ_POOL`, default ON):
+/// reuses power-of-two blocks up to 128 MiB outside the handles' lock.
+#[inline]
+pub(crate) fn mips_read_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "VICTORY_MIPS_READ_POOL", "pooled mip read buffers")
+}
+
+/// TLSF worst-case search narrowing (`D3D12MemAlloc.cpp`, `VICTORY_TEXHEAP_FAST_SEARCH`, default ON):
+/// only scans lists that can hold the requested allocation size.
+#[inline]
+pub(crate) fn texheap_fast_search() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "VICTORY_TEXHEAP_FAST_SEARCH",
+        "TLSF worst-case search narrowing",
+    )
+}
+
+/// AVX2-accelerated VEH-protected guest memory read (`safecopy.rs`, `VICTORY_GUEST_READ_FAST`, default ON).
+#[inline]
+pub(crate) fn guest_read_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "VICTORY_GUEST_READ_FAST",
+        "AVX2 VEH-protected guest read",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

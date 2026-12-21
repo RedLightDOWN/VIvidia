@@ -30,6 +30,8 @@ mod made;
 mod heaps;
 mod sparse;
 pub mod cardmem;
+mod card_pool;
+mod copyslab;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
@@ -38,10 +40,13 @@ pub mod heapfeed;
 #[cfg(feature = "diagnostics")]
 mod passes;
 pub mod pager;
+#[cfg_attr(not(test), allow(dead_code))]
+mod pagetable;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
 mod bufobj;
+mod bufahead;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
 /// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
@@ -79,6 +84,7 @@ pub mod descriptor;
 pub mod device;
 mod draw;
 mod drivercache;
+mod viking_drop;
 mod perf_flags;
 pub mod dxgi;
 pub mod fence;

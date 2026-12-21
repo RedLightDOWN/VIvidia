@@ -68,6 +68,7 @@ unsafe extern "C" {
     fn victory_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, spare: *mut u64);
     fn victory_d3d12ma_empty_bytes(heaps: *mut c_void) -> u64;
     fn victory_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64);
+    fn victory_d3d12ma_set_narrow_search(enabled: i32);
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -114,6 +115,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let mut allocator = std::ptr::null_mut();
                     let block = block_for(host.adapter_memory());
                     CHOSEN.store(block, Ordering::Relaxed);
+                    victory_d3d12ma_set_narrow_search(i32::from(crate::perf_flags::texheap_fast_search()));
                     victory_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, 0, &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()

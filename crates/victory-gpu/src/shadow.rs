@@ -153,6 +153,8 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Standing PC-memory slab (`crate::copyslab`) for small mirrored copies.
+    copy_slab: Option<crate::copyslab::Slab>,
     /// Lock-free per-region telemetry & hybrid memory tiering state.
     tier: Arc<crate::tier_profile::RegionSlot>,
     /// Of a buffer object's copy, with `VICTORY_OBJECT_DIRECT`: in card memory
@@ -1832,6 +1834,9 @@ impl Drop for Shadow {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
         }
+        if let Some(slab) = self.copy_slab.take() {
+            crate::copyslab::give_back(slab);
+        }
     }
 }
 
@@ -2391,6 +2396,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            copy_slab: None,
             tier,
             object_direct: None,
         }
@@ -5160,7 +5166,17 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             (key, Seen::of(entry), plan)
         };
         let bytes = seen.end - key.0;
+        let _maker = if matches!(plan, Plan::Fed(..)) {
+            None
+        } else {
+            let object = seen.object.as_ref().map_or(0, |o| Arc::as_ptr(o) as usize);
+            match crate::copyslab::turn(key.0, seen.end, object, seen.in_class) {
+                crate::copyslab::Turn::Make(guard) => guard,
+                crate::copyslab::Turn::Waited => continue 'ask,
+            }
+        };
         // Made with no lock held.
+        crate::bufahead::creating();
         let copy = match plan {
             Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
             Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
@@ -5315,6 +5331,11 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
 fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
+    if size < CARD_LEAST
+        && let Some(slab) = crate::copyslab::take(size)
+    {
+        return Some(slab_copy(start, len, slab));
+    }
     let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
     let (buffer, card) = match card_for(size) {
@@ -5346,6 +5367,18 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     }
     shadow.card = card;
     Some(shadow)
+}
+
+fn slab_copy(start: u64, len: u64, slab: crate::copyslab::Slab) -> Shadow {
+    let buffer = slab.resource().clone();
+    let data = slab.data();
+    crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x} (slab)"));
+    // SAFETY: a live placed buffer from our standing slab heap.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    SMALL[0].fetch_add(1, Ordering::Relaxed);
+    shadow.copy_slab = Some(slab);
+    shadow
 }
 
 /// An ask that no registered title buffer holds (`map`, the table as the
@@ -5525,6 +5558,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         }
     }
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
+    crate::bufahead::creating();
     let mapped = window_mapped_for(len);
     let is_mapped = mapped.is_some();
     let (buffer, data) = match mapped {

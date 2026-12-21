@@ -2202,6 +2202,17 @@ fn sweep() {
     crate::heapfeed::trim_uploads(finished, now);
     crate::mips::trim_if_needed();
     crate::heaps::trim_idle();
+    crate::card_pool::trim(2);
+    crate::copyslab::warm();
+    if let Some(tx) = reaper_tx() {
+        struct TrimMips;
+        impl Drop for TrimMips {
+            fn drop(&mut self) {
+                crate::mips::trim_idle(std::time::Instant::now(), std::time::Duration::from_secs(60));
+            }
+        }
+        let _ = tx.try_send((0, vec![(0, 0, Box::new(TrimMips))]));
+    }
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -10623,7 +10634,9 @@ impl Host {
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for (shadow, _) in &declared {
             if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(Pool::Copies, crate::shadow::card_hash_bytes(size))?;
+                let bytes = crate::shadow::card_hash_bytes(size);
+                let before = crate::card_pool::buffer(&self.device, bytes)
+                    .or_else(|| self.uav_buffer(Pool::Copies, bytes))?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
                 Some(before)
             }) {
@@ -14927,7 +14940,9 @@ impl HostList {
     /// atomics, at least two in a row for every clamp; in mapped memory on
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
-        let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
+        let host = host()?;
+        let buffer = crate::card_pool::buffer(&host.device, 256)
+            .or_else(|| host.uav_buffer(Pool::Bind, 256))?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }

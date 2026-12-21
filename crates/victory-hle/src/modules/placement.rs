@@ -373,7 +373,55 @@ fn current_thread() -> *mut c_void {
 /// Binds the calling thread, one that runs title code, where the title's
 /// threads run (the module's text). Called first by such a thread.
 pub fn title_thread() {
+    console_float_mode();
     bind(current_thread(), Side::Title);
+}
+
+const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+
+fn flush_denormals() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let flush = std::env::var("VICTORY_DENORMALS")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "keep" | "0" | "off"));
+        if flush {
+            tracing::info!("thread placement: title threads flush denormals (FTZ|DAZ, VICTORY_DENORMALS)");
+        }
+        flush
+    })
+}
+
+pub fn console_float_mode() {
+    if flush_denormals() {
+        set_ftz_daz();
+    }
+}
+
+fn set_ftz_daz() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut csr = 0u32;
+        // SAFETY: reads and writes this thread's SSE control word; only the
+        // two denormal bits change.
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+            csr |= FTZ_DAZ;
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+        }
+    }
+}
+
+struct Start {
+    start: extern "system" fn(*mut c_void) -> u32,
+    parameter: *mut c_void,
+}
+
+extern "system" fn title_start(start: *mut c_void) -> u32 {
+    // SAFETY: made by `CreateThread` below with `Box::into_raw`, for this thread alone.
+    let s = unsafe { Box::from_raw(start.cast::<Start>()) };
+    set_ftz_daz();
+    (s.start)(s.parameter)
 }
 
 /// [`title_thread`] for a thread of the layer's that does a frame's work
@@ -416,10 +464,27 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
+    let (start, parameter, wrapped) = if !start.is_null() && flush_denormals() {
+        // SAFETY: the title passes a thread start routine.
+        let routine = unsafe { std::mem::transmute::<*const c_void, extern "system" fn(*mut c_void) -> u32>(start) };
+        let wrapped = Box::into_raw(Box::new(Start { start: routine, parameter }));
+        (title_start as *const c_void, wrapped.cast::<c_void>(), Some(wrapped))
+    } else {
+        (start, parameter, None)
+    };
+    let free_if_not_made = |thread: *mut c_void| {
+        if thread.is_null()
+            && let Some(wrapped) = wrapped
+        {
+            // SAFETY: no thread was made to take it.
+            drop(unsafe { Box::from_raw(wrapped) });
+        }
+        thread
+    };
     if bound_to().is_none() {
-        return create(attributes, stack, start, parameter, flags, id);
+        return free_if_not_made(create(attributes, stack, start, parameter, flags, id));
     }
-    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
+    let thread = free_if_not_made(create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id));
     if thread.is_null() {
         return thread;
     }
@@ -562,6 +627,43 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Boost {
+    Off,
+    Report,
+    Keep,
+}
+
+fn boost_mode() -> Boost {
+    static MODE: OnceLock<Boost> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_PRIORITY_BOOST").as_deref().map(str::trim) {
+        Err(_) | Ok("1") | Ok("keep") => Boost::Keep,
+        Ok("") | Ok("0") | Ok("off") => Boost::Off,
+        Ok("report") => Boost::Report,
+        Ok(other) => {
+            tracing::warn!(value = other, "thread placement: unknown VICTORY_PRIORITY_BOOST (keep, report or off); leaving boost alone");
+            Boost::Off
+        }
+    })
+}
+
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    let set = host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32);
+    let mode = boost_mode();
+    if mode == Boost::Off {
+        return set(process, disable);
+    }
+    let own = {
+        let id = host!("kernel32.dll", "GetProcessId": extern "system" fn(*mut c_void) -> u32)(process);
+        id != 0 && id == host!("kernel32.dll", "GetCurrentProcessId": extern "system" fn() -> u32)()
+    };
+    if own && disable != 0 && mode == Boost::Keep {
+        tracing::info!("thread placement: ignored SetProcessPriorityBoost(disable=1) to preserve wake boost (VICTORY_PRIORITY_BOOST=keep)");
+        return 1;
+    }
+    set(process, disable)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "placement",
@@ -571,7 +673,12 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+            hle_export!(SetProcessPriorityBoost),
+        ],
     }
 }
 

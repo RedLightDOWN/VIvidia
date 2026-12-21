@@ -433,6 +433,8 @@ struct Buffer {
 struct Memory {
     at: *mut u8,
     len: usize,
+    cap: usize,
+    pooled: bool,
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -441,11 +443,107 @@ struct Memory {
 unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
 
+const MEMORY_ALIGN: usize = 64;
+const POOL_MIN_SHIFT: u32 = 12;
+const POOL_CLASSES: usize = 16;
+const POOL_BYTES: usize = 128 << 20;
+
+fn class_of(len: usize) -> Option<(usize, usize)> {
+    if len > POOL_BYTES {
+        return None;
+    }
+    let cap = len.max(1).checked_next_power_of_two()?.max(1 << POOL_MIN_SHIFT);
+    if cap > POOL_BYTES {
+        return None;
+    }
+    let class = (cap.trailing_zeros() - POOL_MIN_SHIFT) as usize;
+    (class < POOL_CLASSES).then_some((class, cap))
+}
+
+struct ReadPool {
+    free: [VecDeque<(usize, std::time::Instant)>; POOL_CLASSES],
+    bytes: usize,
+    trimmed: u64,
+}
+
+impl ReadPool {
+    const fn new() -> Self {
+        Self { free: [const { VecDeque::new() }; POOL_CLASSES], bytes: 0, trimmed: 0 }
+    }
+
+    fn take(&mut self, class: usize, cap: usize) -> Option<usize> {
+        let (at, _) = self.free.get_mut(class)?.pop_back()?;
+        self.bytes -= cap;
+        Some(at)
+    }
+
+    fn give(&mut self, class: usize, cap: usize, at: usize) -> bool {
+        if self.bytes + cap > POOL_BYTES {
+            return false;
+        }
+        let Some(free) = self.free.get_mut(class) else { return false };
+        free.push_back((at, std::time::Instant::now()));
+        self.bytes += cap;
+        true
+    }
+
+    fn expired(&mut self, now: std::time::Instant, ttl: std::time::Duration) -> Vec<(usize, usize)> {
+        let mut expired = Vec::new();
+        for (class, free) in self.free.iter_mut().enumerate() {
+            let cap = 1 << (POOL_MIN_SHIFT as usize + class);
+            while free.len() > 1 && free.front().is_some_and(|(_, at)| now.saturating_duration_since(*at) >= ttl) {
+                let (at, _) = free.pop_front().expect("nonempty size class");
+                self.bytes -= cap;
+                self.trimmed += 1;
+                expired.push((at, cap));
+            }
+        }
+        expired
+    }
+}
+
+static READ_POOL: Mutex<ReadPool> = Mutex::new(ReadPool::new());
+
+/// Runs on the reaper so returning these pages never decommits on submit.
+pub(crate) fn trim_idle(now: std::time::Instant, ttl: std::time::Duration) {
+    if !crate::perf_flags::mips_read_pool() {
+        return;
+    }
+    let expired = READ_POOL.lock().unwrap_or_else(|e| e.into_inner()).expired(now, ttl);
+    for (at, cap) in expired {
+        let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
+        // SAFETY: the pool owned this idle allocation, made with this class's layout.
+        unsafe { std::alloc::dealloc(at as *mut u8, layout) };
+    }
+}
+
 impl Memory {
+    fn for_read(len: usize) -> Arc<Memory> {
+        if crate::perf_flags::mips_read_pool()
+            && let Some((class, cap)) = class_of(len)
+        {
+            let reused = READ_POOL.lock().unwrap_or_else(|e| e.into_inner()).take(class, cap);
+            let at = match reused {
+                Some(at) => at as *mut u8,
+                None => {
+                    let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
+                    // SAFETY: non-zero layout.
+                    let at = unsafe { std::alloc::alloc_zeroed(layout) };
+                    if at.is_null() {
+                        std::alloc::handle_alloc_error(layout);
+                    }
+                    at
+                }
+            };
+            return Arc::new(Memory { at, len, cap, pooled: true });
+        }
+        Memory::zeroed(len)
+    }
+
     /// `len` zeroed bytes.
     fn zeroed(len: usize) -> Arc<Memory> {
         let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len })
+        Arc::new(Memory { at, len, cap: len, pooled: false })
     }
 
     /// The bytes, to read.
@@ -454,15 +552,26 @@ impl Memory {
     /// Every byte has landed: no request writes them but one that brings
     /// bytes already landed again (said, [`OUTSIDE`]).
     unsafe fn bytes(&self) -> &[u8] {
-        // SAFETY: `zeroed`'s allocation, live while `self` is; the caller's.
+        // SAFETY: live while `self` is.
         unsafe { std::slice::from_raw_parts(self.at, self.len) }
     }
 }
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: the box `zeroed` made, freed only here.
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
+        if self.pooled {
+            if let Some((class, cap)) = class_of(self.len)
+                && READ_POOL.lock().unwrap_or_else(|e| e.into_inner()).give(class, cap, self.at as usize)
+            {
+                return;
+            }
+            let layout = std::alloc::Layout::from_size_align(self.cap, MEMORY_ALIGN).expect("a class's layout");
+            // SAFETY: allocated with this layout in `for_read`.
+            unsafe { std::alloc::dealloc(self.at, layout) };
+        } else {
+            // SAFETY: the box `zeroed` made, freed only here.
+            drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
+        }
     }
 }
 
@@ -730,7 +839,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     add(READ_BYTES, len);
     // Made (and zeroed) before the lock: every way through below keeps it,
     // and zeroing megabytes under `MIPS` held up the other threads.
-    let memory = Memory::zeroed(len as usize);
+    let memory = Memory::for_read(len as usize);
     with_mips(move |m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
@@ -1084,6 +1193,9 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            if d.upload.is_some() && mips_precreate_enabled() {
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
             (id, d, shape, new, origin)
         }
     };
@@ -1812,6 +1924,19 @@ pub(crate) fn kept_bytes() -> u64 {
 }
 
 /// Trims kept mip textures when VRAM approaches or exceeds the card budget target.
+/// `VICTORY_MIPS_PRECREATE` (default ON): pre-create host D3D12 textures for
+/// mip handles and loaded handles on the detiling worker (`dstorage` / placing
+/// thread) with no locks held, instead of synchronously on `Host::submit`
+/// (`mips_send`).
+fn mips_precreate_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_MIPS_PRECREATE")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+    })
+}
+
 pub(crate) fn trim_if_needed() {
     let tight = crate::cardmem::figures().is_some_and(|f| f.used.saturating_add(f.reserve()) >= f.target());
     if !tight {
@@ -1991,6 +2116,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+            if d.upload.is_some() && mips_precreate_enabled() {
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
             let layout = shape.layout();
             let slices = if layout.desc.dimension == victory_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);

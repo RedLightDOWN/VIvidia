@@ -21,6 +21,7 @@ victory-gpu = { path = "crates/victory-gpu" }
 victory-shader = { path = "crates/victory-shader" }
 victory-simd = { path = "crates/victory-simd" }
 victory-formats = { path = "crates/victory-formats" }
+victory-deflate = { path = "crates/victory-deflate" }
 victory-pipeline = { path = "crates/victory-pipeline" }
 victory-game = { path = "crates/victory-game" }
 victory-tracy = { path = "crates/victory-tracy" }

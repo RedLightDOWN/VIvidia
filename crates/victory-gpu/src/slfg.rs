@@ -828,6 +828,68 @@ struct State {
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
+    /// Consecutive untagged frames while FG was desired (`wanted != 0`).
+    untagged_streak: u32,
+    /// Forces `sl::Constants::reset = TRUE` on the next valid tagged frame (set after any
+    /// untagged / grace-held frame so Streamline never interpolates across a cut or menu).
+    force_reset: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TagDropDecision {
+    clear_null_tags: bool,
+    target_on: bool,
+    held_by_grace: bool,
+    next_streak: u32,
+    arm_reset: bool,
+}
+
+fn parse_tag_drop_grace(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or(2, |n| n.min(8))
+}
+
+fn tag_drop_grace() -> u32 {
+    static GRACE: OnceLock<u32> = OnceLock::new();
+    *GRACE.get_or_init(|| parse_tag_drop_grace(std::env::var("VICTORY_SL_TAG_DROP_GRACE").ok().as_deref()))
+}
+
+const fn decide_before_present(
+    currently_on: bool,
+    wanted: u32,
+    has_frame_and_token: bool,
+    tagged: bool,
+    untagged_streak: u32,
+    grace_frames: u32,
+) -> TagDropDecision {
+    if wanted == 0 || !has_frame_and_token {
+        return TagDropDecision {
+            clear_null_tags: false,
+            target_on: false,
+            held_by_grace: false,
+            next_streak: 0,
+            arm_reset: true,
+        };
+    }
+    if tagged {
+        return TagDropDecision {
+            clear_null_tags: false,
+            target_on: true,
+            held_by_grace: false,
+            next_streak: 0,
+            arm_reset: false,
+        };
+    }
+    let next_streak = untagged_streak.saturating_add(1);
+    let clear_null_tags = currently_on;
+    let held_by_grace = currently_on && next_streak <= grace_frames;
+    TagDropDecision {
+        clear_null_tags,
+        target_on: held_by_grace,
+        held_by_grace,
+        next_streak,
+        arm_reset: true,
+    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -858,18 +920,23 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         if wanted != 0 {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
+        state.untagged_streak = 0;
+        state.force_reset = true;
         switch(functions, state, false, wanted, size);
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
+        state.untagged_streak = 0;
+        state.force_reset = true;
         switch(functions, state, false, wanted, size);
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
+    let reset_needed = state.force_reset || previous_sizes != sizes;
     let tagged = inputs.as_ref().is_some_and(|f| {
-        let constants = f.constants(previous_sizes != sizes);
+        let constants = f.constants(reset_needed);
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
         if code != 0 {
@@ -905,13 +972,21 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         );
         true
     });
-    if !tagged && state.on {
+    let decision = decide_before_present(state.on, wanted, true, tagged, state.untagged_streak, tag_drop_grace());
+    if decision.clear_null_tags {
         // A menu, load or rejected input invalidates the previous tags.
         let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
             .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     }
+    if tagged {
+        state.force_reset = false;
+    } else {
+        state.previous_sizes = None;
+        state.force_reset = true;
+    }
+    state.untagged_streak = decision.next_streak;
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
         state.kept.push(f.keep);
@@ -919,7 +994,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             state.kept.remove(0);
         }
     }
-    switch(functions, state, tagged, wanted, size);
+    switch(functions, state, decision.target_on, wanted, size);
     if tagged && state.on {
         state.previous_sizes = sizes;
     }

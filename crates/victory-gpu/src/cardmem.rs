@@ -276,6 +276,7 @@ fn trim_spill_caches() {
     crate::texheap::keep_empty(spare_least());
     crate::mips::trim_if_needed();
     crate::heaps::trim_idle();
+    crate::card_pool::trim(0);
 }
 
 fn trim_empty_heaps(refreshed: Option<Option<Figures>>) {
