@@ -9,7 +9,8 @@
 //! captured, since the title records lists before they run.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use crate::FastHashMap as HashMap;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
@@ -435,7 +436,7 @@ impl Recorder {
             codes: Mutex::new(Codes {
                 file: Some(file),
                 at: 0,
-                index: HashMap::new(),
+                index: HashMap::default(),
                 all: Vec::new(),
             }),
             states: Mutex::default(),

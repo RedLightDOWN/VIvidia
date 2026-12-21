@@ -586,6 +586,12 @@ I18N = {
         "err_no_game_msg": "请先在“画面与参数”里选择游戏主程序 (.exe)。",
         "err_launch_title": "启动失败",
         "err_param": "参数错误: {exc}",
+        "nv_heap_title": "检测到 NVIDIA 着色器堆仍为默认 512 MiB",
+        "nv_heap_msg": (
+            "检测到当前 NVIDIA 驱动的 Shader Heap 仍为默认 512 MiB，跑图几分钟后极易触发 0x887A0005 掉卡。\n\n"
+            "点击“是”将通过管理员权限一键设为 2048 MiB（推荐，设置完成后请再点一次启动游戏）；\n"
+            "点击“否”跳过本次提示并直接启动。"
+        ),
         "vram_guard_title": "检测到显存受限（中端显卡自动优化）",
         "vram_guard_msg": (
             "检测到当前显卡显存为 {vram_gb:.1f} GB（{gpu}，低于 10 GB）。\n\n"
@@ -852,6 +858,12 @@ I18N = {
         "err_no_game_msg": "Please select the game executable (.exe) in Graphics & Settings first.",
         "err_launch_title": "Launch Failed",
         "err_param": "Argument error: {exc}",
+        "nv_heap_title": "NVIDIA Shader Heap Still at Default 512 MiB",
+        "nv_heap_msg": (
+            "Your NVIDIA driver Shader Heap is still at the default 512 MiB, which can cause 0x887A0005 Device Lost crashes after a few minutes.\n\n"
+            "Click Yes to elevate and set it to 2048 MiB now (recommended, then click Launch again);\n"
+            "Click No to skip and launch anyway."
+        ),
         "info_zip_title": "Bundle Logs",
         "dlg_wp": "Select Wallpaper Image",
         "dlg_victory": "Select victory.exe",
@@ -5357,6 +5369,29 @@ class LauncherApp(tk.Tk):
             self._vram_notice_shown = True
             self._show_vram_notice()
             return
+        if "nvidia" in det_gpu.lower() and not getattr(self, "_nv_heap_checked", False):
+            self._nv_heap_checked = True
+            try:
+                nv_out = subprocess.run(
+                    [str(victory_exe), "nv-profile"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    check=False,
+                )
+                txt = (nv_out.stdout or "") + (nv_out.stderr or "")
+                if "512 MiB" in txt or "shader heap not set" in txt:
+                    ans = messagebox.askyesnocancel(self._t("nv_heap_title"), self._t("nv_heap_msg"))
+                    if ans is True:
+                        ctypes.windll.shell32.ShellExecuteW(
+                            None, "runas", str(victory_exe), "nv-profile --mb 2048", str(victory_exe.parent), 1
+                        )
+                        return
+                    if ans is None:
+                        return
+            except Exception:
+                pass
         try:
             env = os.environ.copy()
             bundled_sr = BUNDLE_DIR / "shader-replace"

@@ -94,7 +94,7 @@ pub fn flow(
     };
     let heaps: HashMap<u32, &wire::DescriptorHeap> =
         frame.descriptor_heaps.iter().map(|h| (h.id, h)).collect();
-    let mut late: HashMap<(u32, u32), Slot> = HashMap::new();
+    let mut late: HashMap<(u32, u32), Slot> = HashMap::default();
     let mut place = 0;
     for (i, s) in frame.submits.iter().enumerate() {
         for (heap, at, slot) in &s.views {

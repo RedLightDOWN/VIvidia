@@ -228,6 +228,94 @@ pub mod save_share;
 
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Fast non-cryptographic FxHash-style hasher for internal integer/address maps & sets.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct FxHasher {
+    hash: usize,
+}
+
+impl FxHasher {
+    const K: usize = 0x517c_c1b7_2722_0a95;
+
+    #[inline(always)]
+    fn add_word(&mut self, word: usize) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl std::hash::Hasher for FxHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.hash as u64
+    }
+
+    #[inline(always)]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let (chunk, rest) = bytes.split_at(8);
+            let w = u64::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            self.add_word(w as usize);
+            bytes = rest;
+        }
+        if bytes.len() >= 4 {
+            let (chunk, rest) = bytes.split_at(4);
+            let w = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            self.add_word(w as usize);
+            bytes = rest;
+        }
+        if bytes.len() >= 2 {
+            let (chunk, rest) = bytes.split_at(2);
+            let w = u16::from_ne_bytes([chunk[0], chunk[1]]);
+            self.add_word(w as usize);
+            bytes = rest;
+        }
+        if let Some(&b) = bytes.first() {
+            self.add_word(b as usize);
+        }
+    }
+
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        self.add_word(i as usize);
+    }
+
+    #[inline(always)]
+    fn write_u16(&mut self, i: u16) {
+        self.add_word(i as usize);
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.add_word(i as usize);
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.add_word(i as usize);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.add_word(i);
+    }
+
+    #[inline(always)]
+    fn write_i32(&mut self, i: i32) {
+        self.add_word(i as u32 as usize);
+    }
+
+    #[inline(always)]
+    fn write_i64(&mut self, i: i64) {
+        self.add_word(i as u64 as usize);
+    }
+}
+
+pub(crate) type FastBuildHasher = std::hash::BuildHasherDefault<FxHasher>;
+pub(crate) type FastHashMap<K, V> = std::collections::HashMap<K, V, FastBuildHasher>;
+pub(crate) type FastHashSet<K> = std::collections::HashSet<K, FastBuildHasher>;
+
 fn enabled_by_default(name: &str) -> bool {
     !std::env::var(name).is_ok_and(|value| {
         let value = value.trim();

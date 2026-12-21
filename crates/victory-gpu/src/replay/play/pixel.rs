@@ -272,7 +272,7 @@ impl Player {
             p.points
         ));
         report.notes.drain(..).for_each(&mut *say);
-        let mut last: HashMap<(u32, u32, (u32, u32), usize), Vec<u8>> = HashMap::new();
+        let mut last: HashMap<(u32, u32, (u32, u32), usize), Vec<u8>> = HashMap::default();
         let mut said = None;
         for (i, s) in samples.iter().enumerate() {
             let t = &s.spot;
@@ -347,7 +347,7 @@ impl Player {
         p: &Pixels,
         submits: &[Vec<Vec<Cmd>>],
     ) -> Result<HashMap<(u32, u32), u32>> {
-        let mut counts = HashMap::new();
+        let mut counts = HashMap::default();
         if p.split.is_empty() {
             return Ok(counts);
         }
@@ -426,7 +426,7 @@ impl Player {
         Textures {
             copied_as,
             shaped,
-            drawn: HashMap::new(),
+            drawn: HashMap::default(),
         }
     }
 
@@ -500,7 +500,7 @@ impl Player {
         out: &mut Vec<Cmd>,
     ) {
         let (mut to, mut from, mut copies) = (Vec::new(), Vec::new(), Vec::new());
-        let mut moved = HashSet::new();
+        let mut moved = HashSet::default();
         for (i, s) in spots.iter().enumerate() {
             let Some(r) = self.texture(s.res) else {
                 continue;
@@ -610,7 +610,7 @@ impl Player {
             .collect();
         let mut t = self.textures(picture);
         let mut states = self.start_states();
-        let mut known: HashSet<Spot> = HashSet::new();
+        let mut known: HashSet<Spot> = HashSet::default();
         let mut made = Vec::new();
         let mut here = 0;
         let mut scratch = 0u64;
@@ -703,7 +703,7 @@ impl Player {
                             self.spots_of(p, &t, picture, res, sub, &mut spots);
                         }
                     }
-                    let mut seen = HashSet::new();
+                    let mut seen = HashSet::default();
                     spots.retain(|s| {
                         (p.depth || !s.depth) && texel_bytes(s.format) > 0 && seen.insert(*s)
                     });

@@ -795,7 +795,7 @@ fn opus_log(connection: *const Connection, stream: usize, frames: Option<u32>) {
         return;
     }
     log.0 = Some(Instant::now());
-    for (&(connection, stream), &frames) in &log.1 {
+    for (&(_connection, _stream), &_frames) in &log.1 {
     }
 }
 

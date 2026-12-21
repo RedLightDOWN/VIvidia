@@ -517,7 +517,7 @@ impl Player {
         for block in 0..reader.blocks.len() {
             let parts: Vec<&Part> = reader.parts.iter().filter(|p| p.block == block).collect();
             let (mut before, mut after) = (Vec::new(), Vec::new());
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::default();
             for p in parts.iter().filter(|p| p.sub.is_some()) {
                 if seen.insert(p.id) {
                     let state = states.get(p.id).unwrap_or(vec![COMMON]);
@@ -958,7 +958,7 @@ impl Player {
                     .for_each(|c| states::changes(c, &mut all));
                 all.iter().for_each(|c| before.change(c));
                 let after = self.after(&unit, &before);
-                let mut kinds: HashMap<Vec<Vec<u64>>, u32> = HashMap::new();
+                let mut kinds: HashMap<Vec<Vec<u64>>, u32> = HashMap::default();
                 for _ in 0..s.runs {
                     let at = self.at.clone();
                     self.copy_masters(&at, &before, false)?;

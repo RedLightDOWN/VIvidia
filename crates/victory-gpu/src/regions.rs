@@ -1059,7 +1059,7 @@ pub(crate) fn log_pool(textures: &[(usize, usize, u64)], all: &[(usize, usize, u
                 let mut names: Vec<[usize; 2]> = mapped.iter().map(|m| m.1).collect();
                 names.sort_unstable();
                 names.dedup();
-                let number: std::collections::HashMap<[usize; 2], usize> = names.iter().enumerate().map(|(i, &n)| (n, i)).collect();
+                let number: crate::FastHashMap<[usize; 2], usize> = names.iter().enumerate().map(|(i, &n)| (n, i)).collect();
                 let by_address: std::collections::BTreeMap<usize, usize> = mapped.iter().map(|&(at, page)| (at, number[&page])).collect();
                 let line = |kind: &str, start: usize, end: usize, host: u64| {
                     let mut runs = String::new();
@@ -1098,8 +1098,8 @@ pub(crate) fn log_pool(textures: &[(usize, usize, u64)], all: &[(usize, usize, u
             // a window's (4). Per physical page: how many address pages
             // show it, and the kinds of copy any of them lies under.
             let mut by_address = [0u64; 4];
-            let mut physical: std::collections::HashMap<[usize; 2], (u64, u8)> =
-                std::collections::HashMap::with_capacity(mapped.len());
+            let mut physical: crate::FastHashMap<[usize; 2], (u64, u8)> =
+                crate::FastHashMap::with_capacity_and_hasher(mapped.len(), Default::default());
             for &(at, page) in &mapped {
                 let kinds = u8::from(lies(&buffer_ranges, at))
                     | u8::from(lies(&texture_ranges, at)) << 1

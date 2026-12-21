@@ -8,7 +8,7 @@
 //! in the title's order, made again when a draw reads one through a table
 //! and finds the slot changed.
 
-use std::collections::HashMap;
+use crate::FastHashMap as HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -135,7 +135,7 @@ pub(crate) struct HostHeap {
     is_buffer: Box<[std::sync::atomic::AtomicU64]>,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
-    changed: Mutex<std::collections::HashSet<u32>>,
+    changed: Mutex<crate::FastHashSet<u32>>,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -2631,7 +2631,7 @@ fn elements_inside(first: u64, count: u32, element: u64, width: u64) -> u32 {
 fn left_null(_why: u8, _unordered: bool, _address: u64, _len: u64, _element: u64, _first: u64) {
     #[cfg(feature = "diagnostics")]
     {
-        type Seen = std::collections::BTreeMap<(u8, bool, u64), std::collections::HashSet<(u64, u64)>>;
+        type Seen = std::collections::BTreeMap<(u8, bool, u64), crate::FastHashSet<(u64, u64)>>;
         static SEEN: Mutex<Seen> = Mutex::new(Seen::new());
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
         let views = seen.entry((_why, _unordered, _element)).or_default();

@@ -11,7 +11,8 @@
 //! creation chain), or, inside none, by its 64 KiB page and the ask's title
 //! return chain.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use crate::FastHashMap as HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -265,7 +266,7 @@ pub(crate) fn missed(address: usize, end: usize) {
         Some((start, len, verdict, borrowed, chain)) => {
             NAMED[0].fetch_add(1, Relaxed);
             let mut rows = INSIDE.lock().unwrap_or_else(|e| e.into_inner());
-            let row = rows.get_or_insert_with(HashMap::new).entry((verdict, borrowed, chain)).or_default();
+            let row = rows.get_or_insert_with(HashMap::default).entry((verdict, borrowed, chain)).or_default();
             row.asks += 1;
             if end > start + len {
                 row.crossing += 1;
@@ -278,7 +279,7 @@ pub(crate) fn missed(address: usize, end: usize) {
             let chain = title_chain_within::<48>();
             let size = end - address;
             let mut rows = OUTSIDE.lock().unwrap_or_else(|e| e.into_inner());
-            let rows = rows.get_or_insert_with(HashMap::new);
+            let rows = rows.get_or_insert_with(HashMap::default);
             let key = (address >> 16, chain);
             if let Some(row) = rows.get_mut(&key) {
                 row.asks += 1;
@@ -302,7 +303,7 @@ const ROWS: usize = 12;
 pub(crate) fn report() {
     let (now, by_verdict) = {
         let map = creations();
-        let mut by: HashMap<(Verdict, bool), (u64, u64)> = HashMap::new();
+        let mut by: HashMap<(Verdict, bool), (u64, u64)> = HashMap::default();
         for c in map.values() {
             let e = by.entry((c.verdict, c.borrowed)).or_default();
             e.0 += 1;

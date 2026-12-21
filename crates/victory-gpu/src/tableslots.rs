@@ -71,7 +71,7 @@ const KEPT: usize = 1 << 16;
 /// The lines said of each kind at an entry's first sight.
 const SAID: u64 = 80;
 
-static SEEN: Mutex<Option<std::collections::HashMap<Key, Seen>>> = Mutex::new(None);
+static SEEN: Mutex<Option<crate::FastHashMap<Key, Seen>>> = Mutex::new(None);
 static SAID_OF: [AtomicU64; KINDS.len()] = [const { AtomicU64::new(0) }; KINDS.len()];
 static NOT_KEPT: AtomicU64 = AtomicU64::new(0);
 

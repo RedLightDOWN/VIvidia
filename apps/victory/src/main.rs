@@ -316,7 +316,8 @@ fn main() -> Result<()> {
                 None,
                 &[],
             );
-            if res.is_err() {
+            if let Err(ref e) = res {
+                eprintln!("error: {e:#}");
                 play::hold_window();
             }
             res

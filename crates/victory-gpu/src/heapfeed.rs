@@ -1194,7 +1194,7 @@ type Asker = (&'static str, Option<Program>);
 pub(crate) struct Reads {
     /// The first address, the bytes, and who asked.
     ranges: Vec<(u64, u64, Asker)>,
-    seen: std::collections::HashSet<(u64, u64)>,
+    seen: crate::FastHashSet<(u64, u64)>,
     /// [`FLIPS`] when the first range was noted: the frame the list's
     /// binds were recorded in.
     recorded: u64,

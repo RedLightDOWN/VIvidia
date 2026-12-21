@@ -20,11 +20,38 @@ pub(super) const SHAPE: u32 = crate::tablefill::INDEX | 3 << crate::tablefill::C
 pub(super) const WORD_TEXTURE: u64 = 1 << 32;
 pub(super) const WORD_BYTES: u64 = 1 << 33;
 
-static KEPT_LOOKED: AtomicU64 = AtomicU64::new(0);
-static KEPT_HITS: AtomicU64 = AtomicU64::new(0);
-static KEPT_STORED: AtomicU64 = AtomicU64::new(0);
-static RECORD_HITS: AtomicU64 = AtomicU64::new(0);
-static RECORD_MISSES: AtomicU64 = AtomicU64::new(0);
+const STAT_KEPT_LOOKED: usize = 0;
+const STAT_KEPT_HITS: usize = 1;
+const STAT_KEPT_STORED: usize = 2;
+const STAT_RECORD_HITS: usize = 3;
+const STAT_RECORD_MISSES: usize = 4;
+const STAT_FLUSH_EVERY: u32 = 4096;
+
+static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+std::thread_local! {
+    static LOCAL_STATS: std::cell::Cell<([u64; 5], u32)> = const { std::cell::Cell::new(([0; 5], 0)) };
+}
+
+#[inline(always)]
+fn add_stat(slot: usize) {
+    LOCAL_STATS.with(|cell| {
+        let (mut counts, mut ops) = cell.get();
+        counts[slot] += 1;
+        ops += 1;
+        if ops >= STAT_FLUSH_EVERY {
+            for i in 0..5 {
+                let v = counts[i];
+                if v != 0 {
+                    STATS[i].fetch_add(v, Ordering::Relaxed);
+                    counts[i] = 0;
+                }
+            }
+            ops = 0;
+        }
+        cell.set((counts, ops));
+    });
+}
 
 fn flag_on(value: Option<&OsStr>) -> bool {
     value.and_then(|s| s.to_str()).map(str::trim).is_none_or(|v| {
@@ -72,11 +99,11 @@ pub(super) fn desc_memo_enabled() -> bool {
 /// Logs per-frame `VICTORY_DESC_LIST_REUSE` and `VICTORY_DESC_MEMO` hit stats.
 pub(super) fn line(frames: f64) {
     let f = frames.max(1.0);
-    let looked = KEPT_LOOKED.swap(0, Ordering::Relaxed) as f64 / f;
-    let hits = KEPT_HITS.swap(0, Ordering::Relaxed) as f64 / f;
-    let stored = KEPT_STORED.swap(0, Ordering::Relaxed) as f64 / f;
-    let rhits = RECORD_HITS.swap(0, Ordering::Relaxed) as f64 / f;
-    let rmisses = RECORD_MISSES.swap(0, Ordering::Relaxed) as f64 / f;
+    let looked = STATS[STAT_KEPT_LOOKED].swap(0, Ordering::Relaxed) as f64 / f;
+    let hits = STATS[STAT_KEPT_HITS].swap(0, Ordering::Relaxed) as f64 / f;
+    let stored = STATS[STAT_KEPT_STORED].swap(0, Ordering::Relaxed) as f64 / f;
+    let rhits = STATS[STAT_RECORD_HITS].swap(0, Ordering::Relaxed) as f64 / f;
+    let rmisses = STATS[STAT_RECORD_MISSES].swap(0, Ordering::Relaxed) as f64 / f;
     if looked > 0.0 || rhits + rmisses > 0.0 {
         tracing::info!(
             target: "victory_gpu::draw",
@@ -144,7 +171,7 @@ impl KeptLists {
     /// Every index `k = e & crate::tablefill::INDEX` in `entries` must lie within `table`'s
     /// mapped heap slots (`k < count` and `in_heap >= count`).
     pub(super) unsafe fn read(&mut self, table: u64, entries: &[u32], layout: u64, count: u32) -> u64 {
-        KEPT_LOOKED.fetch_add(1, Ordering::Relaxed);
+        add_stat(STAT_KEPT_LOOKED);
         self.looked.clear();
         let mut key = Key::new(layout, count, entries.len());
         for &e in entries {
@@ -171,7 +198,7 @@ impl KeptLists {
                 let kept_entries = &self.entries[from..from + entries.len()];
                 let shape = kept_entries.iter().zip(entries).all(|(a, b)| (a ^ b) & SHAPE == 0);
                 if shape && self.records[from..from + entries.len()] == self.looked[..] {
-                    KEPT_HITS.fetch_add(1, Ordering::Relaxed);
+                    add_stat(STAT_KEPT_HITS);
                     return Some(at);
                 }
             }
@@ -222,7 +249,7 @@ impl KeptLists {
         self.entries.extend_from_slice(entries);
         self.records.extend_from_slice(&self.looked);
         self.bytes.extend_from_slice(bytes);
-        KEPT_STORED.fetch_add(1, Ordering::Relaxed);
+        add_stat(STAT_KEPT_STORED);
         true
     }
 }
@@ -259,12 +286,12 @@ impl Key {
 struct RecordKey(u64, u64, u64, u64);
 
 impl RecordKey {
-    #[inline]
+    #[inline(always)]
     fn line(self) -> usize {
         ((self.0 ^ (self.0 >> 32) ^ self.1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
     }
 
-    #[inline]
+    #[inline(always)]
     fn of(r: &Record) -> Self {
         let pair = |a: u32, b: u32| u64::from(a) | u64::from(b) << 32;
         let c = &r.carried;
@@ -282,6 +309,7 @@ pub(super) struct RecordWords {
 }
 
 impl RecordWords {
+    #[inline(always)]
     pub(super) fn under(&mut self, under: (u64, u64, usize, u64)) {
         if self.under != under {
             self.under = under;
@@ -290,6 +318,7 @@ impl RecordWords {
         }
     }
 
+    #[inline(always)]
     pub(super) fn find(&self, r: &Record) -> Option<u64> {
         let key = RecordKey::of(r);
         if self.occupied != 0 {
@@ -297,19 +326,19 @@ impl RecordWords {
             if self.occupied & (1 << line) != 0 {
                 let (stored, value) = self.first[line];
                 if key == stored {
-                    RECORD_HITS.fetch_add(1, Ordering::Relaxed);
+                    add_stat(STAT_RECORD_HITS);
                     return Some(value);
                 }
             } else {
-                RECORD_MISSES.fetch_add(1, Ordering::Relaxed);
+                add_stat(STAT_RECORD_MISSES);
                 return None;
             }
         }
         let found = self.words.get(&key).copied();
         if found.is_some() {
-            RECORD_HITS.fetch_add(1, Ordering::Relaxed);
+            add_stat(STAT_RECORD_HITS);
         } else {
-            RECORD_MISSES.fetch_add(1, Ordering::Relaxed);
+            add_stat(STAT_RECORD_MISSES);
         }
         found
     }

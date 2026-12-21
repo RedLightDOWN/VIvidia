@@ -2001,7 +2001,7 @@ struct Span<T = crate::shadow::Shadow> {
 /// ([`forget_heap`]). Without that, entries for destroyed heaps outlive them
 /// for the run, and a recycled `HostHeap` address would reuse stale passes,
 /// slots, spans and copies — the stale state is the worse half of the bug.
-static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
+static HEAP_PICKS: std::sync::Mutex<Option<crate::FastHashMap<usize, Picks>>> =
     std::sync::Mutex::new(None);
 
 /// Drops the per-heap buffer-view cache when a title descriptor heap's
@@ -6533,7 +6533,10 @@ impl State {
                 built.owing.clear();
                 built.owing.resize(built.words.len().div_ceil(64), 0);
                 let mut owed = 0u32;
-                for i in 0..built.entries.len() {
+                if staged_here && table_reuse::desc_memo_enabled() {
+                self.record_words.under((list.id(), self.live.serial(), heap_key, now.moved));
+            }
+            for i in 0..built.entries.len() {
                     let e = built.entries[i];
                     let word = built.words[(e & crate::tablefill::INDEX) as usize];
                     let lasts = match Own::of(e) {
@@ -6587,6 +6590,9 @@ impl State {
             built.found.clear();
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
+            }
+            if staged_here && table_reuse::desc_memo_enabled() {
+                self.record_words.under((list.id(), self.live.serial(), heap_key, now.moved));
             }
             for i in 0..built.entries.len() {
                 let e = built.entries[i];
@@ -6644,7 +6650,9 @@ impl State {
                     && let Some(r) = staged_rec.as_ref()
                 {
                     let moved = crate::descriptor::stage::moved();
-                    self.record_words.under((list.id(), self.live.serial(), heap_key, moved));
+                    if moved != now.moved {
+                        self.record_words.under((list.id(), self.live.serial(), heap_key, moved));
+                    }
                     if let Some(value) = self.record_words.find(r) {
                         let word = value as u32;
                         if value & WORD_BYTES != 0 {
@@ -8199,7 +8207,7 @@ fn groups_of(p: &HostPipeline, threads: [u32; 3]) -> [u32; 3] {
 #[cfg(feature = "diagnostics")]
 static BASED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 #[cfg(feature = "diagnostics")]
-static SPLIT_BY: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> = std::sync::Mutex::new(None);
+static SPLIT_BY: std::sync::Mutex<Option<crate::FastHashMap<String, u64>>> = std::sync::Mutex::new(None);
 
 /// Diagnostics: an indirect dispatch of a program with a group base,
 /// executed as made by its count's bound (`exempt`), or split (`split`,

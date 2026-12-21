@@ -2,7 +2,8 @@
 //! memory held at its start, and what the CPU put into memory both see
 //! before each submission.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+use crate::{FastHashMap as HashMap, FastHashSet as HashSet};
 use std::fs::File;
 use std::os::windows::fs::FileExt;
 use std::sync::Arc;
@@ -343,12 +344,12 @@ impl Capture {
             started: false,
             frame: 0,
             states: States::default(),
-            idle: HashSet::new(),
+            idle: HashSet::default(),
             heaps: Vec::new(),
             contents: Vec::new(),
             buffers: Vec::new(),
-            known: HashSet::new(),
-            viewed: HashSet::new(),
+            known: HashSet::default(),
+            viewed: HashSet::default(),
             blocks: Vec::new(),
             deltas: File::create(r.folder.join("deltas.bin"))?,
             delta_at: AtomicU64::new(0),
@@ -420,7 +421,7 @@ impl Capture {
     /// Of placed resources that overlap, those that are not the one used
     /// last.
     fn find_idle(&self, all: &[Arc<Res>]) -> HashSet<u32> {
-        let mut heaps: HashMap<u32, Vec<(u64, u64, u64, u32)>> = HashMap::new();
+        let mut heaps: HashMap<u32, Vec<(u64, u64, u64, u32)>> = HashMap::default();
         for res in all {
             if let Place::Placed { heap, offset } = res.place {
                 // SAFETY: a plain query.
@@ -441,7 +442,7 @@ impl Capture {
                     .push((used, offset, offset + size, res.id));
             }
         }
-        let mut idle = HashSet::new();
+        let mut idle = HashSet::default();
         for (_, mut list) in heaps {
             list.sort_by(|a, b| b.cmp(a));
             let mut taken: BTreeMap<u64, u64> = BTreeMap::new();
@@ -811,7 +812,7 @@ impl Capture {
             }
         } else {
             written.sort_unstable();
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::default();
             for (heap, at, n) in written {
                 let h = match self.heaps.iter().find(|(h, _)| h.id == heap) {
                     Some((h, _)) => h.clone(),
@@ -951,10 +952,10 @@ impl Capture {
         heaps.sort_by_key(|h| h.id);
         // What the lists name.
         let (mut psos, mut roots, mut signatures, mut queries) = (
-            HashSet::new(),
-            HashSet::new(),
-            HashSet::new(),
-            HashSet::new(),
+            HashSet::default(),
+            HashSet::default(),
+            HashSet::default(),
+            HashSet::default(),
         );
         for l in &self.lists {
             for c in Cmd::all(l)? {
@@ -1103,7 +1104,7 @@ fn copy_out(
     to: &ID3D12Resource,
 ) {
     let (mut before, mut after) = (Vec::new(), Vec::new());
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     for p in pieces.iter().filter(|p| !p.res.is_buffer()) {
         if !seen.insert(p.res.id) {
             continue;

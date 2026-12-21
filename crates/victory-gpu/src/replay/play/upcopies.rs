@@ -40,7 +40,7 @@ impl Player {
     /// compares look at in a submission.
     fn declared(&self, lists: &[Vec<Cmd>]) -> HashMap<u32, (u64, HashSet<u64>)> {
         let compares = self.pipelines_named(COMPARE);
-        let mut out: HashMap<u32, (u64, HashSet<u64>)> = HashMap::new();
+        let mut out: HashMap<u32, (u64, HashSet<u64>)> = HashMap::default();
         for cmds in lists {
             let (mut bound, mut constants, mut of) = (NONE, Vec::new(), NONE);
             for c in cmds {
@@ -65,7 +65,7 @@ impl Player {
                     {
                         let e = out
                             .entry(of)
-                            .or_insert((u64::from(constants[1]), HashSet::new()));
+                            .or_insert((u64::from(constants[1]), HashSet::default()));
                         e.1.extend((constants[0]..constants[0] + constants[3]).map(u64::from));
                     }
                     _ => {}

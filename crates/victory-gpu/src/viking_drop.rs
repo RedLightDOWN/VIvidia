@@ -9,7 +9,7 @@
 //! hitching the render thread, while lasting pipelines (compute and bake
 //! draws) and `cullfirst` shaders still wait in full.
 
-use std::collections::HashMap;
+use crate::FastHashMap as HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -97,7 +97,7 @@ pub(crate) fn over(key: usize) -> bool {
     let now = Instant::now();
     let frame = crate::frame::current();
     let mut held = FIRST.lock().unwrap_or_else(|e| e.into_inner());
-    let first = held.get_or_insert_with(HashMap::new);
+    let first = held.get_or_insert_with(HashMap::default);
     if first.len() >= MOST && !first.contains_key(&key) {
         first.clear();
     }

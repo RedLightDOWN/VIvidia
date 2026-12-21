@@ -187,7 +187,7 @@ impl Player {
                     })?;
             (root, pso)
         };
-        let mut ids: HashSet<u32> = HashSet::new();
+        let mut ids: HashSet<u32> = HashSet::default();
         for c in self.commands.iter().flatten() {
             if let Cmd::CopyBuffer { dst, src, .. } = c
                 && self.pairs(*src, *dst)
@@ -202,7 +202,7 @@ impl Player {
                 .map(|(d, _)| d.res)
                 .filter(|id| self.card_writes.contains(id)),
         );
-        let mut bases = HashMap::new();
+        let mut bases = HashMap::default();
         let mut total = 0;
         for id in ids {
             if !self.masters.iter().any(|m| m.0 == id) {

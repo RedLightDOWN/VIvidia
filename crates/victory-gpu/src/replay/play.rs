@@ -2,7 +2,8 @@
 //! contents back, and runs the frame as often as asked, with its time on
 //! the card and experiments on it (`super::edit`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+use crate::{FastHashMap as HashMap, FastHashSet as HashSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::os::windows::fs::FileExt;
@@ -470,7 +471,7 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
                 player.make_pipelines(Some(folder))?;
                 kept
             }
-            None => HashMap::new(),
+            None => HashMap::default(),
         };
         let mut b = player.prepare(options)?;
         let (mut stamps_a, mut stamps_b) = (Vec::new(), Vec::new());
@@ -594,26 +595,26 @@ impl Player {
             device,
             info,
             frequency,
-            objects: HashMap::new(),
-            _heaps: HashMap::new(),
-            roots: HashMap::new(),
-            pipelines: HashMap::new(),
-            signatures: HashMap::new(),
-            queries: HashMap::new(),
-            descriptors: HashMap::new(),
+            objects: HashMap::default(),
+            _heaps: HashMap::default(),
+            roots: HashMap::default(),
+            pipelines: HashMap::default(),
+            signatures: HashMap::default(),
+            queries: HashMap::default(),
+            descriptors: HashMap::default(),
             version_of: Vec::new(),
-            targets: HashMap::new(),
+            targets: HashMap::default(),
             _target_heaps: Vec::new(),
             masters: Vec::new(),
             deltas: None,
             delta_parts: Vec::new(),
-            start: HashMap::new(),
-            end: HashMap::new(),
+            start: HashMap::default(),
+            end: HashMap::default(),
             merger: None,
             merging: false,
-            card_writes: HashSet::new(),
+            card_writes: HashSet::default(),
             results: None,
-            extra: HashMap::new(),
+            extra: HashMap::default(),
             commands,
             fresh: true,
             at: States::default(),
@@ -777,7 +778,7 @@ impl Player {
         }).count();
         tracing::debug!(heaps, resources, "recreating non-resident allocations as resident");
         let used_by_buffers_only: HashSet<u32> = {
-            let mut textures = HashSet::new();
+            let mut textures = HashSet::default();
             for r in &self.frame.resources {
                 if let Place::Placed { heap, .. } = r.place
                     && r.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER.0
@@ -1185,7 +1186,7 @@ impl Player {
         // A submission whose views replace ones that were in use gets a
         // version of the heaps of its own: lists are sent without waiting,
         // so a heap cannot be written between them.
-        let mut now: HashMap<(u32, u32), Slot> = HashMap::new();
+        let mut now: HashMap<(u32, u32), Slot> = HashMap::default();
         let replaced: HashSet<(u32, u32)> = self
             .frame
             .submits
@@ -1204,7 +1205,7 @@ impl Player {
         }
         // What each version changes against the one before.
         let mut versions: Vec<Vec<(u32, u32, Slot)>> = vec![Vec::new()];
-        let mut touched: HashSet<(u32, u32)> = HashSet::new();
+        let mut touched: HashSet<(u32, u32)> = HashSet::default();
         for s in &self.frame.submits {
             let live =
                 |old: Option<&Slot>| old.is_some_and(|o| o.kind == slot::SAMPLER || o.res != NONE);
@@ -1229,7 +1230,7 @@ impl Player {
             }
             self.version_of.push(versions.len() - 1);
         }
-        let mut made = HashMap::new();
+        let mut made = HashMap::default();
         let mut full = 0;
         for h in &self.frame.descriptor_heaps {
             let sampler = h.kind == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER.0;
@@ -1652,7 +1653,7 @@ impl Player {
             .map(|r| r.id)
             .collect();
         let mut first = of(&self.frame.submits[0]);
-        let mut seen: HashSet<(u32, u64)> = HashSet::new();
+        let mut seen: HashSet<(u32, u64)> = HashSet::default();
         let pages = |d: &Delta| {
             (d.at / 4096..(d.at + d.len).div_ceil(4096))
                 .map(|p| (d.res, p))
@@ -1712,7 +1713,7 @@ impl Player {
     /// The buffers the frame names, in commands or descriptors: what the CPU
     /// writes to others (buffers it has results fetched to) is of no use.
     fn named_buffers(&self) -> HashSet<u32> {
-        let mut named = HashSet::new();
+        let mut named = HashSet::default();
         let mut va = |va: &Va| {
             if let Va::At { res, .. } = va {
                 named.insert(*res);
@@ -1789,7 +1790,7 @@ impl Player {
             .filter(|r| r.state.iter().any(|s| s & WRITE != 0))
             .map(|r| r.id)
             .collect();
-        let mut by_cpu: HashSet<u32> = HashSet::new();
+        let mut by_cpu: HashSet<u32> = HashSet::default();
         for (i, s) in self.frame.submits.iter().enumerate() {
             for &l in s.lists.iter().filter(|&&l| l != MISSING) {
                 for c in &self.commands[l as usize] {
@@ -2038,7 +2039,7 @@ impl Player {
         let restored: HashMap<u32, &ID3D12Resource> = if contents {
             self.masters.iter().map(|(id, m)| (*id, m)).collect()
         } else {
-            HashMap::new()
+            HashMap::default()
         };
         let (mut idle, mut into, mut back, mut plain) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -2346,7 +2347,7 @@ impl Player {
                     let open = self.open(&heap, &mut next)?;
                     // SAFETY: an open list; live buffers.
                     unsafe {
-                        let mut seen = HashSet::new();
+                        let mut seen = HashSet::default();
                         let mut after = Vec::new();
                         let mut merges = Vec::new();
                         for (d, at) in parts {
@@ -3254,11 +3255,11 @@ impl Player {
     /// is slower) where there are others.
     fn detail(&self, built: &Sends, stamps: &[Vec<u64>], o: &Options, report: &mut Report) {
         let mut kinds: BTreeMap<&str, (Vec<f64>, u32)> = BTreeMap::new();
-        let mut shaders: HashMap<u32, (Vec<f64>, u32)> = HashMap::new();
+        let mut shaders: HashMap<u32, (Vec<f64>, u32)> = HashMap::default();
         let loops = if stamps.len() > 2 { &stamps[1..] } else { stamps };
         for stamps in loops {
             let mut of_kind: BTreeMap<&str, (f64, u32)> = BTreeMap::new();
-            let mut of_shader: HashMap<u32, (f64, u32)> = HashMap::new();
+            let mut of_shader: HashMap<u32, (f64, u32)> = HashMap::default();
             for l in built.steps.iter().flat_map(|(_, l)| l) {
                 let mut before = stamps[l.first as usize];
                 for &(at, kind, pso) in &l.stamps {

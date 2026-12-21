@@ -3,7 +3,7 @@
 //! the decay at the end of a submission. Buffers are in the common state
 //! between submissions, always, and are not kept here.
 
-use std::collections::HashMap;
+use crate::FastHashMap as HashMap;
 
 use super::wire::{ALL, Barrier, Cmd, Loc};
 

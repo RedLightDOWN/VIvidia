@@ -1,7 +1,7 @@
 //! Experiments on a list's commands: the same list with something left out
 //! or put otherwise.
 
-use std::collections::{HashMap, HashSet};
+use crate::{FastHashMap as HashMap, FastHashSet as HashSet};
 
 use super::wire::{ALL, Barrier, Cmd, NONE, Va, slot};
 
@@ -262,7 +262,7 @@ pub fn keep_clamped(cmds: Vec<Cmd>, clamps: &[Clamp]) -> Vec<Cmd> {
 pub fn skip_clamps(cmds: Vec<Cmd>, clamps: &[Clamp]) -> Vec<Cmd> {
     let scratches: HashSet<u32> = clamps.iter().map(|c| c.scratch).collect();
     let by_at: HashMap<usize, &Clamp> = clamps.iter().map(|c| (c.at, c)).collect();
-    let mut last: HashMap<u32, u64> = HashMap::new();
+    let mut last: HashMap<u32, u64> = HashMap::default();
     let mut out = Vec::with_capacity(cmds.len());
     for (at, c) in cmds.into_iter().enumerate() {
         if let Some(clamp) = by_at.get(&at) {
@@ -374,7 +374,7 @@ pub fn batch_clamps(
     };
     // What the last clamp into a scratch buffer clamped: source, offset,
     // kind.
-    let mut clamps: HashMap<u32, (u32, u64, u32)> = HashMap::new();
+    let mut clamps: HashMap<u32, (u32, u64, u32)> = HashMap::default();
     let (mut bound, mut constants, mut views) = (NONE, [0u32; 6], [(NONE, 0u64); 5]);
     let mut out: Vec<Cmd> = Vec::with_capacity(cmds.len());
     let mut open: Option<Batch> = None;
@@ -474,7 +474,7 @@ pub fn batch_clamps(
                     table,
                     at,
                     sources: Vec::new(),
-                    known: HashMap::new(),
+                    known: HashMap::default(),
                     n: 0,
                     base: done.scratch,
                 });
@@ -626,7 +626,7 @@ mod tests {
                 go()
             ]
         );
-        assert_eq!(skip_pipelines(list.clone(), &HashSet::new()), (list, 0));
+        assert_eq!(skip_pipelines(list.clone(), &HashSet::default()), (list, 0));
     }
 
     #[test]

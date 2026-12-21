@@ -792,6 +792,7 @@ fn execute_copy_batch(
     // SAFETY: lists are closed copy command lists referencing live buffers.
     unsafe {
         crate::submitzones::host(|| {
+            blackbox(BB_COPY_EXEC, n as u32);
             copy_queue.ExecuteCommandLists(&exec_lists[..n]);
             Ok(())
         })
@@ -1062,6 +1063,7 @@ fn submit_copy_refs_with(
                         emit_run(&cmd.list, r_idx, &mut local);
                     }
                     cmd.list.Close()?;
+                    blackbox(BB_COPY_EXEC, 1);
                     copy_queue.ExecuteCommandLists(&[Some(cmd.cmd.clone())]);
                     Ok(())
                 })
@@ -1102,6 +1104,7 @@ fn submit_copy_refs_with(
             crate::submitzones::host(|| -> windows::core::Result<()> {
                 emit_run(&cmd.list, r_idx, &mut local);
                 cmd.list.Close()?;
+                blackbox(BB_COPY_EXEC, 1);
                 copy_queue.ExecuteCommandLists(&[Some(cmd.cmd.clone())]);
                 Ok(())
             })
@@ -1353,6 +1356,7 @@ impl CopyWorkerState {
                                 crate::submitzones::host(|| -> windows::core::Result<()> {
                                     emit_run(&cmd.list, r_idx, &mut local_r);
                                     cmd.list.Close()?;
+                                    blackbox(BB_COPY_EXEC, 1);
                                     self.copy_queue.ExecuteCommandLists(&[Some(cmd.cmd.clone())]);
                                     Ok(())
                                 })
@@ -2793,6 +2797,31 @@ pub(crate) fn trail(what: impl FnOnce() -> String) {
     trail.push_back(entry);
 }
 
+pub(crate) const BB_PRESENT_START: u8 = 1;
+pub(crate) const BB_PRESENT_END: u8 = 2;
+pub(crate) const BB_COPY_EXEC: u8 = 3;
+pub(crate) const BB_QUEUE_EXEC: u8 = 4;
+pub(crate) const BB_RESIDENCY: u8 = 5;
+pub(crate) const BB_COMMIT_RES: u8 = 6;
+pub(crate) const BB_PSO_MAKE: u8 = 7;
+pub(crate) const BB_PRESENT_STAGE: u8 = 8;
+
+const BLACKBOX_LEN: usize = 64;
+static BLACKBOX_IDX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static BLACKBOX: [(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64); BLACKBOX_LEN] =
+    [const { (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)) }; BLACKBOX_LEN];
+
+/// Lock-free, allocation-free ring recording the last 32 host/driver events
+/// around [`now_us`], dumped only in [`removal_context`] on device removal.
+#[inline]
+pub(crate) fn blackbox(kind: u8, arg: u32) {
+    let slot = (BLACKBOX_IDX.fetch_add(1, Ordering::Relaxed) as usize) & (BLACKBOX_LEN - 1);
+    let ts_kind = (now_us() << 8) | (kind as u64);
+    let tid_arg = ((thread_id() as u64) << 32) | (arg as u64);
+    BLACKBOX[slot].0.store(ts_kind, Ordering::Relaxed);
+    BLACKBOX[slot].1.store(tid_arg, Ordering::Relaxed);
+}
+
 /// What the submitting thread is doing (0 nothing: between submissions,
 /// 1 preparing one, 2 waiting for the card to run it, 3 copying back what
 /// it wrote), the lists of that submission, and since when ([`now_us`]).
@@ -2842,8 +2871,15 @@ pub(crate) fn removal_context() -> String {
         2 => "waiting for the card to run a submission",
         _ => "copying back what a submission wrote",
     };
+    let removed_reason = host().map_or_else(
+        || "no host".to_owned(),
+        |h| match unsafe { h.device.GetDeviceRemovedReason() } {
+            Ok(()) => "S_OK".to_owned(),
+            Err(e) => format!("{:#010x} ({})", e.code().0 as u32, e.message()),
+        },
+    );
     let mut text = format!(
-        "the submitting thread was {phase}{card}, of {} lists, for {:.1} ms; {}; objects let go at once {} and after a running submission {}; submissions started {} finished {}",
+        "reason={removed_reason}; the submitting thread was {phase}{card}, of {} lists, for {:.1} ms; {}; objects let go at once {} and after a running submission {}; submissions started {} finished {}",
         SUBMITTING[1].load(Ordering::Relaxed),
         ms(SUBMITTING[2].load(Ordering::Relaxed)),
         crate::pipeline::removal_note(),
@@ -2856,6 +2892,39 @@ pub(crate) fn removal_context() -> String {
     let _ = write!(text, "; the last {} things done, newest last:", trail.len());
     for (at, thread, what) in trail.iter() {
         let _ = write!(text, "\n  {:.1} ms before, thread {thread}: {what}", ms(*at));
+    }
+    drop(trail);
+    let mut bb: Vec<(u64, u8, u32, u32)> = BLACKBOX
+        .iter()
+        .filter_map(|(a, b)| {
+            let ts_kind = a.load(Ordering::Relaxed);
+            if ts_kind == 0 {
+                return None;
+            }
+            let tid_arg = b.load(Ordering::Relaxed);
+            Some((
+                ts_kind >> 8,
+                (ts_kind & 0xff) as u8,
+                (tid_arg >> 32) as u32,
+                (tid_arg & 0xffff_ffff) as u32,
+            ))
+        })
+        .collect();
+    bb.sort_unstable_by_key(|e| e.0);
+    let _ = write!(text, "; blackbox (last {} events, newest last):", bb.len());
+    for (at, kind, tid, arg) in bb {
+        let name = match kind {
+            BB_PRESENT_START => "present_start",
+            BB_PRESENT_END => "present_end",
+            BB_COPY_EXEC => "copy_exec",
+            BB_QUEUE_EXEC => "queue_exec",
+            BB_RESIDENCY => "residency",
+            BB_COMMIT_RES => "commit_res",
+            BB_PSO_MAKE => "pso_make",
+            BB_PRESENT_STAGE => "present_stage",
+            _ => "unknown",
+        };
+        let _ = write!(text, "\n  {:.2} ms before, thread {tid}: {name}({arg:#x})", ms(at));
     }
     text
 }
@@ -2871,6 +2940,9 @@ pub(crate) fn log_removal_context() {
         return;
     }
     tracing::error!("device removal: {}", removal_context());
+    if let Some(h) = host() {
+        h.log_video_memory("at device removal");
+    }
     let line = match LINE.try_lock() {
         Ok(line) => line,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -4855,6 +4927,7 @@ impl PlanePass {
                 },
                 ..Default::default()
             };
+            blackbox(BB_PSO_MAKE, 1);
             let pipeline: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc)?;
             Ok((root, pipeline))
         }
@@ -11845,6 +11918,7 @@ impl Host {
         if let Err(error) = crate::residency::gate(&self.queues[queue]) {
             fail(format_args!("host submission blocked by GPU residency ({error})"));
         }
+        blackbox(BB_QUEUE_EXEC, ((queue as u32) << 16) | (lists.len() as u32));
         // SAFETY: closed lists and our queue.
         unsafe { self.queues[queue].ExecuteCommandLists(lists) };
     }
@@ -11859,6 +11933,7 @@ impl Host {
                 fail(format_args!("host submission blocked by GPU residency ({error})"));
             }
             let one = [Some(list)];
+            blackbox(BB_QUEUE_EXEC, ((queue as u32) << 16) | 1);
             // SAFETY: closed list and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(&one) };
         }
@@ -11876,6 +11951,7 @@ impl Host {
             if let Err(error) = crate::residency::gate(&self.queues[queue]) {
                 fail(format_args!("host submission blocked by GPU residency ({error})"));
             }
+            blackbox(BB_QUEUE_EXEC, ((queue as u32) << 16) | (lists.len() as u32));
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
         }
@@ -12419,6 +12495,7 @@ impl Host {
             if let Err(error) = crate::residency::gate(queue) {
                 fail(format_args!("host submission blocked by GPU residency ({error})"));
             }
+            blackbox(BB_QUEUE_EXEC, ((graphics as u32) << 16) | 1);
             queue.ExecuteCommandLists(&[Some(cmd)]);
             let caller = queue.Signal(fence, value);
             let host = queue
@@ -16024,9 +16101,12 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = what;
         // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
+        let waited = unsafe { WaitForSingleObject(event, INFINITE) };
+        if waited != windows::Win32::Foundation::WAIT_OBJECT_0 {
+            let err = windows::core::Error::from_thread();
+            fail(format_args!("card wait ({what}) failed ({waited:?}: {err})"));
+        }
     }
 }
 
@@ -16275,6 +16355,7 @@ impl Host {
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of an upload buffer.
         let made = unsafe {
+            blackbox(BB_COMMIT_RES, desc.Width as u32);
             self.device
                 .CreateCommittedResource(
                     &heap,
@@ -18942,6 +19023,7 @@ impl Host {
         if present_settle_mode() == PresentSettleMode::Always {
             settle_now(WHY_SYNC);
         }
+        blackbox(BB_PRESENT_STAGE, 1);
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -18990,6 +19072,7 @@ impl Host {
             }
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        blackbox(BB_PRESENT_STAGE, 2);
         // The window the swap chain was made for can be destroyed after it
         // (#1325: the title's first window went at frame 3 and another took
         // its place). Presents to a dead window show nothing, so the visible
@@ -19070,6 +19153,7 @@ impl Host {
         }
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
+            blackbox(BB_PRESENT_STAGE, 3);
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
@@ -19094,6 +19178,7 @@ impl Host {
                 Some(i) => &p.ahead[i].0,
                 None => &p.copy,
             };
+            blackbox(BB_PRESENT_STAGE, 4);
             copy.reset();
             let list = &copy.list;
             // Its card time under its own name; it goes with the
@@ -19158,6 +19243,7 @@ impl Host {
             }
             crate::cardzones::layer_close(list);
             copy.close();
+            blackbox(BB_PRESENT_STAGE, 5);
             let flown = match slot {
                 Some(i) => {
                     let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
@@ -19182,15 +19268,20 @@ impl Host {
             }
             {
                 let _zone = victory_tracy::zone!("swap chain Present");
+                blackbox(BB_PRESENT_STAGE, 6);
                 issue::drain(issue::Why::Present);
+                blackbox(BB_PRESENT_STAGE, 7);
                 let called = std::time::Instant::now();
+                blackbox(BB_PRESENT_START, u32::from(streamline));
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                presented(p.swap_chain.Present(0, present_flags()));
+                let present_hr = p.swap_chain.Present(0, present_flags());
+                presented(present_hr);
                 if streamline {
                     crate::slfg::after_present();
                 }
+                blackbox(BB_PRESENT_END, present_hr.0 as u32);
                 let dxgi_us = called.elapsed().as_micros() as u64;
                 if flown != 0 {
                     present_ahead(flown, air, std::time::Duration::from_micros(dxgi_us));
@@ -19760,6 +19851,7 @@ impl Host {
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
+            blackbox(BB_COMMIT_RES, desc.Width as u32);
             self.device
                 .CreateCommittedResource(
                     &heap,
