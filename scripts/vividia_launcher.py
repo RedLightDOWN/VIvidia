@@ -5369,7 +5369,9 @@ class LauncherApp(tk.Tk):
             self._vram_notice_shown = True
             self._show_vram_notice()
             return
-        if "nvidia" in det_gpu.lower() and not getattr(self, "_nv_heap_checked", False):
+        if any(k in det_gpu.lower() for k in ("nvidia", "rtx", "gtx", "geforce", "quadro", "titan")) and not getattr(
+            self, "_nv_heap_checked", False
+        ):
             self._nv_heap_checked = True
             try:
                 nv_out = subprocess.run(
