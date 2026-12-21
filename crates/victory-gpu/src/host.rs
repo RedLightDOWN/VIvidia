@@ -11056,7 +11056,7 @@ impl Host {
                 list.Close()?;
                 issue::drain(issue::Why::ReadNow);
                 let graphics = &self.queues[crate::queues::GRAPHICS];
-                graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
+                crate::residency::execute(graphics, &[Some(list.cast::<ID3D12CommandList>()?)])?;
                 graphics.Signal(fence, sent)?;
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
@@ -11206,7 +11206,7 @@ impl Host {
                     self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
                     crate::queues::WHY_SEND,
                 );
-                graphics.ExecuteCommandLists(&lists);
+                crate::residency::execute(graphics, &lists)?;
                 graphics.Signal(&fence, sent)?;
                 {
                     let mut mark = RELAY_FETCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -11644,7 +11644,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)])?;
                     self.card_sent(crate::queues::GRAPHICS);
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
@@ -11842,6 +11842,9 @@ impl Host {
             return;
         }
         crate::cardzones::sending(self, queue);
+        if let Err(error) = crate::residency::gate(&self.queues[queue]) {
+            fail(format_args!("host submission blocked by GPU residency ({error})"));
+        }
         // SAFETY: closed lists and our queue.
         unsafe { self.queues[queue].ExecuteCommandLists(lists) };
     }
@@ -11852,6 +11855,9 @@ impl Host {
             issue::put(self, issue::Call::One { on: self.queues[queue].clone(), list });
         } else {
             issue::drain(issue::Why::Call);
+            if let Err(error) = crate::residency::gate(&self.queues[queue]) {
+                fail(format_args!("host submission blocked by GPU residency ({error})"));
+            }
             let one = [Some(list)];
             // SAFETY: closed list and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(&one) };
@@ -11867,6 +11873,9 @@ impl Host {
             issue::put(self, issue::Call::Lists { queue, lists: lists.to_vec() });
         } else {
             issue::drain(issue::Why::Call);
+            if let Err(error) = crate::residency::gate(&self.queues[queue]) {
+                fail(format_args!("host submission blocked by GPU residency ({error})"));
+            }
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
         }
@@ -12373,7 +12382,7 @@ impl Host {
             let event = unsafe { CreateEventW(None, false, false, None) }?;
             // SAFETY: closed list and live caller fence on this graphics queue.
             let signal = unsafe {
-                self.queues[graphics].ExecuteCommandLists(&[Some(cmd)]);
+                crate::residency::execute(&self.queues[graphics], &[Some(cmd)])?;
                 self.queues[graphics].Signal(fence, value)
             };
             // SAFETY: both the event and caller fence stay live through the wait.
@@ -12407,6 +12416,9 @@ impl Host {
         let queue = &self.queues[graphics];
         // SAFETY: closed list, caller fence and host fence are live.
         let (caller, host) = unsafe {
+            if let Err(error) = crate::residency::gate(queue) {
+                fail(format_args!("host submission blocked by GPU residency ({error})"));
+            }
             queue.ExecuteCommandLists(&[Some(cmd)]);
             let caller = queue.Signal(fence, value);
             let host = queue
@@ -18923,6 +18935,7 @@ impl Host {
         let t_tier = std::time::Instant::now();
         crate::tier_profile::on_frame(frame);
         let tier_us = t_tier.elapsed().as_micros() as u64;
+        crate::descriptor::host::retry_paging_slots();
         let t_flush_copy = std::time::Instant::now();
         self.flush_copy_worker();
         let flush_copy_us = t_flush_copy.elapsed().as_micros() as u64;

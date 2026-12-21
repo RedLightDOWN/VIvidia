@@ -328,6 +328,7 @@ impl Drop for Heap {
         // Both caches are keyed by the HostHeap's address, which a later
         // Box<Heap> may reuse. Drop them before this heap's fields go.
         if let Some(Some(host)) = self.host.get() {
+            host.forget_paging_slots();
             crate::draw::forget_heap(host);
             crate::memory::forget_heap(host);
         }

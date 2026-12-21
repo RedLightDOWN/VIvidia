@@ -252,6 +252,48 @@ DEFAULT_CONFIG = {
     "heap_direct": True,
     "fast_warmup": False,
     "preload": False,
+    "keep_gfx_pipelines": True,
+    "async_resident": True,
+    "bufahead": True,
+    "wcdemand_fast": True,
+    "texheap_fast_search": True,
+    "guest_read_fast": True,
+    "inflate_cache_mb": "auto",
+    "wc_keep_mb": "64",
+    "cores_mode": "free",
+    "pipeline_drop_ms": "3000",
+    "tex_detail": "auto",
+    "copy_par_threads": "4",
+    "wait_spin_us": "0",
+    "prio_boost": "default",
+    "keep_drawn_pipelines": True,
+    "opt_copy_batch": True,
+    "opt_view_mirror": True,
+    "opt_list_reuse": True,
+    "opt_release_held": True,
+    "opt_skip_untouched_lists": True,
+    "fast_heap_tables": True,
+    "heapfeed_dedup": True,
+    "cull_first": True,
+    "desc_memo": True,
+    "desc_list_reuse": False,
+    "copy_memo": False,
+    "mips_read_pool": True,
+    "f16_native": True,
+    "gfx_reg_opt": False,
+    "opt_rt_prebuild": True,
+    "opt_rt_kept": True,
+    "opt_rt_oneread": True,
+    "opt_rt_local": True,
+    "rt_fast_read": True,
+    "rt_fast_trace": True,
+    "async_copy_submit": True,
+    "copy_parallel": True,
+    "copy_slabs": True,
+    "submit_thread": True,
+    "reflex_sleep": True,
+    "no_tearing": False,
+    "simd_fma": False,
     "vram_notice_ack": False,
     "extra_args": "",
 }
@@ -380,6 +422,130 @@ I18N = {
         "sw_heapdirect": "堆直写条带 (HEAP_DIRECT)",
         "sw_fast": "加速首次管线编译",
         "sw_preload": "启动前完整预加载着色器",
+        "subtab_basic": "基础设置",
+        "subtab_pipeline": "管线与光追",
+        "subtab_memory": "显存与拷贝",
+        "subtab_threading": "线程与延迟",
+        "sec_pipe_gpu": "GPU 命令、描述符与着色器优化",
+        "sec_pipe_rt": "光线追踪 (RT) CPU 优化",
+        "sec_mem_tuning": "显存、纹理与拷贝参数调优",
+        "sec_mem_switches": "显存分页、拷贝与传输开关",
+        "sec_thr_tuning": "CPU 调度、自旋与回收延迟",
+        "sec_thr_switches": "提交线程、Reflex 与 SIMD 开关",
+        "tex_detail": "纹理细节降档 (TEXTURE_DETAIL)",
+        "tex_detail_opts": ["自动 (8GB显存自动保护)", "0 · 完整画质 (Full)", "1 · 降 1 档 Mip", "2 · 降 2 档 Mip"],
+        "copy_par_threads": "并行拷贝录制线程数 (COPY_PARALLEL_THREADS)",
+        "copy_par_threads_opts": ["4 线程 (默认)", "2 线程", "1 线程"],
+        "wait_spin_us": "等待对象短自旋 (WAIT_SPIN_US)",
+        "wait_spin_us_opts": ["0 μs (默认关闭)", "50 μs", "150 μs", "500 μs"],
+        "prio_boost": "进程唤醒优先级提升 (PRIORITY_BOOST)",
+        "prio_boost_opts": ["默认 (跟随系统)", "keep (保持唤醒提升)", "off (禁用提升)"],
+        "sw_keep_drawn": "保留历史绘制管线 (KEEP_DRAWN_PIPELINES)",
+        "sw_opt_copy_batch": "拷贝上传合批 (OPT_COPY_BATCH)",
+        "sw_opt_view_mirror": "描述符视图镜像快路径 (OPT_VIEW_MIRROR)",
+        "sw_opt_list_reuse": "命令列表回收复用 (OPT_LIST_REUSE)",
+        "sw_opt_release_held": "预算内释放过渡资源 (OPT_RELEASE_HELD)",
+        "sw_opt_skip_lists": "跳过未修改命令列表 (OPT_SKIP_UNTOUCHED_LISTS)",
+        "sw_fast_heap_tables": "快速堆表缓存 (FAST_HEAP_TABLES)",
+        "sw_heapfeed_dedup": "堆馈送状态去重 (HEAPFEED_DEDUP)",
+        "sw_cull_first": "剔除链优先等待 (CULL_FIRST)",
+        "sw_desc_memo": "描述符表记录词记忆 (DESC_MEMO)",
+        "sw_desc_list_reuse": "按内容复用描述符列表 (DESC_LIST_REUSE)",
+        "sw_copy_memo": "弱影拷贝记忆 (COPY_MEMO)",
+        "sw_mips_read_pool": "Mip 读取缓冲池复用 (MIPS_READ_POOL)",
+        "sw_f16_native": "原生 16 位浮点窄化 (F16_NATIVE)",
+        "sw_gfx_reg_opt": "图形寄存器调度优化 (GFX_REG_OPT)",
+        "sw_opt_rt_prebuild": "RT PrebuildInfo 缓存 (OPT_RT_PREBUILD_MEMO)",
+        "sw_opt_rt_kept": "复用常驻加速结构 (OPT_RT_KEPT_PLACE)",
+        "sw_opt_rt_oneread": "合并读取 RT 头与几何 (OPT_RT_ONE_READ)",
+        "sw_opt_rt_local": "RT 线程局部缓存 (OPT_RT_SAID_LOCAL)",
+        "sw_rt_fast_read": "RT VEH 快速内存读取 (RT_FAST_READ)",
+        "sw_rt_fast_trace": "TLAS 快速追踪提升 (RT_FAST_TRACE)",
+        "sw_async_copy_sub": "异步拷贝提交 (ASYNC_COPY_SUBMIT)",
+        "sw_copy_parallel": "多线程并行拷贝录制 (COPY_PARALLEL)",
+        "sw_copy_slabs": "拷贝 Slab 内存合并 (COPY_SLABS)",
+        "sw_submit_thread": "独立 GPU 提交线程 (SUBMIT_THREAD)",
+        "sw_reflex_sleep": "Reflex 帧前 CPU 休眠 (REFLEX_SLEEP)",
+        "sw_no_tearing": "禁用 Tearing 强制合成显示 (NO_TEARING)",
+        "sw_simd_fma": "SIMD 启用 FMA 指令 (SIMD_FMA)",
+        "inflate_cache": "解压纹理缓存上限 (INFLATE_CACHE_MB)",
+        "inflate_cache_opts": ["自动 (推荐 · 8GB显存=256MB)", "禁用 (0 MB)", "192 MB", "256 MB", "512 MB", "768 MB"],
+        "wc_keep": "写合并回读保留池 (WC_KEEP)",
+        "wc_keep_opts": ["64 MB (默认)", "0 MB (禁用)", "32 MB", "128 MB"],
+        "cores_mode": "CPU 核心调度策略 (VICTORY_CORES)",
+        "cores_mode_opts": ["free (默认 · 均衡无锁)", "fast (实验 · 激进调度)"],
+        "pipeline_drop": "空闲管线回收延迟 (PIPELINE_DROP_MS)",
+        "pipeline_drop_opts": ["3000 ms (默认)", "0 ms (立即释放)", "5000 ms (延长保留)"],
+        "sw_keep_gfx": "保留已编译图形管线 (KEEP_GRAPHICS_PIPELINES)",
+        "sw_async_res": "异步纹理驻留分页 (ASYNC_RESIDENT)",
+        "sw_bufahead": "缓冲预读管线化 (BUFFER_AHEAD)",
+        "sw_wcdemand_fast": "WC 按需回退加速 (WCDEMAND_FAST)",
+        "sw_texheap_fast": "纹理堆快速查找 (TEXHEAP_FAST_SEARCH)",
+        "sw_guest_read": "Guest 内存快速读取 (GUEST_READ_FAST)",
+        "tips": {
+            "victory": "【作用】指定 Victory 转译层主程序 (victory.exe) 路径。\n【调参指南】默认自动指向发布目录，仅在测试自编译版本或替换驱动时修改。",
+            "game": "【作用】指定目标游戏主程序 (.exe) 路径。\n【调参指南】选择对应版本游戏可执行文件；启动器会结合它自动检测输出缩放与目录。",
+            "console": "【作用】模拟的主机型号环境（Xbox Series X / PS5），决定游戏内按键图标与主机端渲染路径。\n【调参指南】Xbox Series X 为当前默认推荐；若偏好 PS5 图标提示或测试对应路径可切换。",
+            "disp": "【作用】游戏窗口显示模式：无边框全屏或独占全屏。\n【调参指南】推荐使用“无边框全屏”，切屏稳定且配合 DLSS FG 兼容性最佳。",
+            "res": "【作用】游戏虚拟输出分辨率（如 2560×1440 或 3840×2160）。\n【调参指南】建议与显示器实际像素一致以实现 1:1 点对点；8GB 显存显卡强烈建议不超过 1440p。",
+            "fps": "【作用】限制主机端基础帧率上限。\n【调参指南】推荐 60 FPS（开启 2× 超帧即可输出 120 FPS）；选择 120 FPS 在部分场景可能触发帧率低谷。",
+            "dlss": "【作用】NVIDIA DLSS 超分辨率缩放质量档位。\n【调参指南】推荐“质量 (Quality)”兼顾清晰度与性能；8GB 显存或高分辨率下可降为“平衡/性能”。",
+            "fg": "【作用】DLSS 帧生成 (Frame Generation) 倍率。\n【调参指南】RTX 40 系推荐 2×，RTX 50 系支持 3×/4×；若追求最低延迟或排查卡顿可关闭。",
+            "fg_type": "【作用】超帧插帧模型版本（v2 与 v1）。\n【调参指南】v2 画质更清晰、伪影更少，作为默认首选；仅在特定显卡出现异常时切回 v1。",
+            "fg_backend": "【作用】帧生成底层调度后端（Streamline 或 NGX）。\n【调参指南】必须优先保持 Streamline，关闭或切换 NGX 容易导致部分系统闪退或帧率下降。",
+            "sw_autofit": "【作用】当窗口客户区小于所选分辨率时自动适配并关闭居中。\n【调参指南】建议保持开启，可避免 Windows 缩放模糊与超帧节奏异常。",
+            "sw_rt": "【作用】启用硬件级光线追踪反射与全局光照。\n【调参指南】画质核心开关；仅在 8GB 显存极度吃紧或排查渲染异常时尝试关闭。",
+            "sw_fast": "【作用】加速首次运行时的着色器/管线编译（FAST_PIPELINE_WARMUP）。\n【调参指南】仅在首次进游戏严重卡顿时开启；日常已有缓存时保持关闭更稳定。",
+            "sw_preload": "【作用】启动进入世界前预先编译全部已知着色器（PRELOAD_SHADERS）。\n【调参指南】可消除跑图初见卡顿，但会延长启动等待时间，按需开启。",
+            "inflate_cache": "【作用】控制纹理流式解压缓存大小（VICTORY_INFLATE_CACHE_MB）。\n【调参指南】保持“自动”即可：≤8GB 显存自动限制为 256 MB 防止爆显存，大显存自动放宽。",
+            "wc_keep": "【作用】CPU 写合并 (Write-Combined) 回读内存保留池上限（VICTORY_WC_KEEP）。\n【调参指南】默认 64 MB 平衡内存与卡顿；内存紧张可降为 32 MB，频繁上传大图可试 128 MB。",
+            "cores_mode": "【作用】控制 Victory 任务线程的核心调度策略（VICTORY_CORES）。\n【调参指南】“free”为默认稳定模式；“fast”更激进但部分 CPU/场景可能引入波动，仅用于性能对比测试。",
+            "pipeline_drop": "【作用】未使用的图形管线在内存中保留的延迟毫秒数（VICTORY_PIPELINE_DROP_MS）。\n【调参指南】默认 3000 ms 防止反复重建卡顿；设为 0 可立即回收内存，5000 ms 可减少长场景重建。",
+            "sw_keep_gfx": "【作用】常驻保留已编译图形管线（VICTORY_KEEP_GRAPHICS_PIPELINES）。\n【调参指南】强烈建议保持开启，可显著减少视角快速转动或切场景时的管线重建卡顿。",
+            "sw_async_res": "【作用】将纹理显存驻留分页移至后台异步执行（VICTORY_ASYNC_RESIDENT）。\n【调参指南】默认开启，配合 8GB 低显存保护避免主渲染线程等待；仅在排查纹理闪烁时关闭对比。",
+            "sw_bufahead": "【作用】提前预读并管线化动态缓冲区上传（VICTORY_BUFFER_AHEAD）。\n【调参指南】默认开启以提升帧时间稳定性；除非排查缓冲区异常否则无需关闭。",
+            "sw_wcdemand_fast": "【作用】加速 Write-Combined 内存按需回退拷贝路径（VICTORY_WCDEMAND_FAST）。\n【调参指南】默认开启可降低 CPU 等待 GPU 同步的开销。",
+            "sw_texheap_fast": "【作用】启用纹理堆空闲块快速索引查找（VICTORY_TEXHEAP_FAST_SEARCH）。\n【调参指南】默认开启可大幅降低纹理池分配耗时。",
+            "sw_guest_read": "【作用】使用优化后的 Guest 内存直读路径（VICTORY_GUEST_READ_FAST）。\n【调参指南】默认开启提升 HLE 内存读取吞吐；遇到极少数兼容问题时可尝试关闭。",
+            "sw_copytop": "【作用】将顶层资源拷贝任务分发到高性能队列（COPY_TOP_LEVEL）。\n【调参指南】默认开启提升资源上传吞吐，一般无需改动。",
+            "sw_objdirect": "【作用】绕过中间缓存直接提交主机端渲染对象（OBJECT_DIRECT）。\n【调参指南】默认开启可减少 CPU 拷贝与管理开销。",
+            "sw_copies_gfx": "【作用】在图形队列上执行特定同步拷贝（COPIES_ON_GRAPHICS）。\n【调参指南】默认开启可减少跨队列屏障等待，提升帧率连贯性。",
+            "sw_sendprep": "【作用】提前准备并批量提交已就绪命令组（SEND_AS_PREPARED）。\n【调参指南】默认开启降低驱动提交延迟。",
+            "sw_v2dedup": "【作用】对重复的管线/描述符绑定状态进行去重（V2_BIND_DEDUP）。\n【调参指南】默认开启可减少冗余状态切换开销。",
+            "sw_heapdirect": "【作用】按条带直写显存堆，降低小块分配碎片（HEAP_DIRECT）。\n【调参指南】默认开启提升大场景显存分配效率。",
+            "tex_detail": "【作用】控制全局纹理 Mip 细节降档（VICTORY_TEXTURE_DETAIL）。\n【调参指南】保持“自动”即可：≤8GB 显存会自动降 1 档防爆显存；显存充足可强制设为 0（Full）。",
+            "copy_par_threads": "【作用】并发录制拷贝命令列表的线程数量（VICTORY_COPY_PARALLEL_THREADS）。\n【调参指南】默认 4 线程吞吐最高；核心较少的老 CPU 可降为 2 线程减少争抢。",
+            "wait_spin_us": "【作用】单对象同步等待前短自旋微秒数（VICTORY_WAIT_SPIN_US）。\n【调参指南】默认 0 关闭最省电；高刷或排查微小同步延迟时可试 50~150 μs。",
+            "prio_boost": "【作用】控制游戏线程唤醒时的操作系统优先级提升（VICTORY_PRIORITY_BOOST）。\n【调参指南】默认跟随系统；若后台有重负载导致帧时间抖动，可设为 keep 保持唤醒提升。",
+            "sw_keep_drawn": "【作用】保留之前绘制过的所有图形管线（VICTORY_KEEP_DRAWN_PIPELINES）。\n【调参指南】默认开启可减少回头重游区域时的二次编译卡顿。",
+            "sw_opt_copy_batch": "【作用】合并相邻拷贝上传批次（VICTORY_OPT_COPY_BATCH）。\n【调参指南】默认开启，大幅降低零碎上传驱动开销。",
+            "sw_opt_view_mirror": "【作用】启用描述符视图镜像快路径（VICTORY_OPT_VIEW_MIRROR）。\n【调参指南】默认开启，加速频繁描述符视图更新。",
+            "sw_opt_list_reuse": "【作用】重置并循环复用已提交命令列表（VICTORY_OPT_LIST_REUSE）。\n【调参指南】默认开启，减少每帧命令分配器重建成本。",
+            "sw_opt_release_held": "【作用】在帧预算内异步释放过渡持有资源（VICTORY_OPT_RELEASE_HELD）。\n【调参指南】默认开启，避免集中析构造成单帧掉帧。",
+            "sw_opt_skip_lists": "【作用】跳过未产生修改的命令列表重录（VICTORY_OPT_SKIP_UNTOUCHED_LISTS）。\n【调参指南】默认开启，节省大量重复 CPU 录制时间。",
+            "sw_fast_heap_tables": "【作用】缓存当前列表与描述符堆绑定表（VICTORY_FAST_HEAP_TABLES）。\n【调参指南】默认开启，减少高 DrawCall 场景的查表耗时。",
+            "sw_heapfeed_dedup": "【作用】对重复的堆馈送写入进行去重（VICTORY_HEAPFEED_DEDUP）。\n【调参指南】默认开启，降低冗余描述符写入。",
+            "sw_cull_first": "【作用】让剔除计算链优先等待其管线就绪（VICTORY_CULL_FIRST）。\n【调参指南】默认开启，防止剔除阶段被跳过导致异常渲染或闪烁。",
+            "sw_desc_memo": "【作用】按记录词缓存描述符表（VICTORY_DESC_MEMO）。\n【调参指南】默认开启（约命中 55% 表项），显著减少重复翻译。",
+            "sw_desc_list_reuse": "【作用】按表内容进一步全局复用描述符列表（VICTORY_DESC_LIST_REUSE）。\n【调参指南】默认关闭（DESC_MEMO 已覆盖多数场景）；追求极限 CPU 节省可开启对比。",
+            "sw_copy_memo": "【作用】启用每命令列表弱影拷贝记忆缓存（VICTORY_COPY_MEMO）。\n【调参指南】默认关闭以节省 TLS/缓存开销；拷贝极度密集时可尝试开启。",
+            "sw_mips_read_pool": "【作用】复用纹理 Mip 回读暂存缓冲池（VICTORY_MIPS_READ_POOL）。\n【调参指南】默认开启，减少纹理流式回读时的临时显存/内存分配开销。",
+            "sw_f16_native": "【作用】使用原生 16 位浮点窄化指令序列（VICTORY_F16_NATIVE）。\n【调参指南】默认开启（仅 19~24 条指令）；关闭会退回 43 条模拟指令，仅作兼容排查。",
+            "sw_gfx_reg_opt": "【作用】启用图形着色器寄存器/调度额外优化（VICTORY_GFX_REG_OPT）。\n【调参指南】默认关闭以保证最佳稳定性；实验性对比可开启。",
+            "sw_opt_rt_prebuild": "【作用】缓存光追加速结构预构建尺寸信息（VICTORY_OPT_RT_PREBUILD_MEMO）。\n【调参指南】默认开启，避免每帧重复查询驱动。",
+            "sw_opt_rt_kept": "【作用】复用常驻加速结构的显存缓冲与跨度（VICTORY_OPT_RT_KEPT_PLACE）。\n【调参指南】默认开启，大幅降低光追场景内存抖动。",
+            "sw_opt_rt_oneread": "【作用】合并单次读取 RT 头部与几何描述符（VICTORY_OPT_RT_ONE_READ）。\n【调参指南】默认开启，减少跨内存读取往返次数。",
+            "sw_opt_rt_local": "【作用】为光追加速结构遍历启用线程局部缓存（VICTORY_OPT_RT_SAID_LOCAL）。\n【调参指南】默认开启，减少多线程锁竞争。",
+            "sw_rt_fast_read": "【作用】对光追几何数据使用 VEH 保护直读（VICTORY_RT_FAST_READ）。\n【调参指南】默认开启，显著加快 RT 构建期数据读取。",
+            "sw_rt_fast_trace": "【作用】提升 TLAS 加速结构追踪优先级（VICTORY_RT_FAST_TRACE）。\n【调参指南】默认开启，降低光追场景 CPU 准备耗时。",
+            "sw_async_copy_sub": "【作用】在独立拷贝队列异步提交传输任务（VICTORY_ASYNC_COPY_SUBMIT）。\n【调参指南】默认开启，减少主图形队列等待拷贝阻塞。",
+            "sw_copy_parallel": "【作用】启用多线程并行录制拷贝命令列表（VICTORY_COPY_PARALLEL）。\n【调参指南】默认开启，明显加快大贴图加载与场景切换速度。",
+            "sw_copy_slabs": "【作用】使用大块 Slab 池合并零碎拷贝缓冲（VICTORY_COPY_SLABS）。\n【调参指南】默认开启，降低显存碎片与创建开销。",
+            "sw_submit_thread": "【作用】将 GPU 队列提交卸载到专用提交线程（VICTORY_SUBMIT_THREAD）。\n【调参指南】默认开启，释放主渲染线程；仅在排查时序问题时关闭。",
+            "sw_reflex_sleep": "【作用】执行 NVIDIA Reflex 帧前 CPU 休眠降延迟（VICTORY_REFLEX_SLEEP）。\n【调参指南】默认开启；若发现超帧步调受限或帧率偏低，可尝试关闭（仍保留 PCL 标记）。",
+            "sw_no_tearing": "【作用】禁用 DXGI ALLOW_TEARING 并强制合成无边框模式（VICTORY_NO_TEARING）。\n【调参指南】默认关闭以保持低延迟 VRR/独立翻转；仅在切换全屏出现黑屏/无信号或撕裂异常时开启。",
+            "sw_simd_fma": "【作用】在音频/数学 SIMD 内核中启用 FMA 融合乘加（VICTORY_SIMD_FMA）。\n【调参指南】默认关闭以保持按位一致；支持 AVX2/FMA 的 CPU 可开启略微提升音频/向量吞吐。",
+        },
         "wp_title": "壁纸库与动态主题配色",
         "wp_badge": "主题色",
         "wp_add": "+ 添加本地图片",
@@ -503,6 +669,130 @@ I18N = {
         "sw_heapdirect": "Direct Heap Stripes (HEAP_DIRECT)",
         "sw_fast": "Fast First-Run Pipeline Compile",
         "sw_preload": "Full Shader Preload on Start",
+        "subtab_basic": "Basic",
+        "subtab_pipeline": "Pipeline & RT",
+        "subtab_memory": "Memory & Copy",
+        "subtab_threading": "Threads & Latency",
+        "sec_pipe_gpu": "GPU Commands, Descriptors & Shader Optimizations",
+        "sec_pipe_rt": "Ray Tracing (RT) CPU Optimizations",
+        "sec_mem_tuning": "Memory, Texture & Copy Tuning",
+        "sec_mem_switches": "Residency, Paging & Copy Switches",
+        "sec_thr_tuning": "CPU Scheduling, Spin & Drop Delays",
+        "sec_thr_switches": "Submit Thread, Reflex & SIMD Switches",
+        "tex_detail": "Texture Detail Level (TEXTURE_DETAIL)",
+        "tex_detail_opts": ["Auto (8GB VRAM Guard)", "0 · Full Detail", "1 · 1 Level Down", "2 · 2 Levels Down"],
+        "copy_par_threads": "Parallel Copy Threads (COPY_PARALLEL_THREADS)",
+        "copy_par_threads_opts": ["4 Threads (Default)", "2 Threads", "1 Thread"],
+        "wait_spin_us": "Wait Poll Spin (WAIT_SPIN_US)",
+        "wait_spin_us_opts": ["0 μs (Default Off)", "50 μs", "150 μs", "500 μs"],
+        "prio_boost": "Process Wake Priority Boost (PRIORITY_BOOST)",
+        "prio_boost_opts": ["Default (OS Controlled)", "keep (Preserve Wake Boost)", "off (Disable Boost)"],
+        "sw_keep_drawn": "Keep Drawn Pipelines (KEEP_DRAWN_PIPELINES)",
+        "sw_opt_copy_batch": "Copy Upload Batching (OPT_COPY_BATCH)",
+        "sw_opt_view_mirror": "Descriptor View Mirror (OPT_VIEW_MIRROR)",
+        "sw_opt_list_reuse": "Command List Reuse (OPT_LIST_REUSE)",
+        "sw_opt_release_held": "Release Held Resources (OPT_RELEASE_HELD)",
+        "sw_opt_skip_lists": "Skip Untouched Lists (OPT_SKIP_UNTOUCHED_LISTS)",
+        "sw_fast_heap_tables": "Fast Heap Table Cache (FAST_HEAP_TABLES)",
+        "sw_heapfeed_dedup": "Heapfeed Dedup (HEAPFEED_DEDUP)",
+        "sw_cull_first": "Cull Chain Priority (CULL_FIRST)",
+        "sw_desc_memo": "Descriptor Word Memo (DESC_MEMO)",
+        "sw_desc_list_reuse": "Descriptor Content Reuse (DESC_LIST_REUSE)",
+        "sw_copy_memo": "Weak Shadow Copy Memo (COPY_MEMO)",
+        "sw_mips_read_pool": "Pooled Mip Read Buffers (MIPS_READ_POOL)",
+        "sw_f16_native": "Native F16 Narrowing (F16_NATIVE)",
+        "sw_gfx_reg_opt": "Gfx Register Opt (GFX_REG_OPT)",
+        "sw_opt_rt_prebuild": "RT PrebuildInfo Cache (OPT_RT_PREBUILD_MEMO)",
+        "sw_opt_rt_kept": "Reuse Kept RT Buffers (OPT_RT_KEPT_PLACE)",
+        "sw_opt_rt_oneread": "Coalesced RT Header Read (OPT_RT_ONE_READ)",
+        "sw_opt_rt_local": "RT Thread-Local Cache (OPT_RT_SAID_LOCAL)",
+        "sw_rt_fast_read": "RT VEH Fast Read (RT_FAST_READ)",
+        "sw_rt_fast_trace": "TLAS Fast Trace (RT_FAST_TRACE)",
+        "sw_async_copy_sub": "Async Copy Submit (ASYNC_COPY_SUBMIT)",
+        "sw_copy_parallel": "Parallel Copy Recording (COPY_PARALLEL)",
+        "sw_copy_slabs": "Copy Slab Pooling (COPY_SLABS)",
+        "sw_submit_thread": "Dedicated Submit Thread (SUBMIT_THREAD)",
+        "sw_reflex_sleep": "Reflex Pre-Tick Sleep (REFLEX_SLEEP)",
+        "sw_no_tearing": "Disable Tearing / Force Composed (NO_TEARING)",
+        "sw_simd_fma": "SIMD FMA Instructions (SIMD_FMA)",
+        "inflate_cache": "Inflate Texture Cache Cap (INFLATE_CACHE_MB)",
+        "inflate_cache_opts": ["Auto (Recommended · 256MB on ≤8GB)", "Disabled (0 MB)", "192 MB", "256 MB", "512 MB", "768 MB"],
+        "wc_keep": "WC Readback Keep Pool (WC_KEEP)",
+        "wc_keep_opts": ["64 MB (Default)", "0 MB (Disabled)", "32 MB", "128 MB"],
+        "cores_mode": "CPU Core Scheduling (VICTORY_CORES)",
+        "cores_mode_opts": ["free (Default · Balanced)", "fast (Experimental · Aggressive)"],
+        "pipeline_drop": "Idle Pipeline Drop Delay (PIPELINE_DROP_MS)",
+        "pipeline_drop_opts": ["3000 ms (Default)", "0 ms (Immediate)", "5000 ms (Extended)"],
+        "sw_keep_gfx": "Keep Compiled Graphics Pipelines (KEEP_GRAPHICS_PIPELINES)",
+        "sw_async_res": "Async Texture Residency Paging (ASYNC_RESIDENT)",
+        "sw_bufahead": "Buffer-Ahead Upload Pipelining (BUFFER_AHEAD)",
+        "sw_wcdemand_fast": "Fast WC On-Demand Fallback (WCDEMAND_FAST)",
+        "sw_texheap_fast": "Fast Texture Heap Lookup (TEXHEAP_FAST_SEARCH)",
+        "sw_guest_read": "Fast Guest Memory Read (GUEST_READ_FAST)",
+        "tips": {
+            "victory": "[Function] Path to the Victory translation layer executable (victory.exe).\n[Tuning] Leave at default unless testing a custom build or swapped driver.",
+            "game": "[Function] Path to the target game executable (.exe).\n[Tuning] Select your game binary; used for launch and automatic scaling checks.",
+            "console": "[Function] Emulated console profile (Xbox Series X / PS5), affecting in-game prompts and console paths.\n[Tuning] Xbox Series X is recommended; switch to PS5 for DualSense glyphs or testing.",
+            "disp": "[Function] Window presentation mode: Borderless or Exclusive Fullscreen.\n[Tuning] Borderless is recommended for smooth alt-tabbing and best DLSS FG compatibility.",
+            "res": "[Function] Virtual console output resolution.\n[Tuning] Match your monitor for 1:1 pixel clarity; ≤1440p is strongly advised on 8 GB GPUs.",
+            "fps": "[Function] Base console frame-rate cap.\n[Tuning] 60 FPS is recommended (2x FG yields 120 FPS); 120 FPS may cause frame-time dips in heavy scenes.",
+            "dlss": "[Function] NVIDIA DLSS Super Resolution quality preset.\n[Tuning] Quality is recommended; step down to Balanced/Performance on 8 GB GPUs or 4K.",
+            "fg": "[Function] DLSS Frame Generation multiplier.\n[Tuning] 2x for RTX 40, up to 3x/4x for RTX 50; set Off to minimize input latency.",
+            "fg_type": "[Function] Frame Generation interpolation model (v2 vs v1).\n[Tuning] Keep v2 for sharper motion and fewer artifacts unless troubleshooting.",
+            "fg_backend": "[Function] Frame Generation backend (Streamline or NGX).\n[Tuning] Keep Streamline; NGX can cause crashes or lower FPS on some setups.",
+            "sw_autofit": "[Function] Fits output to client area and disables centering when the window is smaller.\n[Tuning] Keep ON to avoid blurry Windows scaling and broken FG pacing.",
+            "sw_rt": "[Function] Enables hardware Ray Tracing reflections and global illumination.\n[Tuning] Core visual feature; only disable if 8 GB VRAM is exhausted or debugging.",
+            "sw_fast": "[Function] Speeds up first-run shader/pipeline compilation (FAST_PIPELINE_WARMUP).\n[Tuning] Enable only if first launch stutters heavily; keep OFF once cached.",
+            "sw_preload": "[Function] Pre-compiles known shaders before entering the world (PRELOAD_SHADERS).\n[Tuning] Eliminates first-sight stutters at the cost of longer startup wait.",
+            "inflate_cache": "[Function] Caps decompressed texture staging cache (VICTORY_INFLATE_CACHE_MB).\n[Tuning] Keep Auto (caps to 256 MB on ≤8 GB GPUs to prevent VRAM spills).",
+            "wc_keep": "[Function] Write-Combined readback memory pool limit (VICTORY_WC_KEEP).\n[Tuning] 64 MB is balanced; lower to 32 MB if RAM is tight or try 128 MB for heavy streaming.",
+            "cores_mode": "[Function] Controls Victory worker core scheduling policy (VICTORY_CORES).\n[Tuning] 'free' is the stable default; 'fast' is aggressive and may vary by CPU.",
+            "pipeline_drop": "[Function] Delay before dropping idle graphics pipelines (VICTORY_PIPELINE_DROP_MS).\n[Tuning] 3000 ms avoids rebuild hitches; 0 frees memory immediately; 5000 retains longer.",
+            "sw_keep_gfx": "[Function] Retains compiled graphics pipelines in memory (VICTORY_KEEP_GRAPHICS_PIPELINES).\n[Tuning] Keep ON to avoid camera-pan and area-transition shader hitches.",
+            "sw_async_res": "[Function] Offloads texture residency paging to background threads (VICTORY_ASYNC_RESIDENT).\n[Tuning] Keep ON for smoother frame pacing and 8 GB VRAM spill protection.",
+            "sw_bufahead": "[Function] Pipelines buffer-ahead uploads (VICTORY_BUFFER_AHEAD).\n[Tuning] Keep ON for steadier frame times; disable only when diagnosing buffer issues.",
+            "sw_wcdemand_fast": "[Function] Accelerates Write-Combined on-demand fallback copies (VICTORY_WCDEMAND_FAST).\n[Tuning] Keep ON to reduce CPU/GPU synchronization stalls.",
+            "sw_texheap_fast": "[Function] Uses fast free-block lookup in texture heaps (VICTORY_TEXHEAP_FAST_SEARCH).\n[Tuning] Keep ON to cut texture pool allocation overhead.",
+            "sw_guest_read": "[Function] Uses optimized fast guest memory read path (VICTORY_GUEST_READ_FAST).\n[Tuning] Keep ON for higher HLE memory throughput.",
+            "sw_copytop": "[Function] Dispatches top-level copies efficiently (COPY_TOP_LEVEL).\n[Tuning] Keep ON for faster resource upload throughput.",
+            "sw_objdirect": "[Function] Submits host render objects directly (OBJECT_DIRECT).\n[Tuning] Keep ON to reduce CPU staging overhead.",
+            "sw_copies_gfx": "[Function] Runs eligible copies on the graphics queue (COPIES_ON_GRAPHICS).\n[Tuning] Keep ON to minimize cross-queue barrier waits.",
+            "sw_sendprep": "[Function] Pre-prepares and batches command submissions (SEND_AS_PREPARED).\n[Tuning] Keep ON to lower driver submission latency.",
+            "sw_v2dedup": "[Function] Deduplicates redundant binding states (V2_BIND_DEDUP).\n[Tuning] Keep ON to cut redundant descriptor/state switches.",
+            "sw_heapdirect": "[Function] Uses direct heap stripes for allocations (HEAP_DIRECT).\n[Tuning] Keep ON to reduce fragmentation in dense scenes.",
+            "tex_detail": "[Function] Controls global texture mip detail offset (VICTORY_TEXTURE_DETAIL).\n[Tuning] Keep Auto (8 GB GPUs automatically drop 1 mip level); set 0 (Full) on high-VRAM GPUs.",
+            "copy_par_threads": "[Function] Number of concurrent copy-list recording threads (VICTORY_COPY_PARALLEL_THREADS).\n[Tuning] 4 is fastest; lower to 2 on low-core-count CPUs if contention occurs.",
+            "wait_spin_us": "[Function] Short busy-spin duration before blocking on single-object waits (VICTORY_WAIT_SPIN_US).\n[Tuning] 0 (Off) saves power; try 50–150 μs to trim micro-synchronization latency.",
+            "prio_boost": "[Function] Controls Windows process wake priority boost (VICTORY_PRIORITY_BOOST).\n[Tuning] Default follows OS; set 'keep' if background tasks cause frame-time spikes.",
+            "sw_keep_drawn": "[Function] Keeps previously drawn graphics pipelines resident (VICTORY_KEEP_DRAWN_PIPELINES).\n[Tuning] Keep ON to prevent shader recompile stutters when revisiting areas.",
+            "sw_opt_copy_batch": "[Function] Coalesces adjacent copy uploads into batches (VICTORY_OPT_COPY_BATCH).\n[Tuning] Keep ON to cut driver upload overhead.",
+            "sw_opt_view_mirror": "[Function] Enables descriptor view mirror fast path (VICTORY_OPT_VIEW_MIRROR).\n[Tuning] Keep ON to speed up frequent descriptor view updates.",
+            "sw_opt_list_reuse": "[Function] Resets and recycles command lists (VICTORY_OPT_LIST_REUSE).\n[Tuning] Keep ON to avoid per-frame allocator churn.",
+            "sw_opt_release_held": "[Function] Releases held transient resources within frame budget (VICTORY_OPT_RELEASE_HELD).\n[Tuning] Keep ON to avoid bulk destruction frame drops.",
+            "sw_opt_skip_lists": "[Function] Skips re-recording untouched command lists (VICTORY_OPT_SKIP_UNTOUCHED_LISTS).\n[Tuning] Keep ON to save significant CPU recording time.",
+            "sw_fast_heap_tables": "[Function] Caches `(list, heaps)` descriptor table lookups (VICTORY_FAST_HEAP_TABLES).\n[Tuning] Keep ON for draw-call-heavy scenes.",
+            "sw_heapfeed_dedup": "[Function] Deduplicates redundant heapfeed writes (VICTORY_HEAPFEED_DEDUP).\n[Tuning] Keep ON to reduce descriptor write overhead.",
+            "sw_cull_first": "[Function] Ensures culling chains wait for their pipelines instead of skipping (VICTORY_CULL_FIRST).\n[Tuning] Keep ON to prevent culling artifacts or flickering.",
+            "sw_desc_memo": "[Function] Memoizes descriptor table words per record (VICTORY_DESC_MEMO).\n[Tuning] Keep ON (~55% hit rate) to cut redundant descriptor translation.",
+            "sw_desc_list_reuse": "[Function] Reuses descriptor lists globally by content (VICTORY_DESC_LIST_REUSE).\n[Tuning] Off by default (DESC_MEMO covers most hits); try ON for extra CPU savings.",
+            "sw_copy_memo": "[Function] Enables per-list weak shadow copy memo (VICTORY_COPY_MEMO).\n[Tuning] Off by default to avoid TLS overhead; try ON in copy-heavy scenes.",
+            "sw_mips_read_pool": "[Function] Pools staging buffers for texture mip readbacks (VICTORY_MIPS_READ_POOL).\n[Tuning] Keep ON to cut staging allocation overhead during streaming.",
+            "sw_f16_native": "[Function] Uses native 16-bit float narrowing sequences (VICTORY_F16_NATIVE).\n[Tuning] Keep ON (19–24 ops vs 43 emulated ops); disable only for debugging.",
+            "sw_gfx_reg_opt": "[Function] Enables experimental graphics shader register/schedule pass (VICTORY_GFX_REG_OPT).\n[Tuning] Off by default for stability; toggle ON to benchmark.",
+            "sw_opt_rt_prebuild": "[Function] Caches RT acceleration structure prebuild sizes (VICTORY_OPT_RT_PREBUILD_MEMO).\n[Tuning] Keep ON to avoid repeated driver queries.",
+            "sw_opt_rt_kept": "[Function] Reuses standing RT acceleration structure buffers (VICTORY_OPT_RT_KEPT_PLACE).\n[Tuning] Keep ON to reduce RT memory churn.",
+            "sw_opt_rt_oneread": "[Function] Coalesces RT header and geometry descriptor reads (VICTORY_OPT_RT_ONE_READ).\n[Tuning] Keep ON to cut memory read round-trips.",
+            "sw_opt_rt_local": "[Function] Uses per-thread local cache for RT walks (VICTORY_OPT_RT_SAID_LOCAL).\n[Tuning] Keep ON to reduce lock contention.",
+            "sw_rt_fast_read": "[Function] Uses VEH-protected fast memory read for RT geometry (VICTORY_RT_FAST_READ).\n[Tuning] Keep ON for faster RT build throughput.",
+            "sw_rt_fast_trace": "[Function] Promotes TLAS fast-trace handling (VICTORY_RT_FAST_TRACE).\n[Tuning] Keep ON to lower RT CPU preparation cost.",
+            "sw_async_copy_sub": "[Function] Submits copy uploads asynchronously on the copy queue (VICTORY_ASYNC_COPY_SUBMIT).\n[Tuning] Keep ON to avoid stalling the graphics queue.",
+            "sw_copy_parallel": "[Function] Records copy command lists concurrently across threads (VICTORY_COPY_PARALLEL).\n[Tuning] Keep ON for faster asset streaming and world transitions.",
+            "sw_copy_slabs": "[Function] Pools small uploads into copy slabs (VICTORY_COPY_SLABS).\n[Tuning] Keep ON to reduce allocation overhead and fragmentation.",
+            "sw_submit_thread": "[Function] Offloads GPU queue submissions to a dedicated thread (VICTORY_SUBMIT_THREAD).\n[Tuning] Keep ON to free the main render thread.",
+            "sw_reflex_sleep": "[Function] Invokes Reflex pre-tick CPU sleep (VICTORY_REFLEX_SLEEP).\n[Tuning] Keep ON for lowest latency; set OFF if FG pacing feels capped (keeps PCL markers).",
+            "sw_no_tearing": "[Function] Disables DXGI ALLOW_TEARING and forces composed borderless presentation (VICTORY_NO_TEARING).\n[Tuning] Off by default for lowest latency & VRR; enable only if Alt+Enter causes No Signal or tearing issues.",
+            "sw_simd_fma": "[Function] Enables FMA instructions in SIMD audio/math kernels (VICTORY_SIMD_FMA).\n[Tuning] Off by default for bit-exactness; enable on AVX2/FMA CPUs for slightly higher throughput.",
+        },
         "wp_title": "Wallpaper Gallery & Dynamic Theme",
         "wp_badge": "Accent",
         "wp_add": "+ Add Image",
@@ -623,6 +913,21 @@ DLSS_MAP = [("balanced", "balanced"), ("quality", "quality"), ("performance", "p
 FG_MAP = [("2", "2"), ("3", "3"), ("4", "4"), ("5", "5"), ("6", "6"), ("off", "off")]
 FG_TYPE_MAP = [("auto", "auto"), ("dlss", "dlss"), ("fsr", "fsr")]
 FG_BACKEND_MAP = [("streamline", "streamline"), ("ngx", "ngx")]
+INFLATE_CACHE_MAP = [
+    ("auto", "auto"),
+    ("0", "0"),
+    ("192", "192"),
+    ("256", "256"),
+    ("512", "512"),
+    ("768", "768"),
+]
+WC_KEEP_MAP = [("64", "64"), ("0", "0"), ("32", "32"), ("128", "128")]
+CORES_MODE_MAP = [("free", "free"), ("fast", "fast")]
+PIPELINE_DROP_MAP = [("3000", "3000"), ("0", "0"), ("5000", "5000")]
+TEX_DETAIL_MAP = [("auto", "auto"), ("0", "0"), ("1", "1"), ("2", "2")]
+COPY_PAR_THREADS_MAP = [("4", "4"), ("2", "2"), ("1", "1")]
+WAIT_SPIN_MAP = [("0", "0"), ("50", "50"), ("150", "150"), ("500", "500")]
+PRIO_BOOST_MAP = [("default", "default"), ("keep", "keep"), ("off", "off")]
 
 
 def get_work_area() -> tuple[int, int, int, int]:
@@ -707,8 +1012,85 @@ def build_command(cfg: dict) -> list[str]:
         if env_name not in extra:
             val = "1" if cfg.get(key, True) else "0"
             cmd.extend(["--set", f"{env_name}={val}"])
+    for cfg_key, env_name in (
+        ("keep_gfx_pipelines", "VICTORY_KEEP_GRAPHICS_PIPELINES"),
+        ("async_resident", "VICTORY_ASYNC_RESIDENT"),
+        ("bufahead", "VICTORY_BUFFER_AHEAD"),
+        ("wcdemand_fast", "VICTORY_WCDEMAND_FAST"),
+        ("texheap_fast_search", "VICTORY_TEXHEAP_FAST_SEARCH"),
+        ("guest_read_fast", "VICTORY_GUEST_READ_FAST"),
+    ):
+        if env_name not in extra:
+            val = "1" if cfg.get(cfg_key, True) else "0"
+            cmd.extend(["--set", f"{env_name}={val}"])
+
+    inflate_val = str(cfg.get("inflate_cache_mb", "auto"))
+    if inflate_val != "auto" and "VICTORY_INFLATE_CACHE_MB" not in extra:
+        cmd.extend(["--set", f"VICTORY_INFLATE_CACHE_MB={inflate_val}"])
+
+    wc_keep_val = str(cfg.get("wc_keep_mb", "64"))
+    if wc_keep_val != "64" and "VICTORY_WC_KEEP" not in extra:
+        cmd.extend(["--set", f"VICTORY_WC_KEEP={wc_keep_val}"])
+
+    cores_val = str(cfg.get("cores_mode", "free"))
+    if cores_val == "fast" and "VICTORY_CORES" not in extra:
+        cmd.extend(["--set", "VICTORY_CORES=fast"])
+
+    pdrop_val = str(cfg.get("pipeline_drop_ms", "3000"))
+    if pdrop_val != "3000" and "VICTORY_PIPELINE_DROP_MS" not in extra:
+        cmd.extend(["--set", f"VICTORY_PIPELINE_DROP_MS={pdrop_val}"])
+
+    tex_detail_val = str(cfg.get("tex_detail", "auto"))
+    if tex_detail_val != "auto" and "VICTORY_TEXTURE_DETAIL" not in extra:
+        cmd.extend(["--set", f"VICTORY_TEXTURE_DETAIL={tex_detail_val}"])
+
+    copy_threads_val = str(cfg.get("copy_par_threads", "4"))
+    if copy_threads_val != "4" and "VICTORY_COPY_PARALLEL_THREADS" not in extra:
+        cmd.extend(["--set", f"VICTORY_COPY_PARALLEL_THREADS={copy_threads_val}"])
+
+    wait_spin_val = str(cfg.get("wait_spin_us", "0"))
+    if wait_spin_val != "0" and "VICTORY_WAIT_SPIN_US" not in extra:
+        cmd.extend(["--set", f"VICTORY_WAIT_SPIN_US={wait_spin_val}"])
+
+    prio_boost_val = str(cfg.get("prio_boost", "default"))
+    if prio_boost_val != "default" and "VICTORY_PRIORITY_BOOST" not in extra:
+        cmd.extend(["--set", f"VICTORY_PRIORITY_BOOST={prio_boost_val}"])
+
+    for cfg_key, env_name, default_on in (
+        ("keep_drawn_pipelines", "VICTORY_KEEP_DRAWN_PIPELINES", True),
+        ("opt_copy_batch", "VICTORY_OPT_COPY_BATCH", True),
+        ("opt_view_mirror", "VICTORY_OPT_VIEW_MIRROR", True),
+        ("opt_list_reuse", "VICTORY_OPT_LIST_REUSE", True),
+        ("opt_release_held", "VICTORY_OPT_RELEASE_HELD", True),
+        ("opt_skip_untouched_lists", "VICTORY_OPT_SKIP_UNTOUCHED_LISTS", True),
+        ("fast_heap_tables", "VICTORY_FAST_HEAP_TABLES", True),
+        ("heapfeed_dedup", "VICTORY_HEAPFEED_DEDUP", True),
+        ("cull_first", "VICTORY_CULL_FIRST", True),
+        ("desc_memo", "VICTORY_DESC_MEMO", True),
+        ("desc_list_reuse", "VICTORY_DESC_LIST_REUSE", False),
+        ("copy_memo", "VICTORY_COPY_MEMO", False),
+        ("mips_read_pool", "VICTORY_MIPS_READ_POOL", True),
+        ("f16_native", "VICTORY_F16_NATIVE", True),
+        ("gfx_reg_opt", "VICTORY_GFX_REG_OPT", False),
+        ("opt_rt_prebuild", "VICTORY_OPT_RT_PREBUILD_MEMO", True),
+        ("opt_rt_kept", "VICTORY_OPT_RT_KEPT_PLACE", True),
+        ("opt_rt_oneread", "VICTORY_OPT_RT_ONE_READ", True),
+        ("opt_rt_local", "VICTORY_OPT_RT_SAID_LOCAL", True),
+        ("rt_fast_read", "VICTORY_RT_FAST_READ", True),
+        ("rt_fast_trace", "VICTORY_RT_FAST_TRACE", True),
+        ("async_copy_submit", "VICTORY_ASYNC_COPY_SUBMIT", True),
+        ("copy_parallel", "VICTORY_COPY_PARALLEL", True),
+        ("copy_slabs", "VICTORY_COPY_SLABS", True),
+        ("submit_thread", "VICTORY_SUBMIT_THREAD", True),
+        ("reflex_sleep", "VICTORY_REFLEX_SLEEP", True),
+        ("no_tearing", "VICTORY_NO_TEARING", False),
+        ("simd_fma", "VICTORY_SIMD_FMA", False),
+    ):
+        cur = bool(cfg.get(cfg_key, default_on))
+        if cur != default_on and env_name not in extra:
+            cmd.extend(["--set", f"{env_name}={'1' if cur else '0'}"])
+
     for env_name in (
-        "VICTORY_KEEP_GRAPHICS_PIPELINES",
         "VICTORY_TIER_STAGE2",
         "VICTORY_TIER_STAGE3",
         "VICTORY_TIER_STAGE4",
@@ -897,6 +1279,8 @@ class FrostedPanel(tk.Canvas):
         self._bg_photo: ImageTk.PhotoImage | None = None
         self._bg_item = self.create_image(0, 0, anchor="nw", tags="frosted_bg")
         self._frosted_pil: Image.Image | None = None
+        self._frosted_sig: tuple[int, str] | None = None
+        self._defer_backdrop = False
         self._local_tint = bg
         self._backdrop_widgets: list[tuple[tk.Widget, int, int, int, int]] = []
         self._layout_fn = None
@@ -909,7 +1293,7 @@ class FrostedPanel(tk.Canvas):
 
     def register_backdrop(self, widget: tk.Widget, x: int, y: int, w: int, h: int) -> None:
         self._backdrop_widgets.append((widget, int(x), int(y), int(w), int(h)))
-        if self._frosted_pil is not None and hasattr(widget, "set_backdrop"):
+        if not self._defer_backdrop and self._frosted_pil is not None and hasattr(widget, "set_backdrop"):
             self._apply_widget_backdrop(widget, int(x), int(y), int(w), int(h))
 
     def bind_var(self, item_id: int, var: tk.StringVar) -> None:
@@ -933,24 +1317,154 @@ class FrostedPanel(tk.Canvas):
     def _apply_widget_backdrop(self, widget: tk.Widget, wx: int, wy: int, ww: int, wh: int) -> None:
         if self._frosted_pil is None or not widget.winfo_exists():
             return
+        crop_key = (id(self._frosted_pil), wx, wy, ww, wh)
+        if getattr(widget, "_last_crop_key", None) == crop_key:
+            return
         fw, fh = self._frosted_pil.size
         x0 = max(0, min(fw - 2, wx))
         y0 = max(0, min(fh - 2, wy))
         x1 = max(x0 + 2, min(fw, wx + ww))
         y1 = max(y0 + 2, min(fh, wy + wh))
         crop = self._frosted_pil.crop((x0, y0, x1, y1))
+        widget._last_crop_key = crop_key  # type: ignore[attr-defined]
         widget.set_backdrop(crop)  # type: ignore[attr-defined]
 
     def set_frosted(self, frosted: Image.Image, local_tint: str) -> None:
+        sig = (id(frosted), local_tint)
         self._frosted_pil = frosted
-        self._local_tint = local_tint
-        self._bg_photo = ImageTk.PhotoImage(frosted)
-        self.itemconfigure(self._bg_item, image=self._bg_photo)
-        self.tag_lower(self._bg_item)
-        self.configure(bg=local_tint)
+        if self._frosted_sig != sig:
+            self._frosted_sig = sig
+            self._local_tint = local_tint
+            self._bg_photo = ImageTk.PhotoImage(frosted)
+            self.itemconfigure(self._bg_item, image=self._bg_photo)
+            self.tag_lower(self._bg_item)
+            self.configure(bg=local_tint)
         for widget, wx, wy, ww, wh in self._backdrop_widgets:
             if hasattr(widget, "set_backdrop"):
                 self._apply_widget_backdrop(widget, wx, wy, ww, wh)
+
+
+class InfoTooltip:
+    """平滑悬浮提示卡片：单实例复用、延迟防抖、屏幕边缘自适应，无闪烁。"""
+
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self._win: tk.Toplevel | None = None
+        self._title_lbl: tk.Label | None = None
+        self._body_lbl: tk.Label | None = None
+        self._show_job: str | None = None
+        self._hide_job: str | None = None
+        self._active_key: str | None = None
+        self._visible = False
+
+    def _ensure_window(self, accent: str) -> None:
+        if self._win is not None and self._win.winfo_exists():
+            if self._title_lbl is not None:
+                self._title_lbl.configure(fg=accent)
+            return
+        win = tk.Toplevel(self.root)
+        win.withdraw()
+        win.overrideredirect(True)
+        try:
+            win.attributes("-topmost", True)
+        except Exception:
+            pass
+        win.configure(bg=BORDER_SUBTLE)
+        inner = tk.Frame(win, bg="#0F172A", padx=12, pady=9)
+        inner.pack(fill="both", expand=True, padx=1, pady=1)
+        self._title_lbl = tk.Label(
+            inner,
+            text="",
+            bg="#0F172A",
+            fg=accent,
+            font=("Microsoft YaHei UI", 9, "bold"),
+            anchor="w",
+            justify="left",
+            wraplength=320,
+        )
+        self._title_lbl.pack(fill="x", anchor="w", pady=(0, 4))
+        self._body_lbl = tk.Label(
+            inner,
+            text="",
+            bg="#0F172A",
+            fg="#E2E8F0",
+            font=("Microsoft YaHei UI", 8),
+            anchor="w",
+            justify="left",
+            wraplength=320,
+        )
+        self._body_lbl.pack(fill="x", anchor="w")
+        self._win = win
+
+    def schedule_show(self, key: str, title: str, body: str, rx: int, ry: int, accent: str) -> None:
+        if self._hide_job is not None:
+            try:
+                self.root.after_cancel(self._hide_job)
+            except Exception:
+                pass
+            self._hide_job = None
+        if self._show_job is not None:
+            try:
+                self.root.after_cancel(self._show_job)
+            except Exception:
+                pass
+            self._show_job = None
+        delay = 15 if self._visible else 75
+        self._active_key = key
+        self._show_job = self.root.after(delay, lambda: self._show_now(key, title, body, rx, ry, accent))
+
+    def _show_now(self, key: str, title: str, body: str, rx: int, ry: int, accent: str) -> None:
+        self._show_job = None
+        if self._active_key != key:
+            return
+        self._ensure_window(accent)
+        assert self._win is not None and self._title_lbl is not None and self._body_lbl is not None
+        self._title_lbl.configure(text=title, fg=accent)
+        self._body_lbl.configure(text=body)
+        self._win.update_idletasks()
+        tw = self._win.winfo_reqwidth()
+        th = self._win.winfo_reqheight()
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        x = rx + 14
+        y = ry + 14
+        if x + tw > sw - 12:
+            x = max(12, rx - tw - 10)
+        if y + th > sh - 12:
+            y = max(12, ry - th - 10)
+        self._win.geometry(f"+{x}+{y}")
+        self._win.deiconify()
+        self._win.lift()
+        self._visible = True
+
+    def schedule_hide(self) -> None:
+        if self._show_job is not None:
+            try:
+                self.root.after_cancel(self._show_job)
+            except Exception:
+                pass
+            self._show_job = None
+        self._active_key = None
+        if self._hide_job is not None:
+            try:
+                self.root.after_cancel(self._hide_job)
+            except Exception:
+                pass
+        self._hide_job = self.root.after(110, self.hide_now)
+
+    def hide_now(self) -> None:
+        for job_attr in ("_show_job", "_hide_job"):
+            job = getattr(self, job_attr, None)
+            if job is not None:
+                try:
+                    self.root.after_cancel(job)
+                except Exception:
+                    pass
+                setattr(self, job_attr, None)
+        self._active_key = None
+        self._visible = False
+        if self._win is not None and self._win.winfo_exists():
+            self._win.withdraw()
 
 
 class BarButton:
@@ -1114,6 +1628,8 @@ class PillButton(tk.Canvas):
         self._sheen_pos: float | None = None
         self._backdrop: Image.Image | None = None
         self._photo: ImageTk.PhotoImage | None = None
+        self._img_item: int | None = None
+        self._txt_item: int | None = None
         self._remeasure()
         self.bind("<Configure>", lambda _e: self._draw())
         self.bind("<ButtonPress-1>", self._on_press)
@@ -1229,9 +1745,16 @@ class PillButton(tk.Canvas):
             out_img = img
 
         self._photo = ImageTk.PhotoImage(out_img)
-        self.delete("all")
-        self.create_image(w / 2, h / 2, image=self._photo, anchor="center")
-        self.create_text(w / 2, h / 2 + (1 if inset else 0), text=self._text, fill=rgb_to_hex(fg), font=self._font, anchor="center")
+        tx, ty = w / 2, h / 2 + (1 if inset else 0)
+        if self._img_item is None or self._txt_item is None:
+            self.delete("all")
+            self._img_item = self.create_image(w / 2, h / 2, image=self._photo, anchor="center")
+            self._txt_item = self.create_text(tx, ty, text=self._text, fill=rgb_to_hex(fg), font=self._font, anchor="center")
+        else:
+            self.coords(self._img_item, w / 2, h / 2)
+            self.itemconfigure(self._img_item, image=self._photo)
+            self.coords(self._txt_item, tx, ty)
+            self.itemconfigure(self._txt_item, text=self._text, fill=rgb_to_hex(fg), font=self._font)
 
     def _on_press(self, _e) -> None:
         if self._state != "disabled":
@@ -1577,6 +2100,9 @@ class AnimatedToggle(tk.Canvas):
         self.pos = 1.0 if var.get() else 0.0
         self.anim_id = None
         self._backdrop_photo: ImageTk.PhotoImage | None = None
+        self._bg_item: int | None = None
+        self._track_item: int | None = None
+        self._knob_item: int | None = None
         self.bind("<Button-1>", self.toggle)
         self.var.trace_add("write", lambda *_: self._animate_to(1.0 if self.var.get() else 0.0))
         self._draw()
@@ -1611,17 +2137,28 @@ class AnimatedToggle(tk.Canvas):
     def _draw(self) -> None:
         if not self.winfo_exists():
             return
-        self.delete("all")
-        if self._backdrop_photo is not None:
-            self.create_image(0, 0, image=self._backdrop_photo, anchor="nw")
         off_col = (24, 30, 42)
         on_col = hex_to_rgb(self.theme["accent"])
         track = rgb_to_hex(mix_rgb(off_col, on_col, self.pos))
         border = rgb_to_hex(mix_rgb((52, 62, 82), on_col, self.pos))
         knob = rgb_to_hex(mix_rgb((186, 198, 214), (255, 255, 255), self.pos))
-        self.create_rectangle(1, 1, 42, 20, fill=track, outline=border, width=1)
         kx = int(round(4 + self.pos * 22))
-        self.create_rectangle(kx, 4, kx + 14, 17, fill=knob, outline="")
+        if self._track_item is None or self._knob_item is None:
+            self.delete("all")
+            if self._backdrop_photo is not None:
+                self._bg_item = self.create_image(0, 0, image=self._backdrop_photo, anchor="nw")
+            self._track_item = self.create_rectangle(1, 1, 42, 20, fill=track, outline=border, width=1)
+            self._knob_item = self.create_rectangle(kx, 4, kx + 14, 17, fill=knob, outline="")
+        else:
+            if self._backdrop_photo is not None:
+                if self._bg_item is None:
+                    self._bg_item = self.create_image(0, 0, image=self._backdrop_photo, anchor="nw")
+                    self.tag_lower(self._bg_item)
+                else:
+                    self.itemconfigure(self._bg_item, image=self._backdrop_photo)
+            self.itemconfigure(self._track_item, fill=track, outline=border)
+            self.coords(self._knob_item, kx, 4, kx + 14, 17)
+            self.itemconfigure(self._knob_item, fill=knob)
 
 
 class ModernScrollbar(tk.Canvas):
@@ -1767,6 +2304,8 @@ class LauncherApp(tk.Tk):
         self.wallpapers = list_wallpapers()
         self.game_proc: subprocess.Popen | None = None
         self.current_tab = "home"
+        self._settings_subtab = "basic"
+        self._tooltip = InfoTooltip(self)
         self.theme = {
             "accent": "#76B900",
             "accent_hover": "#8AE000",
@@ -1783,7 +2322,10 @@ class LauncherApp(tk.Tk):
         self._fitted_size = (0, 0)
         self._prev_baked: Image.Image | None = None
         self._bg_photo: ImageTk.PhotoImage | None = None
+        self._bg_photo_src: Image.Image | None = None
         self._bg_item = None
+        self._smoked_cache: dict[tuple[int, int, int, int, int], tuple[Image.Image, str]] = {}
+        self._resize_job: str | None = None
         self._fade_step = 1.0
         self._pulse_phase = 0.0
         self._sheen_timer = 0.0
@@ -2498,12 +3040,137 @@ class LauncherApp(tk.Tk):
             self._home_chip_items.extend([r_id, t_id])
             x += w + 6
 
+    def _attach_info_badge(self, p: FrostedPanel, key: str, title_getter):
+        """在设置面板创建统一的 ⓘ 悬浮提示徽章，并返回 (oval_id, txt_id)。"""
+        badge_tag = f"info_{key}"
+        oval_id = p.create_oval(0, 0, 14, 14, outline="#64748B", fill="#141C2B", width=1, tags=badge_tag)
+        txt_id = p.create_text(7, 7, text="i", fill="#94A3B8", font=("Consolas", 8, "bold"), tags=badge_tag)
+
+        def on_enter(event) -> None:
+            t = self.theme
+            p.itemconfigure(oval_id, outline=t["accent"], fill=t["accent_dark"])
+            p.itemconfigure(txt_id, fill=t["accent"])
+            p.configure(cursor="hand2")
+            tips = self._t("tips")
+            body = tips.get(key, "") if isinstance(tips, dict) else ""
+            if body:
+                title = title_getter() if callable(title_getter) else str(title_getter)
+                self._tooltip.schedule_show(key, title, body, event.x_root, event.y_root, t["accent"])
+
+        def on_leave(_event) -> None:
+            p.itemconfigure(oval_id, outline="#64748B", fill="#141C2B")
+            p.itemconfigure(txt_id, fill="#94A3B8")
+            p.configure(cursor="")
+            self._tooltip.schedule_hide()
+
+        p.tag_bind(badge_tag, "<Enter>", on_enter)
+        p.tag_bind(badge_tag, "<Leave>", on_leave)
+        return oval_id, txt_id
+
+    @staticmethod
+    def _place_info_badge(p: FrostedPanel, oval_id: int, txt_id: int, bx: float, cy: float, visible: bool = True) -> None:
+        state = "normal" if visible else "hidden"
+        p.itemconfigure(oval_id, state=state)
+        p.itemconfigure(txt_id, state=state)
+        if visible:
+            r = 7
+            p.coords(oval_id, bx, cy - r, bx + 2 * r, cy + r)
+            p.coords(txt_id, bx + r, cy)
+
+    def _switch_settings_subtab(self, subtab: str) -> None:
+        if subtab == self._settings_subtab:
+            return
+        self._tooltip.hide_now()
+        self._close_open_dropdown()
+        self._settings_subtab = subtab
+        self._refresh_settings_subtab_styles()
+        self._relayout_settings_only()
+
+    def _relayout_settings_only(self) -> None:
+        if self.current_tab != "settings" or not hasattr(self, "settings_panel"):
+            self._render_background(relayout=True)
+            return
+        w = max(200, self.canvas.winfo_width())
+        h = max(200, self.canvas.winfo_height())
+        if w <= 1 or h <= 1:
+            w, h = self._init_size
+        pw = min(860, max(660, w - 80))
+        self.settings_panel._defer_backdrop = True
+        try:
+            ph = self.settings_panel._layout_fn(pw) if self.settings_panel._layout_fn else 510
+        finally:
+            self.settings_panel._defer_backdrop = False
+        kw = {"in_": self.canvas, "relx": 0.5, "rely": 0.5, "y": 27, "anchor": "center", "width": pw, "height": ph}
+        bg = self._baked_bg if self._baked_bg is not None else self._fitted_bg
+        px, py, rw, rh = self._panel_rect(kw, w, h, include_slide=False)
+        if bg is not None and bg.size == (w, h):
+            smoked, local_tint = self._get_smoked_crop(bg, px, py, rw, rh)
+            self.settings_panel.set_frosted(smoked, local_tint)
+        self.settings_panel.place_configure(**kw)
+        self._active_places = [(self.settings_panel, kw)]
+        self.canvas.delete("shadow")
+        sh_photo = get_card_shadow(rw, rh, pad=18)
+        cx, base_cy = px + rw / 2, py + rh / 2 + 6
+        sh_id = self.canvas.create_image(cx, base_cy, image=sh_photo, anchor="center", tags="shadow")
+        self._shadow_entries = [(sh_id, cx, base_cy)]
+        self.canvas.tag_lower("shadow", self.settings_panel) if False else None
+        if self._bg_item is not None:
+            self.canvas.tag_lower(self._bg_item)
+        self.canvas.tag_raise("chrome")
+        self.canvas.tag_raise(self._nav_item)
+        self.canvas.tag_raise("barbtn")
+        self.canvas.tag_raise("toast")
+
+    def _refresh_settings_subtab_styles(self) -> None:
+        t = self.theme
+        btns = getattr(self, "_settings_subtab_btns", None)
+        if not btns:
+            return
+        for key, btn in btns.items():
+            if not btn.winfo_exists():
+                continue
+            active = key == self._settings_subtab
+            if active:
+                btn.configure(bg=t["accent"], fg=t["accent_fg"], border=t["accent"])
+            else:
+                btn.configure(bg=SURFACE_BTN, fg="#CBD5E1", border=BORDER_SUBTLE)
+
     def _build_settings_widgets(self) -> None:
         t = self.theme
         p = self.settings_panel
         p.clear_backdrops()
 
+        if self._settings_subtab not in ("basic", "pipeline", "memory", "threading"):
+            self._settings_subtab = "basic"
         title_id = p.create_text(24, 28, text=self._t("settings_title"), fill="#FFFFFF", font=("Microsoft YaHei UI", 13, "bold"), anchor="w")
+
+        self._settings_subtab_btns = {}
+        subtab_specs = [
+            ("basic", "subtab_basic"),
+            ("pipeline", "subtab_pipeline"),
+            ("memory", "subtab_memory"),
+            ("threading", "subtab_threading"),
+        ]
+        subtab_wins = []
+        for skey, slbl_key in subtab_specs:
+            active = self._settings_subtab == skey
+            sbtn = PillButton(
+                p,
+                text=self._t(slbl_key),
+                command=lambda k=skey: self._switch_settings_subtab(k),
+                bg=t["accent"] if active else SURFACE_BTN,
+                fg=t["accent_fg"] if active else "#CBD5E1",
+                border=t["accent"] if active else BORDER_SUBTLE,
+                font=("Microsoft YaHei UI", 8, "bold"),
+                radius=0,
+                padx=10,
+                pady=4,
+                surface=SURFACE_BG,
+            )
+            self._settings_subtab_btns[skey] = sbtn
+            sw_b, sh_b = sbtn.winfo_reqwidth(), sbtn.winfo_reqheight()
+            swin = p.create_window(0, 0, window=sbtn, width=sw_b, height=sh_b, anchor="nw")
+            subtab_wins.append((sbtn, swin, sw_b, sh_b))
 
         reset_btn = PillButton(
             p,
@@ -2522,18 +3189,52 @@ class LauncherApp(tk.Tk):
         rw, rh = reset_btn.winfo_reqwidth(), reset_btn.winfo_reqheight()
         reset_win = p.create_window(0, 0, window=reset_btn, width=rw, height=rh, anchor="nw")
 
-        sec1_id = p.create_text(24, 58, text=self._t("sec_paths"), fill=t["accent"], font=("Microsoft YaHei UI", 8, "bold"), anchor="w")
-        sec1_line = p.create_line(24, 68, 760, 68, fill=BORDER_SUBTLE, width=1)
+        self._field_dropdowns: dict[str, GlassDropdown] = {}
+        self._path_entries: dict[str, GlassEntry] = {}
 
+        def make_section(lbl_key: str) -> tuple[int, int]:
+            sid = p.create_text(24, 58, text=self._t(lbl_key), fill=t["accent"], font=("Microsoft YaHei UI", 8, "bold"), anchor="w")
+            lid = p.create_line(24, 68, 760, 68, fill=BORDER_SUBTLE, width=1)
+            return sid, lid
+
+        def make_dropdowns(specs: list[tuple[str, int, int, str, tk.StringVar, list[str]]]):
+            out = []
+            for fkey, r, c, lbl_key, var, vals in specs:
+                lbl_id = p.create_text(24, 176, text=self._t(lbl_key), fill="#94A3B8", font=("Microsoft YaHei UI", 9), anchor="nw")
+                info_oval, info_txt = self._attach_info_badge(p, fkey, lambda k=lbl_key: self._t(k))
+                dd = GlassDropdown(p, self, var, vals, on_change=self._on_manual_change)
+                self._dropdowns.append(dd)
+                self._field_dropdowns[fkey] = dd
+                dd_win = p.create_window(24, 196, window=dd, width=300, height=32, anchor="nw")
+                out.append((r, c, lbl_id, info_oval, info_txt, dd_win))
+            return out
+
+        def make_toggles(group: str, specs: list[tuple[int, int, str, tk.BooleanVar]]):
+            out = []
+            for idx_sw, (r, c, lbl_key, var) in enumerate(specs):
+                sw = AnimatedToggle(p, var, self.theme, command=self._on_manual_change, bg=SURFACE_BG)
+                self._toggles.append(sw)
+                sw_win = p.create_window(24, 440, window=sw, width=44, height=22, anchor="nw")
+                tag = f"swlbl_{group}_{idx_sw}"
+                lbl_id = p.create_text(78, 451, text=self._t(lbl_key), fill="#E2E8F0", font=("Microsoft YaHei UI", 9), anchor="w", tags=tag)
+                p.tag_bind(tag, "<Button-1>", lambda _e, s=sw: s.toggle())
+                p.tag_bind(tag, "<Enter>", lambda _e: p.configure(cursor="hand2"))
+                p.tag_bind(tag, "<Leave>", lambda _e: p.configure(cursor=""))
+                info_oval, info_txt = self._attach_info_badge(p, lbl_key, lambda k=lbl_key: self._t(k))
+                out.append((r, c, sw, sw_win, lbl_id, info_oval, info_txt))
+            return out
+
+        # --- 1. 基础设置 (basic) ---
+        sec1_id, sec1_line = make_section("sec_paths")
         self.victory_var = tk.StringVar()
         self.game_var = tk.StringVar()
         path_rows = []
-        self._path_entries: dict[str, GlassEntry] = {}
-        for key_name, lbl_txt, var, cb in [
-            ("victory", self._t("victory_exe"), self.victory_var, self._browse_victory),
-            ("game", self._t("game_exe"), self.game_var, self._browse_game),
+        for key_name, lbl_key, var, cb in [
+            ("victory", "victory_exe", self.victory_var, self._browse_victory),
+            ("game", "game_exe", self.game_var, self._browse_game),
         ]:
-            lbl_id = p.create_text(24, 86, text=lbl_txt, fill="#CBD5E1", font=("Microsoft YaHei UI", 9), anchor="w")
+            lbl_id = p.create_text(24, 86, text=self._t(lbl_key), fill="#CBD5E1", font=("Microsoft YaHei UI", 9), anchor="w")
+            info_oval, info_txt = self._attach_info_badge(p, key_name, lambda k=lbl_key: self._t(k))
             ent = GlassEntry(p, var, lambda: self.theme, font=("Consolas", 9), status_dot=True, on_change=self._on_manual_change)
             self._entries.append(ent)
             self._path_entries[key_name] = ent
@@ -2554,11 +3255,9 @@ class LauncherApp(tk.Tk):
             bw, bh = btn.winfo_reqwidth(), max(30, btn.winfo_reqheight())
             ent_win = p.create_window(150, 74, window=ent, width=300, height=30, anchor="nw")
             btn_win = p.create_window(500, 74, window=btn, width=bw, height=bh, anchor="nw")
-            path_rows.append((lbl_id, ent_win, btn_win, btn, bw, bh))
+            path_rows.append((lbl_id, info_oval, info_txt, ent_win, btn_win, btn, bw, bh))
 
-        sec2_id = p.create_text(24, 150, text=self._t("sec_graphics"), fill=t["accent"], font=("Microsoft YaHei UI", 8, "bold"), anchor="w")
-        sec2_line = p.create_line(24, 160, 760, 160, fill=BORDER_SUBTLE, width=1)
-
+        sec2_id, sec2_line = make_section("sec_graphics")
         self.console_var = tk.StringVar()
         self.res_var = tk.StringVar()
         self.disp_var = tk.StringVar()
@@ -2567,123 +3266,337 @@ class LauncherApp(tk.Tk):
         self.fg_var = tk.StringVar()
         self.fg_type_var = tk.StringVar()
         self.fg_backend_var = tk.StringVar()
+        combo_items = make_dropdowns([
+            ("console", 0, 0, "console", self.console_var, self._t("console_opts")),
+            ("disp", 0, 1, "disp", self.disp_var, self._t("disp_opts")),
+            ("res", 1, 0, "res", self.res_var, self._t("res_opts")),
+            ("fps", 1, 1, "fps", self.fps_var, self._t("fps_opts")),
+            ("dlss", 2, 0, "dlss", self.dlss_var, self._t("dlss_opts")),
+            ("fg", 2, 1, "fg", self.fg_var, self._t("fg_opts")),
+            ("fg_type", 3, 0, "fg_type", self.fg_type_var, self._t("fg_type_opts")),
+            ("fg_backend", 3, 1, "fg_backend", self.fg_backend_var, self._t("fg_backend_opts")),
+        ])
 
-        fields = [
-            ("console", 0, 0, self._t("console"), self.console_var, self._t("console_opts")),
-            ("disp", 0, 1, self._t("disp"), self.disp_var, self._t("disp_opts")),
-            ("res", 1, 0, self._t("res"), self.res_var, self._t("res_opts")),
-            ("fps", 1, 1, self._t("fps"), self.fps_var, self._t("fps_opts")),
-            ("dlss", 2, 0, self._t("dlss"), self.dlss_var, self._t("dlss_opts")),
-            ("fg", 2, 1, self._t("fg"), self.fg_var, self._t("fg_opts")),
-            ("fg_type", 3, 0, self._t("fg_type"), self.fg_type_var, self._t("fg_type_opts")),
-            ("fg_backend", 3, 1, self._t("fg_backend"), self.fg_backend_var, self._t("fg_backend_opts")),
-        ]
-        self._field_dropdowns: dict[str, GlassDropdown] = {}
-        combo_items = []
-        for fkey, r, c, title, var, vals in fields:
-            lbl_id = p.create_text(24, 176, text=title, fill="#94A3B8", font=("Microsoft YaHei UI", 9), anchor="nw")
-            dd = GlassDropdown(p, self, var, vals, on_change=self._on_manual_change)
-            self._dropdowns.append(dd)
-            self._field_dropdowns[fkey] = dd
-            dd_win = p.create_window(24, 196, window=dd, width=300, height=32, anchor="nw")
-            combo_items.append((r, c, lbl_id, dd_win))
-
-        sec3_id = p.create_text(24, 410, text=self._t("sec_switches"), fill=t["accent"], font=("Microsoft YaHei UI", 8, "bold"), anchor="w")
-        sec3_line = p.create_line(24, 420, 760, 420, fill=BORDER_SUBTLE, width=1)
-
+        sec3_id, sec3_line = make_section("sec_switches")
         self.auto_fit_var = tk.BooleanVar()
         self.rt_var = tk.BooleanVar()
+        self.fast_warmup_var = tk.BooleanVar()
+        self.preload_var = tk.BooleanVar()
+        basic_toggle_items = make_toggles("basic", [
+            (0, 0, "sw_autofit", self.auto_fit_var),
+            (0, 1, "sw_rt", self.rt_var),
+            (1, 0, "sw_fast", self.fast_warmup_var),
+            (1, 1, "sw_preload", self.preload_var),
+        ])
+
+        # --- 2. 管线与光追 (pipeline) ---
+        pipe_sec1_id, pipe_sec1_line = make_section("sec_pipe_gpu")
+        self.keep_gfx_var = tk.BooleanVar()
+        self.keep_drawn_var = tk.BooleanVar()
+        self.opt_copy_batch_var = tk.BooleanVar()
+        self.opt_view_mirror_var = tk.BooleanVar()
+        self.opt_list_reuse_var = tk.BooleanVar()
+        self.opt_release_held_var = tk.BooleanVar()
+        self.opt_skip_lists_var = tk.BooleanVar()
+        self.fast_heap_tables_var = tk.BooleanVar()
+        self.heapfeed_dedup_var = tk.BooleanVar()
+        self.cull_first_var = tk.BooleanVar()
+        self.desc_memo_var = tk.BooleanVar()
+        self.desc_list_reuse_var = tk.BooleanVar()
+        self.copy_memo_var = tk.BooleanVar()
+        self.mips_read_pool_var = tk.BooleanVar()
+        self.f16_native_var = tk.BooleanVar()
+        self.gfx_reg_opt_var = tk.BooleanVar()
+        pipe_gpu_toggles = make_toggles("pipe_gpu", [
+            (0, 0, "sw_keep_gfx", self.keep_gfx_var),
+            (0, 1, "sw_keep_drawn", self.keep_drawn_var),
+            (1, 0, "sw_opt_copy_batch", self.opt_copy_batch_var),
+            (1, 1, "sw_opt_view_mirror", self.opt_view_mirror_var),
+            (2, 0, "sw_opt_list_reuse", self.opt_list_reuse_var),
+            (2, 1, "sw_opt_release_held", self.opt_release_held_var),
+            (3, 0, "sw_opt_skip_lists", self.opt_skip_lists_var),
+            (3, 1, "sw_fast_heap_tables", self.fast_heap_tables_var),
+            (4, 0, "sw_heapfeed_dedup", self.heapfeed_dedup_var),
+            (4, 1, "sw_cull_first", self.cull_first_var),
+            (5, 0, "sw_desc_memo", self.desc_memo_var),
+            (5, 1, "sw_desc_list_reuse", self.desc_list_reuse_var),
+            (6, 0, "sw_copy_memo", self.copy_memo_var),
+            (6, 1, "sw_mips_read_pool", self.mips_read_pool_var),
+            (7, 0, "sw_f16_native", self.f16_native_var),
+            (7, 1, "sw_gfx_reg_opt", self.gfx_reg_opt_var),
+        ])
+
+        pipe_sec2_id, pipe_sec2_line = make_section("sec_pipe_rt")
+        self.opt_rt_prebuild_var = tk.BooleanVar()
+        self.opt_rt_kept_var = tk.BooleanVar()
+        self.opt_rt_oneread_var = tk.BooleanVar()
+        self.opt_rt_local_var = tk.BooleanVar()
+        self.rt_fast_read_var = tk.BooleanVar()
+        self.rt_fast_trace_var = tk.BooleanVar()
+        pipe_rt_toggles = make_toggles("pipe_rt", [
+            (0, 0, "sw_opt_rt_prebuild", self.opt_rt_prebuild_var),
+            (0, 1, "sw_opt_rt_kept", self.opt_rt_kept_var),
+            (1, 0, "sw_opt_rt_oneread", self.opt_rt_oneread_var),
+            (1, 1, "sw_opt_rt_local", self.opt_rt_local_var),
+            (2, 0, "sw_rt_fast_read", self.rt_fast_read_var),
+            (2, 1, "sw_rt_fast_trace", self.rt_fast_trace_var),
+        ])
+
+        # --- 3. 显存与拷贝 (memory) ---
+        mem_sec1_id, mem_sec1_line = make_section("sec_mem_tuning")
+        self.inflate_cache_var = tk.StringVar()
+        self.wc_keep_var = tk.StringVar()
+        self.tex_detail_var = tk.StringVar()
+        self.copy_par_threads_var = tk.StringVar()
+        mem_combos = make_dropdowns([
+            ("inflate_cache", 0, 0, "inflate_cache", self.inflate_cache_var, self._t("inflate_cache_opts")),
+            ("wc_keep", 0, 1, "wc_keep", self.wc_keep_var, self._t("wc_keep_opts")),
+            ("tex_detail", 1, 0, "tex_detail", self.tex_detail_var, self._t("tex_detail_opts")),
+            ("copy_par_threads", 1, 1, "copy_par_threads", self.copy_par_threads_var, self._t("copy_par_threads_opts")),
+        ])
+
+        mem_sec2_id, mem_sec2_line = make_section("sec_mem_switches")
+        self.async_res_var = tk.BooleanVar()
+        self.bufahead_var = tk.BooleanVar()
+        self.wcdemand_fast_var = tk.BooleanVar()
+        self.texheap_fast_var = tk.BooleanVar()
+        self.guest_read_var = tk.BooleanVar()
+        self.async_copy_sub_var = tk.BooleanVar()
+        self.copy_parallel_var = tk.BooleanVar()
+        self.copy_slabs_var = tk.BooleanVar()
         self.copy_top_var = tk.BooleanVar()
         self.obj_direct_var = tk.BooleanVar()
         self.copies_gfx_var = tk.BooleanVar()
         self.send_prep_var = tk.BooleanVar()
         self.v2_dedup_var = tk.BooleanVar()
         self.heap_direct_var = tk.BooleanVar()
-        self.fast_warmup_var = tk.BooleanVar()
-        self.preload_var = tk.BooleanVar()
+        mem_toggles = make_toggles("mem", [
+            (0, 0, "sw_async_res", self.async_res_var),
+            (0, 1, "sw_bufahead", self.bufahead_var),
+            (1, 0, "sw_wcdemand_fast", self.wcdemand_fast_var),
+            (1, 1, "sw_texheap_fast", self.texheap_fast_var),
+            (2, 0, "sw_guest_read", self.guest_read_var),
+            (2, 1, "sw_async_copy_sub", self.async_copy_sub_var),
+            (3, 0, "sw_copy_parallel", self.copy_parallel_var),
+            (3, 1, "sw_copy_slabs", self.copy_slabs_var),
+            (4, 0, "sw_copytop", self.copy_top_var),
+            (4, 1, "sw_objdirect", self.obj_direct_var),
+            (5, 0, "sw_copies_gfx", self.copies_gfx_var),
+            (5, 1, "sw_sendprep", self.send_prep_var),
+            (6, 0, "sw_v2dedup", self.v2_dedup_var),
+            (6, 1, "sw_heapdirect", self.heap_direct_var),
+        ])
 
-        toggle_items = []
-        for idx_sw, (r, c, lbl, var) in enumerate(
-            [
-                (0, 0, self._t("sw_autofit"), self.auto_fit_var),
-                (0, 1, self._t("sw_rt"), self.rt_var),
-                (1, 0, self._t("sw_copytop"), self.copy_top_var),
-                (1, 1, self._t("sw_objdirect"), self.obj_direct_var),
-                (2, 0, self._t("sw_copies_gfx"), self.copies_gfx_var),
-                (2, 1, self._t("sw_sendprep"), self.send_prep_var),
-                (3, 0, self._t("sw_v2dedup"), self.v2_dedup_var),
-                (3, 1, self._t("sw_heapdirect"), self.heap_direct_var),
-                (4, 0, self._t("sw_fast"), self.fast_warmup_var),
-                (4, 1, self._t("sw_preload"), self.preload_var),
-            ]
-        ):
-            sw = AnimatedToggle(p, var, self.theme, command=self._on_manual_change, bg=SURFACE_BG)
-            self._toggles.append(sw)
-            sw_win = p.create_window(24, 440, window=sw, width=44, height=22, anchor="nw")
-            tag = f"swlbl_{idx_sw}"
-            lbl_id = p.create_text(78, 451, text=lbl, fill="#E2E8F0", font=("Microsoft YaHei UI", 9), anchor="w", tags=tag)
-            p.tag_bind(tag, "<Button-1>", lambda _e, s=sw: s.toggle())
-            p.tag_bind(tag, "<Enter>", lambda _e: p.configure(cursor="hand2"))
-            p.tag_bind(tag, "<Leave>", lambda _e: p.configure(cursor=""))
-            toggle_items.append((r, c, sw, sw_win, lbl_id))
+        # --- 4. 线程与延迟 (threading) ---
+        thr_sec1_id, thr_sec1_line = make_section("sec_thr_tuning")
+        self.cores_mode_var = tk.StringVar()
+        self.pipeline_drop_var = tk.StringVar()
+        self.wait_spin_var = tk.StringVar()
+        self.prio_boost_var = tk.StringVar()
+        thr_combos = make_dropdowns([
+            ("cores_mode", 0, 0, "cores_mode", self.cores_mode_var, self._t("cores_mode_opts")),
+            ("pipeline_drop", 0, 1, "pipeline_drop", self.pipeline_drop_var, self._t("pipeline_drop_opts")),
+            ("wait_spin_us", 1, 0, "wait_spin_us", self.wait_spin_var, self._t("wait_spin_us_opts")),
+            ("prio_boost", 1, 1, "prio_boost", self.prio_boost_var, self._t("prio_boost_opts")),
+        ])
 
-        self._settings_sec_ids = [sec1_id, sec2_id, sec3_id]
-        self._settings_line_ids = [sec1_line, sec2_line, sec3_line]
+        thr_sec2_id, thr_sec2_line = make_section("sec_thr_switches")
+        self.submit_thread_var = tk.BooleanVar()
+        self.reflex_sleep_var = tk.BooleanVar()
+        self.no_tearing_var = tk.BooleanVar()
+        self.simd_fma_var = tk.BooleanVar()
+        thr_toggles = make_toggles("thr", [
+            (0, 0, "sw_submit_thread", self.submit_thread_var),
+            (0, 1, "sw_reflex_sleep", self.reflex_sleep_var),
+            (1, 0, "sw_no_tearing", self.no_tearing_var),
+            (1, 1, "sw_simd_fma", self.simd_fma_var),
+        ])
+
+        self._settings_sec_ids = [
+            sec1_id, sec2_id, sec3_id,
+            pipe_sec1_id, pipe_sec2_id,
+            mem_sec1_id, mem_sec2_id,
+            thr_sec1_id, thr_sec2_id,
+        ]
+        self._settings_line_ids = [
+            sec1_line, sec2_line, sec3_line,
+            pipe_sec1_line, pipe_sec2_line,
+            mem_sec1_line, mem_sec2_line,
+            thr_sec1_line, thr_sec2_line,
+        ]
+
+        subtab_groups = {
+            "basic": {
+                "secs": [sec1_id, sec1_line, sec2_id, sec2_line, sec3_id, sec3_line],
+                "paths": path_rows,
+                "combos": combo_items,
+                "toggles": basic_toggle_items,
+            },
+            "pipeline": {
+                "secs": [pipe_sec1_id, pipe_sec1_line, pipe_sec2_id, pipe_sec2_line],
+                "paths": [],
+                "combos": [],
+                "toggles": pipe_gpu_toggles + pipe_rt_toggles,
+            },
+            "memory": {
+                "secs": [mem_sec1_id, mem_sec1_line, mem_sec2_id, mem_sec2_line],
+                "paths": [],
+                "combos": mem_combos,
+                "toggles": mem_toggles,
+            },
+            "threading": {
+                "secs": [thr_sec1_id, thr_sec1_line, thr_sec2_id, thr_sec2_line],
+                "paths": [],
+                "combos": thr_combos,
+                "toggles": thr_toggles,
+            },
+        }
+
+        def hide_group(grp: dict) -> None:
+            for cid in grp["secs"]:
+                p.itemconfigure(cid, state="hidden")
+            for lbl_id, info_oval, info_txt, ent_win, btn_win, _btn, _bw, _bh in grp["paths"]:
+                p.itemconfigure(lbl_id, state="hidden")
+                self._place_info_badge(p, info_oval, info_txt, -2000, -2000, False)
+                p.coords(ent_win, -2000, -2000)
+                p.coords(btn_win, -2000, -2000)
+            for _r, _c, lbl_id, info_oval, info_txt, dd_win in grp["combos"]:
+                p.itemconfigure(lbl_id, state="hidden")
+                self._place_info_badge(p, info_oval, info_txt, -2000, -2000, False)
+                p.coords(dd_win, -2000, -2000)
+            for _r, _c, _sw, sw_win, lbl_id, info_oval, info_txt in grp["toggles"]:
+                p.itemconfigure(lbl_id, state="hidden")
+                self._place_info_badge(p, info_oval, info_txt, -2000, -2000, False)
+                p.coords(sw_win, -2000, -2000)
+
+        def layout_combos(items, px: int, y: int, col_w: int, col_gap: int) -> int:
+            max_r = -1
+            for r, c, lbl_id, info_oval, info_txt, dd_win in items:
+                max_r = max(max_r, r)
+                p.itemconfigure(lbl_id, state="normal")
+                cx = px + c * (col_w + col_gap)
+                cy = y + r * 58
+                p.coords(lbl_id, cx, cy)
+                lb = p.bbox(lbl_id)
+                bx_info = min(cx + col_w - 16, (lb[2] + 6) if lb else (cx + 140))
+                self._place_info_badge(p, info_oval, info_txt, bx_info, cy + 8, True)
+                p.coords(dd_win, cx, cy + 20)
+                p.itemconfigure(dd_win, width=col_w, height=32)
+            return y + (max_r + 1) * 58
+
+        def layout_toggles(items, px: int, y: int, col_w: int, col_gap: int, step: int = 29) -> int:
+            max_r = -1
+            for r, c, sw, sw_win, lbl_id, info_oval, info_txt in items:
+                max_r = max(max_r, r)
+                p.itemconfigure(lbl_id, state="normal")
+                cx = px + c * (col_w + col_gap)
+                cy = y + r * step
+                p.coords(sw_win, cx, cy + 4)
+                p.register_backdrop(sw, cx, cy + 4, 44, 22)
+                p.coords(lbl_id, cx + 54, cy + 15)
+                lb = p.bbox(lbl_id)
+                bx_info = min(cx + col_w - 16, (lb[2] + 6) if lb else (cx + 220))
+                self._place_info_badge(p, info_oval, info_txt, bx_info, cy + 15, True)
+            return y + (max_r + 1) * step
 
         def layout_settings(pw: int) -> int:
             px = 24
             inner_w = pw - 48
+            cur = self._settings_subtab
             p.clear_backdrops()
             p.coords(title_id, px, 26)
+            title_bbox = p.bbox(title_id)
+            tab_x = (title_bbox[2] + 16) if title_bbox else (px + 130)
+            for sbtn, swin, sw_b, sh_b in subtab_wins:
+                p.coords(swin, tab_x, 14)
+                p.itemconfigure(swin, width=sw_b, height=sh_b)
+                p.register_backdrop(sbtn, tab_x, 14, sw_b, sh_b)
+                tab_x += sw_b + 6
+
             rx = px + inner_w - rw
             p.coords(reset_win, rx, 14)
             p.itemconfigure(reset_win, width=rw, height=rh)
             p.register_backdrop(reset_btn, rx, 14, rw, rh)
 
-            y = 52
-            p.coords(sec1_id, px, y)
-            p.coords(sec1_line, px, y + 11, px + inner_w, y + 11)
-            y += 20
-
-            lbl_w = 132
-            for lbl_id, ent_win, btn_win, btn, bw, bh in path_rows:
-                row_h = max(30, bh)
-                ew = max(160, inner_w - lbl_w - bw - 10)
-                p.coords(lbl_id, px, y + row_h / 2)
-                p.coords(ent_win, px + lbl_w, y)
-                p.itemconfigure(ent_win, width=ew, height=30)
-                bx = px + inner_w - bw
-                p.coords(btn_win, bx, y)
-                p.itemconfigure(btn_win, width=bw, height=bh)
-                p.register_backdrop(btn, bx, y, bw, bh)
-                y += row_h + 8
-
-            y += 8
-            p.coords(sec2_id, px, y)
-            p.coords(sec2_line, px, y + 11, px + inner_w, y + 11)
-            y += 20
+            for gkey, grp in subtab_groups.items():
+                if gkey != cur:
+                    hide_group(grp)
 
             col_gap = 20
             col_w = (inner_w - col_gap) // 2
-            for r, c, lbl_id, dd_win in combo_items:
-                cx = px + c * (col_w + col_gap)
-                cy = y + r * 58
-                p.coords(lbl_id, cx, cy)
-                p.coords(dd_win, cx, cy + 20)
-                p.itemconfigure(dd_win, width=col_w, height=32)
+            y = 52
 
-            y += 4 * 58 + 10
-            p.coords(sec3_id, px, y)
-            p.coords(sec3_line, px, y + 11, px + inner_w, y + 11)
+            if cur == "basic":
+                for sid, lid in [(sec1_id, sec1_line), (sec2_id, sec2_line), (sec3_id, sec3_line)]:
+                    p.itemconfigure(sid, state="normal")
+                    p.itemconfigure(lid, state="normal")
+                p.coords(sec1_id, px, y)
+                p.coords(sec1_line, px, y + 11, px + inner_w, y + 11)
+                y += 20
+                lbl_w = 148
+                for lbl_id, info_oval, info_txt, ent_win, btn_win, btn, bw, bh in path_rows:
+                    p.itemconfigure(lbl_id, state="normal")
+                    row_h = max(30, bh)
+                    ew = max(160, inner_w - lbl_w - bw - 10)
+                    p.coords(lbl_id, px, y + row_h / 2)
+                    lb = p.bbox(lbl_id)
+                    bx_info = min(px + lbl_w - 18, (lb[2] + 6) if lb else (px + 100))
+                    self._place_info_badge(p, info_oval, info_txt, bx_info, y + row_h / 2, True)
+                    p.coords(ent_win, px + lbl_w, y)
+                    p.itemconfigure(ent_win, width=ew, height=30)
+                    bx = px + inner_w - bw
+                    p.coords(btn_win, bx, y)
+                    p.itemconfigure(btn_win, width=bw, height=bh)
+                    p.register_backdrop(btn, bx, y, bw, bh)
+                    y += row_h + 8
+
+                y += 8
+                p.coords(sec2_id, px, y)
+                p.coords(sec2_line, px, y + 11, px + inner_w, y + 11)
+                y += 20
+                y = layout_combos(combo_items, px, y, col_w, col_gap) + 10
+                p.coords(sec3_id, px, y)
+                p.coords(sec3_line, px, y + 11, px + inner_w, y + 11)
+                y += 18
+                return layout_toggles(basic_toggle_items, px, y, col_w, col_gap, step=30) + 16
+
+            if cur == "pipeline":
+                for sid, lid in [(pipe_sec1_id, pipe_sec1_line), (pipe_sec2_id, pipe_sec2_line)]:
+                    p.itemconfigure(sid, state="normal")
+                    p.itemconfigure(lid, state="normal")
+                p.coords(pipe_sec1_id, px, y)
+                p.coords(pipe_sec1_line, px, y + 11, px + inner_w, y + 11)
+                y += 18
+                y = layout_toggles(pipe_gpu_toggles, px, y, col_w, col_gap, step=28) + 10
+                p.coords(pipe_sec2_id, px, y)
+                p.coords(pipe_sec2_line, px, y + 11, px + inner_w, y + 11)
+                y += 18
+                return layout_toggles(pipe_rt_toggles, px, y, col_w, col_gap, step=28) + 16
+
+            if cur == "memory":
+                for sid, lid in [(mem_sec1_id, mem_sec1_line), (mem_sec2_id, mem_sec2_line)]:
+                    p.itemconfigure(sid, state="normal")
+                    p.itemconfigure(lid, state="normal")
+                p.coords(mem_sec1_id, px, y)
+                p.coords(mem_sec1_line, px, y + 11, px + inner_w, y + 11)
+                y += 20
+                y = layout_combos(mem_combos, px, y, col_w, col_gap) + 12
+                p.coords(mem_sec2_id, px, y)
+                p.coords(mem_sec2_line, px, y + 11, px + inner_w, y + 11)
+                y += 18
+                return layout_toggles(mem_toggles, px, y, col_w, col_gap, step=29) + 16
+
+            for sid, lid in [(thr_sec1_id, thr_sec1_line), (thr_sec2_id, thr_sec2_line)]:
+                p.itemconfigure(sid, state="normal")
+                p.itemconfigure(lid, state="normal")
+            p.coords(thr_sec1_id, px, y)
+            p.coords(thr_sec1_line, px, y + 11, px + inner_w, y + 11)
+            y += 20
+            y = layout_combos(thr_combos, px, y, col_w, col_gap) + 12
+            p.coords(thr_sec2_id, px, y)
+            p.coords(thr_sec2_line, px, y + 11, px + inner_w, y + 11)
             y += 18
-
-            for r, c, sw, sw_win, lbl_id in toggle_items:
-                cx = px + c * (col_w + col_gap)
-                cy = y + r * 30
-                p.coords(sw_win, cx, cy + 4)
-                p.register_backdrop(sw, cx, cy + 4, 44, 22)
-                p.coords(lbl_id, cx + 54, cy + 15)
-            return y + 5 * 30 + 16
+            return layout_toggles(thr_toggles, px, y, col_w, col_gap, step=30) + 16
 
         p.set_layout_fn(layout_settings)
 
@@ -3175,6 +4088,7 @@ class LauncherApp(tk.Tk):
             self.home_right.itemconfigure(self._home_status_dot, fill=t["accent"])
         for sid in getattr(self, "_settings_sec_ids", []):
             self.settings_panel.itemconfigure(sid, fill=t["accent"])
+        self._refresh_settings_subtab_styles()
         if hasattr(self, "_wp_palette_rects"):
             cols = [t["accent"], t["accent_hover"], t["accent_dark"]]
             for rid, col in zip(self._wp_palette_rects, cols):
@@ -3255,12 +4169,14 @@ class LauncherApp(tk.Tk):
             else:
                 shown = self._baked_bg
 
-            self._bg_photo = ImageTk.PhotoImage(shown)
-            if self._bg_item is None:
-                self._bg_item = self.canvas.create_image(0, 0, image=self._bg_photo, anchor="nw", tags="bg_img")
-                self.canvas.tag_lower(self._bg_item)
-            else:
-                self.canvas.itemconfigure(self._bg_item, image=self._bg_photo)
+            if shown is not self._bg_photo_src or self._bg_item is None:
+                self._bg_photo = ImageTk.PhotoImage(shown)
+                self._bg_photo_src = shown
+                if self._bg_item is None:
+                    self._bg_item = self.canvas.create_image(0, 0, image=self._bg_photo, anchor="nw", tags="bg_img")
+                    self.canvas.tag_lower(self._bg_item)
+                else:
+                    self.canvas.itemconfigure(self._bg_item, image=self._bg_photo)
 
         if relayout:
             self._layout_canvas(w, h)
@@ -3272,9 +4188,21 @@ class LauncherApp(tk.Tk):
             if not hasattr(self, "nav_buttons"):
                 return
             self._close_open_dropdown()
-            self._render_background()
-            if getattr(self, "_splash_canvas", None) is not None and not getattr(self, "_splash_done", True):
-                tk.Misc.lift(self._splash_canvas)
+            self._tooltip.hide_now()
+            if self._resize_job is not None:
+                try:
+                    self.after_cancel(self._resize_job)
+                except Exception:
+                    pass
+            self._resize_job = self.after(35, self._finish_resize)
+
+    def _finish_resize(self) -> None:
+        self._resize_job = None
+        if not self.winfo_exists():
+            return
+        self._render_background()
+        if getattr(self, "_splash_canvas", None) is not None and not getattr(self, "_splash_done", True):
+            tk.Misc.lift(self._splash_canvas)
 
     def _panel_rect(self, kw: dict, w: int, h: int, include_slide: bool = False) -> tuple[int, int, int, int]:
         pw = max(120, int(kw.get("width") or 400))
@@ -3330,30 +4258,36 @@ class LauncherApp(tk.Tk):
             all_panels.append(self._vram_notice_panel)
         if self._fps120_notice_panel is not None:
             all_panels.append(self._fps120_notice_panel)
-        for p in all_panels:
-            p.place_forget()
-
-        dy = int(self._tab_slide)
+        dy = 0
         self._active_places: list[tuple[FrostedPanel, dict]] = []
         if self._disclaimer_active and self._disclaimer_panel is not None:
             pw = min(780, max(540, w - 80))
-            ph = self._disclaimer_panel._layout_fn(pw, h) if self._disclaimer_panel._layout_fn else 460
+            self._disclaimer_panel._defer_backdrop = True
+            try:
+                ph = self._disclaimer_panel._layout_fn(pw, h) if self._disclaimer_panel._layout_fn else 460
+            finally:
+                self._disclaimer_panel._defer_backdrop = False
             kw = {"in_": self.canvas, "relx": 0.5, "rely": 0.5, "y": 27, "anchor": "center", "width": pw, "height": ph}
-            self._disclaimer_panel.place(**kw)
             kw["_slides"] = False
             self._active_places.append((self._disclaimer_panel, kw))
         elif self._vram_notice_active and self._vram_notice_panel is not None:
             pw = min(640, max(480, w - 120))
-            ph = self._vram_notice_panel._layout_fn(pw, h) if self._vram_notice_panel._layout_fn else 270
+            self._vram_notice_panel._defer_backdrop = True
+            try:
+                ph = self._vram_notice_panel._layout_fn(pw, h) if self._vram_notice_panel._layout_fn else 270
+            finally:
+                self._vram_notice_panel._defer_backdrop = False
             kw = {"in_": self.canvas, "relx": 0.5, "rely": 0.5, "y": 20, "anchor": "center", "width": pw, "height": ph}
-            self._vram_notice_panel.place(**kw)
             kw["_slides"] = False
             self._active_places.append((self._vram_notice_panel, kw))
         elif self._fps120_notice_active and self._fps120_notice_panel is not None:
             pw = min(620, max(480, w - 120))
-            ph = self._fps120_notice_panel._layout_fn(pw, h) if self._fps120_notice_panel._layout_fn else 250
+            self._fps120_notice_panel._defer_backdrop = True
+            try:
+                ph = self._fps120_notice_panel._layout_fn(pw, h) if self._fps120_notice_panel._layout_fn else 250
+            finally:
+                self._fps120_notice_panel._defer_backdrop = False
             kw = {"in_": self.canvas, "relx": 0.5, "rely": 0.5, "y": 20, "anchor": "center", "width": pw, "height": ph}
-            self._fps120_notice_panel.place(**kw)
             kw["_slides"] = False
             self._active_places.append((self._fps120_notice_panel, kw))
         elif self.current_tab == "home":
@@ -3363,35 +4297,51 @@ class LauncherApp(tk.Tk):
             lw = min(lw, max_lw)
             kw1 = {"in_": self.canvas, "relx": 0.0, "rely": 1.0, "x": 28, "y": -28 + dy, "anchor": "sw", "width": lw, "height": lh}
             kw2 = {"in_": self.canvas, "relx": 1.0, "rely": 1.0, "x": -28, "y": -28 + dy, "anchor": "se", "width": rw, "height": rh}
-            self.home_left.place(**kw1)
-            self.home_right.place(**kw2)
             self._active_places.extend([(self.home_left, kw1), (self.home_right, kw2)])
         elif self.current_tab == "settings":
             pw = min(860, max(660, w - 80))
-            ph = self.settings_panel._layout_fn(pw) if self.settings_panel._layout_fn else 510
+            self.settings_panel._defer_backdrop = True
+            try:
+                ph = self.settings_panel._layout_fn(pw) if self.settings_panel._layout_fn else 510
+            finally:
+                self.settings_panel._defer_backdrop = False
             kw = {"in_": self.canvas, "relx": 0.5, "rely": 0.5, "y": 27 + dy, "anchor": "center", "width": pw, "height": ph}
-            self.settings_panel.place(**kw)
             self._active_places.append((self.settings_panel, kw))
         elif self.current_tab == "wallpapers":
             pw = min(900, max(660, w - 80))
-            ph = self.wp_panel._layout_fn(pw, h) if self.wp_panel._layout_fn else 470
+            self.wp_panel._defer_backdrop = True
+            try:
+                ph = self.wp_panel._layout_fn(pw, h) if self.wp_panel._layout_fn else 470
+            finally:
+                self.wp_panel._defer_backdrop = False
             kw = {"in_": self.canvas, "relx": 0.5, "rely": 0.5, "y": 27 + dy, "anchor": "center", "width": pw, "height": ph}
-            self.wp_panel.place(**kw)
             self._active_places.append((self.wp_panel, kw))
         elif self.current_tab == "tools":
             pw = min(860, max(660, w - 80))
-            ph = self.tools_panel._layout_fn(pw) if self.tools_panel._layout_fn else 370
+            self.tools_panel._defer_backdrop = True
+            try:
+                ph = self.tools_panel._layout_fn(pw) if self.tools_panel._layout_fn else 370
+            finally:
+                self.tools_panel._defer_backdrop = False
             kw = {"in_": self.canvas, "relx": 0.5, "rely": 0.5, "y": 27 + dy, "anchor": "center", "width": pw, "height": ph}
-            self.tools_panel.place(**kw)
             self._active_places.append((self.tools_panel, kw))
+
+        active_set = {panel for panel, _ in self._active_places}
+        for p in all_panels:
+            if p not in active_set:
+                p.place_forget()
+
+        self._apply_panel_smoked_glass(w, h)
+        for panel, kw in self._active_places:
+            place_kw = {k: v for k, v in kw.items() if k != "_slides"}
+            panel.place(**place_kw)
 
         for _panel, kw in self._active_places:
             px, py, pw, ph = self._panel_rect(kw, w, h, include_slide=False)
             sh_photo = get_card_shadow(pw, ph, pad=18)
             cx = px + pw / 2
             base_cy = py + ph / 2 + 6
-            cur_cy = base_cy + (dy if kw.get("_slides", True) else 0)
-            sh_id = self.canvas.create_image(cx, cur_cy, image=sh_photo, anchor="center", tags="shadow")
+            sh_id = self.canvas.create_image(cx, base_cy, image=sh_photo, anchor="center", tags="shadow")
             self._shadow_entries.append((sh_id, cx, base_cy))
 
         if self._bg_item is not None:
@@ -3401,7 +4351,16 @@ class LauncherApp(tk.Tk):
         self.canvas.tag_raise("barbtn")
         self.canvas.tag_raise("toast")
 
-        self._apply_panel_smoked_glass(w, h)
+    def _get_smoked_crop(self, bg: Image.Image, px: int, py: int, pw: int, ph: int) -> tuple[Image.Image, str]:
+        key = (id(bg), px, py, pw, ph)
+        cached = self._smoked_cache.get(key)
+        if cached is not None:
+            return cached
+        if len(self._smoked_cache) > 28:
+            self._smoked_cache.clear()
+        res = bake_smoked_crop(bg, px, py, pw, ph)
+        self._smoked_cache[key] = res
+        return res
 
     def _apply_panel_smoked_glass(self, w: int, h: int) -> None:
         """为当前显示卡片生成极净烟熏黑玻璃底板。"""
@@ -3412,7 +4371,7 @@ class LauncherApp(tk.Tk):
             if not panel.winfo_exists():
                 continue
             px, py, pw, ph = self._panel_rect(kw, w, h, include_slide=False)
-            smoked, local_tint = bake_smoked_crop(bg, px, py, pw, ph)
+            smoked, local_tint = self._get_smoked_crop(bg, px, py, pw, ph)
             panel.set_frosted(smoked, local_tint)
             if panel is self.wp_panel:
                 self._recolor_tree(self.wp_wrap, local_tint)
@@ -3847,6 +4806,7 @@ class LauncherApp(tk.Tk):
         self._render_background(relayout=True)
 
     def _toggle_language(self) -> None:
+        self._tooltip.hide_now()
         self._close_open_dropdown()
         self._collect_to_cfg()
         self.cfg["lang"] = "en" if self.cfg.get("lang", "zh") == "zh" else "zh"
@@ -3890,29 +4850,18 @@ class LauncherApp(tk.Tk):
     def _show_tab(self, tab: str) -> None:
         if self._disclaimer_active or tab == self.current_tab:
             return
+        self._tooltip.hide_now()
         self._close_open_dropdown()
         self.current_tab = tab
         if tab == "wallpapers" and not self._wp_grid_populated:
             self._populate_wallpaper_grid()
             self._wp_grid_populated = True
-        self._tab_slide = 20.0
+        self._tab_slide = 0.0
         self._refresh_nav_styles()
         self._render_background(relayout=True)
-        self._start_tab_slide(distance=20.0, duration=0.22)
 
-    def _start_tab_slide(self, distance: float = 18.0, duration: float = 0.22) -> None:
-        self._tab_slide_gen += 1
-        self._tab_slide_dist = distance
-        self._tab_slide_dur = max(0.05, duration)
-        self._tab_slide_start = time.perf_counter()
-        self._tab_slide = distance
-        base_y = -28 if self.current_tab == "home" else 27
-        dy0 = int(round(distance))
-        for p, _ in getattr(self, "_active_places", []):
-            p.place_configure(y=base_y + dy0)
-        for sh_id, cx, base_cy in self._shadow_entries:
-            self.canvas.coords(sh_id, cx, base_cy + dy0)
-        self.after(8, lambda g=self._tab_slide_gen: self._animate_tab_slide(g))
+    def _start_tab_slide(self, distance: float = 0.0, duration: float = 0.0) -> None:
+        self._tab_slide = 0.0
 
     def _animate_tab_slide(self, gen: int) -> None:
         if gen != self._tab_slide_gen:
@@ -3967,7 +4916,7 @@ class LauncherApp(tk.Tk):
             return
         self._nav_gen += 1
         self._nav_anim = (time.perf_counter(), self._nav_ind, target)
-        self.after(8, lambda g=self._nav_gen: self._nav_step(g))
+        self.after(16, lambda g=self._nav_gen: self._nav_step(g))
 
     def _nav_step(self, gen: int) -> None:
         if gen != self._nav_gen or self._nav_anim is None:
@@ -3983,7 +4932,7 @@ class LauncherApp(tk.Tk):
             self._nav_anim = None
         self._draw_nav_indicator()
         if t < 1.0:
-            self.after(8, lambda g=gen: self._nav_step(g))
+            self.after(16, lambda g=gen: self._nav_step(g))
 
     def _restyle_topbar(self) -> None:
         for b in self._bar_buttons:
@@ -4138,6 +5087,48 @@ class LauncherApp(tk.Tk):
         self.heap_direct_var.set(bool(self.cfg.get("heap_direct", True)))
         self.fast_warmup_var.set(bool(self.cfg.get("fast_warmup", False)))
         self.preload_var.set(bool(self.cfg.get("preload", False)))
+        self.keep_gfx_var.set(bool(self.cfg.get("keep_gfx_pipelines", True)))
+        self.async_res_var.set(bool(self.cfg.get("async_resident", True)))
+        self.bufahead_var.set(bool(self.cfg.get("bufahead", True)))
+        self.wcdemand_fast_var.set(bool(self.cfg.get("wcdemand_fast", True)))
+        self.texheap_fast_var.set(bool(self.cfg.get("texheap_fast_search", True)))
+        self.guest_read_var.set(bool(self.cfg.get("guest_read_fast", True)))
+        self.inflate_cache_var.set(self._map_opt_label("inflate_cache_opts", INFLATE_CACHE_MAP, str(self.cfg.get("inflate_cache_mb", "auto"))))
+        self.wc_keep_var.set(self._map_opt_label("wc_keep_opts", WC_KEEP_MAP, str(self.cfg.get("wc_keep_mb", "64"))))
+        self.cores_mode_var.set(self._map_opt_label("cores_mode_opts", CORES_MODE_MAP, str(self.cfg.get("cores_mode", "free"))))
+        self.pipeline_drop_var.set(self._map_opt_label("pipeline_drop_opts", PIPELINE_DROP_MAP, str(self.cfg.get("pipeline_drop_ms", "3000"))))
+        self.tex_detail_var.set(self._map_opt_label("tex_detail_opts", TEX_DETAIL_MAP, str(self.cfg.get("tex_detail", "auto"))))
+        self.copy_par_threads_var.set(self._map_opt_label("copy_par_threads_opts", COPY_PAR_THREADS_MAP, str(self.cfg.get("copy_par_threads", "4"))))
+        self.wait_spin_var.set(self._map_opt_label("wait_spin_us_opts", WAIT_SPIN_MAP, str(self.cfg.get("wait_spin_us", "0"))))
+        self.prio_boost_var.set(self._map_opt_label("prio_boost_opts", PRIO_BOOST_MAP, str(self.cfg.get("prio_boost", "default"))))
+        self.keep_drawn_var.set(bool(self.cfg.get("keep_drawn_pipelines", True)))
+        self.opt_copy_batch_var.set(bool(self.cfg.get("opt_copy_batch", True)))
+        self.opt_view_mirror_var.set(bool(self.cfg.get("opt_view_mirror", True)))
+        self.opt_list_reuse_var.set(bool(self.cfg.get("opt_list_reuse", True)))
+        self.opt_release_held_var.set(bool(self.cfg.get("opt_release_held", True)))
+        self.opt_skip_lists_var.set(bool(self.cfg.get("opt_skip_untouched_lists", True)))
+        self.fast_heap_tables_var.set(bool(self.cfg.get("fast_heap_tables", True)))
+        self.heapfeed_dedup_var.set(bool(self.cfg.get("heapfeed_dedup", True)))
+        self.cull_first_var.set(bool(self.cfg.get("cull_first", True)))
+        self.desc_memo_var.set(bool(self.cfg.get("desc_memo", True)))
+        self.desc_list_reuse_var.set(bool(self.cfg.get("desc_list_reuse", False)))
+        self.copy_memo_var.set(bool(self.cfg.get("copy_memo", False)))
+        self.mips_read_pool_var.set(bool(self.cfg.get("mips_read_pool", True)))
+        self.f16_native_var.set(bool(self.cfg.get("f16_native", True)))
+        self.gfx_reg_opt_var.set(bool(self.cfg.get("gfx_reg_opt", False)))
+        self.opt_rt_prebuild_var.set(bool(self.cfg.get("opt_rt_prebuild", True)))
+        self.opt_rt_kept_var.set(bool(self.cfg.get("opt_rt_kept", True)))
+        self.opt_rt_oneread_var.set(bool(self.cfg.get("opt_rt_oneread", True)))
+        self.opt_rt_local_var.set(bool(self.cfg.get("opt_rt_local", True)))
+        self.rt_fast_read_var.set(bool(self.cfg.get("rt_fast_read", True)))
+        self.rt_fast_trace_var.set(bool(self.cfg.get("rt_fast_trace", True)))
+        self.async_copy_sub_var.set(bool(self.cfg.get("async_copy_submit", True)))
+        self.copy_parallel_var.set(bool(self.cfg.get("copy_parallel", True)))
+        self.copy_slabs_var.set(bool(self.cfg.get("copy_slabs", True)))
+        self.submit_thread_var.set(bool(self.cfg.get("submit_thread", True)))
+        self.reflex_sleep_var.set(bool(self.cfg.get("reflex_sleep", True)))
+        self.no_tearing_var.set(bool(self.cfg.get("no_tearing", False)))
+        self.simd_fma_var.set(bool(self.cfg.get("simd_fma", False)))
         self.extra_var.set(self.cfg.get("extra_args", ""))
         self._refresh_preview()
 
@@ -4162,6 +5153,48 @@ class LauncherApp(tk.Tk):
         self.cfg["heap_direct"] = self.heap_direct_var.get()
         self.cfg["fast_warmup"] = self.fast_warmup_var.get()
         self.cfg["preload"] = self.preload_var.get()
+        self.cfg["keep_gfx_pipelines"] = self.keep_gfx_var.get()
+        self.cfg["async_resident"] = self.async_res_var.get()
+        self.cfg["bufahead"] = self.bufahead_var.get()
+        self.cfg["wcdemand_fast"] = self.wcdemand_fast_var.get()
+        self.cfg["texheap_fast_search"] = self.texheap_fast_var.get()
+        self.cfg["guest_read_fast"] = self.guest_read_var.get()
+        self.cfg["inflate_cache_mb"] = self._map_opt_value("inflate_cache_opts", INFLATE_CACHE_MAP, self.inflate_cache_var.get())
+        self.cfg["wc_keep_mb"] = self._map_opt_value("wc_keep_opts", WC_KEEP_MAP, self.wc_keep_var.get())
+        self.cfg["cores_mode"] = self._map_opt_value("cores_mode_opts", CORES_MODE_MAP, self.cores_mode_var.get())
+        self.cfg["pipeline_drop_ms"] = self._map_opt_value("pipeline_drop_opts", PIPELINE_DROP_MAP, self.pipeline_drop_var.get())
+        self.cfg["tex_detail"] = self._map_opt_value("tex_detail_opts", TEX_DETAIL_MAP, self.tex_detail_var.get())
+        self.cfg["copy_par_threads"] = self._map_opt_value("copy_par_threads_opts", COPY_PAR_THREADS_MAP, self.copy_par_threads_var.get())
+        self.cfg["wait_spin_us"] = self._map_opt_value("wait_spin_us_opts", WAIT_SPIN_MAP, self.wait_spin_var.get())
+        self.cfg["prio_boost"] = self._map_opt_value("prio_boost_opts", PRIO_BOOST_MAP, self.prio_boost_var.get())
+        self.cfg["keep_drawn_pipelines"] = self.keep_drawn_var.get()
+        self.cfg["opt_copy_batch"] = self.opt_copy_batch_var.get()
+        self.cfg["opt_view_mirror"] = self.opt_view_mirror_var.get()
+        self.cfg["opt_list_reuse"] = self.opt_list_reuse_var.get()
+        self.cfg["opt_release_held"] = self.opt_release_held_var.get()
+        self.cfg["opt_skip_untouched_lists"] = self.opt_skip_lists_var.get()
+        self.cfg["fast_heap_tables"] = self.fast_heap_tables_var.get()
+        self.cfg["heapfeed_dedup"] = self.heapfeed_dedup_var.get()
+        self.cfg["cull_first"] = self.cull_first_var.get()
+        self.cfg["desc_memo"] = self.desc_memo_var.get()
+        self.cfg["desc_list_reuse"] = self.desc_list_reuse_var.get()
+        self.cfg["copy_memo"] = self.copy_memo_var.get()
+        self.cfg["mips_read_pool"] = self.mips_read_pool_var.get()
+        self.cfg["f16_native"] = self.f16_native_var.get()
+        self.cfg["gfx_reg_opt"] = self.gfx_reg_opt_var.get()
+        self.cfg["opt_rt_prebuild"] = self.opt_rt_prebuild_var.get()
+        self.cfg["opt_rt_kept"] = self.opt_rt_kept_var.get()
+        self.cfg["opt_rt_oneread"] = self.opt_rt_oneread_var.get()
+        self.cfg["opt_rt_local"] = self.opt_rt_local_var.get()
+        self.cfg["rt_fast_read"] = self.rt_fast_read_var.get()
+        self.cfg["rt_fast_trace"] = self.rt_fast_trace_var.get()
+        self.cfg["async_copy_submit"] = self.async_copy_sub_var.get()
+        self.cfg["copy_parallel"] = self.copy_parallel_var.get()
+        self.cfg["copy_slabs"] = self.copy_slabs_var.get()
+        self.cfg["submit_thread"] = self.submit_thread_var.get()
+        self.cfg["reflex_sleep"] = self.reflex_sleep_var.get()
+        self.cfg["no_tearing"] = self.no_tearing_var.get()
+        self.cfg["simd_fma"] = self.simd_fma_var.get()
         self.cfg["extra_args"] = self.extra_var.get().strip()
 
     def _update_setting_dependencies(self) -> None:

@@ -240,6 +240,7 @@ impl WddmSpillGuard {
 
 static WDDM_SPILL_GUARD: Mutex<WddmSpillGuard> = Mutex::new(WddmSpillGuard::new());
 static SPILL_TRIM_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SPILL_DROP_ESCALATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn check_wddm_spill_guard(figures: Option<Figures>) {
     let Some(figures) = figures else { return };
@@ -262,6 +263,14 @@ fn check_wddm_spill_guard(figures: Option<Figures>) {
     }
     if action.trim {
         SPILL_TRIM_ASKED.store(true, std::sync::atomic::Ordering::Release);
+        if crate::heaps::low_end(dedicated)
+            && !SPILL_DROP_ESCALATED.swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            tracing::warn!(
+                dedicated_mb = dedicated >> 20,
+                "card memory: sustained VRAM spill on < 10 GiB GPU; escalating texture mip drop to 2 levels"
+            );
+        }
     }
 }
 
@@ -313,6 +322,11 @@ pub(crate) fn figures() -> Option<Figures> {
     figures
 }
 
+/// The current card budget and remaining room below `target`, if known.
+pub(crate) fn room() -> (u64, Option<u64>) {
+    figures().map_or((0, None), |f| (f.budget, Some(f.target().saturating_sub(f.used))))
+}
+
 /// The texture detail the player asked for (`victory_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is
@@ -343,6 +357,9 @@ const MOST_TEXTURE_DROP: u32 = 2;
 pub fn texture_drop() -> u32 {
     let asked = TEXTURE_DROP.load(Relaxed) as u32;
     if asked == 0 && crate::heaps::low_end(crate::heaps::dedicated()) {
+        if SPILL_DROP_ESCALATED.load(std::sync::atomic::Ordering::Acquire) {
+            return MOST_TEXTURE_DROP;
+        }
         static LOGGED: std::sync::Once = std::sync::Once::new();
         LOGGED.call_once(|| {
             tracing::info!("card memory: < 10 GiB GPU detected; automatically dropping 1 texture mip band to fit VRAM");

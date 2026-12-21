@@ -104,6 +104,17 @@ pub(crate) fn guest_read_fast() -> bool {
     )
 }
 
+/// Asynchronous paging for committed read-only textures (`residency.rs`, `VICTORY_ASYNC_RESIDENT`, default ON).
+#[inline]
+pub(crate) fn async_resident() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "VICTORY_ASYNC_RESIDENT",
+        "asynchronous texture residency paging",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

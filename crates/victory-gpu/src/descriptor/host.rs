@@ -8,13 +8,16 @@
 //! in the title's order, made again when a draw reads one through a table
 //! and finds the slot changed.
 
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
+use crate::residency::{Publication, PublicationFence};
 
 mod stripes;
 use stripes::Stripes;
@@ -62,6 +65,7 @@ fn null_kind_buf_uav(view: &View) -> u8 {
 
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
+    paging_id: u64,
     cpu: usize,
     /// The heap's first shader-visible handle (`GetGPUDescriptorHandleForHeapStart`).
     gpu: u64,
@@ -147,6 +151,108 @@ pub(crate) struct HostHeap {
 const REMADE_AWAY: u64 = u32::MAX as u64;
 
 /// Who makes a title slot's host slot ([`HostHeap::mirror_by`]).
+type PagingKey = (u64, u32);
+
+#[derive(Clone)]
+struct PendingSlot {
+    ticket: u64,
+    handle: u64,
+    #[allow(dead_code)]
+    record: [u32; 3],
+    fence: PublicationFence,
+    #[allow(dead_code)]
+    source: Option<usize>,
+}
+
+static PAGING_SLOTS: LazyLock<Mutex<HashMap<PagingKey, PendingSlot>>> = LazyLock::new(Mutex::default);
+
+fn queue_paging_slot(
+    key: PagingKey,
+    handle: u64,
+    record: [u32; 3],
+    fence: PublicationFence,
+    source: Option<usize>,
+) {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut slots = PAGING_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    slots.insert(
+        key,
+        PendingSlot {
+            ticket: NEXT.fetch_add(1, Ordering::Relaxed),
+            handle,
+            record,
+            fence,
+            source,
+        },
+    );
+}
+
+pub(crate) fn retry_paging_slots() {
+    let ready: Vec<_> = {
+        let slots = PAGING_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        slots
+            .iter()
+            .filter_map(|(&key, pending)| {
+                let status = pending.fence.status();
+                (status != Publication::Waiting).then(|| (key, pending.clone(), status))
+            })
+            .collect()
+    };
+    if ready.is_empty() {
+        return;
+    }
+    let heaps = super::SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for (key @ (id, index), pending, status) in ready {
+        if status == Publication::Ready
+            && let Some(&(_, _, heap)) = heaps
+                .iter()
+                .find(|&&(start, end, _)| (start..end).contains(&pending.handle))
+        {
+            // SAFETY: registered heaps are live while `SHADER_HEAPS` read lock is held.
+            let heap = unsafe { &*(heap as *const super::Heap) };
+            match heap.host.get() {
+                None => continue,
+                Some(Some(host)) if host.paging_id == id => {
+                    let _ = host.make_from(index, pending.handle, By::Drain, false);
+                    let mut slots = PAGING_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+                    if slots.get(&key).is_some_and(|cur| cur.ticket == pending.ticket) {
+                        slots.remove(&key);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let mut slots = PAGING_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        if slots.get(&key).is_some_and(|cur| cur.ticket == pending.ticket) {
+            slots.remove(&key);
+        }
+    }
+}
+
+#[derive(Default)]
+struct PagingAttempt {
+    nonblocking: bool,
+    source: Option<usize>,
+    fence: Option<PublicationFence>,
+    blocked: bool,
+}
+
+impl PagingAttempt {
+    #[inline(never)]
+    fn settle(&mut self, texture: &ID3D12Resource, source: Option<usize>) -> bool {
+        match crate::residency::settle(texture, self.nonblocking) {
+            Ok(()) => true,
+            Err(fence) => {
+                self.blocked = true;
+                self.fence = fence;
+                self.source = source;
+                false
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum By {
     /// The title's write of the slot's record (a device call that makes or
@@ -527,8 +633,10 @@ impl HostHeap {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
         let stripes = Stripes::new(count as usize, mode);
+        static NEXT_PAGING_ID: AtomicU64 = AtomicU64::new(1);
         let h = HostHeap {
             heap,
+            paging_id: NEXT_PAGING_ID.fetch_add(1, Ordering::Relaxed),
             cpu,
             gpu,
             step,
@@ -1628,6 +1736,11 @@ impl HostHeap {
         }
     }
 
+    pub(super) fn forget_paging_slots(&self) {
+        let mut slots = PAGING_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        slots.retain(|&(id, _), _| id != self.paging_id);
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// again, changed or not (`super::remake`), as `by` makes it: as
     /// [`HostHeap::mirror_by`], with the record taken for changed
@@ -1927,6 +2040,11 @@ impl HostHeap {
                 n::clear();
                 n::path(if for_draw { n::PATH_DRAW } else { n::PATH_WRITTEN });
             }
+            let mut paging = PagingAttempt {
+                nonblocking: by == By::Write,
+                ..Default::default()
+            };
+            let mut event_unshown = false;
             // With the bytes a raw buffer view begins early by.
             let kept = if later {
                 None
@@ -1937,20 +2055,13 @@ impl HostHeap {
                 crate::rt::show(handle, title, self.cpu(index))
                     .map(|k| (Some(k), victory_shader::emit::SHIFT_STRUCTURE))
             } else if let Some(found) = judged {
-                // A placed texture of the registry (every such record was
-                // judged above): the texture `crate::texevents::hold` found
-                // for it, under which it noted the slot in the same step,
-                // so a mip handle's exchange or a release after the
-                // judgement finds the slot and acts on it once this making
-                // lets the lock go.
-                let event = make_event_found(self.cpu(index), found.take());
+                let event = make_event_found(self.cpu(index), found.take(), &mut paging);
                 match (&event, making) {
-                    // No entry for it yet: the slot reads null and is not
-                    // counted made, so the record's event, which writes
-                    // the same words, makes it. (Or the texture could not
-                    // be shown.) It shows nothing of the registry.
+                    (None, _) if paging.fence.is_some() => {
+                        event_unshown = true;
+                    }
                     (None, _) => {
-                        self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+                        event_unshown = true;
                         crate::texevents::unshown(handle);
                     }
                     (Some(_), Some(m)) => crate::texevents::slot_made(m),
@@ -1960,7 +2071,7 @@ impl HostHeap {
             } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
                 None
             } else {
-                make(&view, self.cpu(index))
+                make_with_paging(&view, self.cpu(index), &mut paging)
             };
             let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {
@@ -1994,6 +2105,12 @@ impl HostHeap {
             // read it later; a texture not copied yet is copied by then.
             #[cfg(feature = "diagnostics")]
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
+            if let Some(fence) = paging.fence {
+                queue_paging_slot((self.paging_id, index), handle, [tag, i, generation], fence, paging.source);
+            }
+            if event_unshown || paging.blocked {
+                self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+            }
             if !skip_keep_none {
                 self.keep(index, kept.flatten());
             }
@@ -3510,6 +3627,14 @@ fn ahead_range(view: &View) -> Option<(u64, u64)> {
 }
 
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
+    make_with_paging(view, at, &mut PagingAttempt::default())
+}
+
+fn make_with_paging(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    paging: &mut PagingAttempt,
+) -> Option<(Kept, u32)> {
     let host = host()?;
     let device = &host.device;
     match view {
@@ -3575,6 +3700,9 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 if let Some(d) = &desc
                     && !in_texture(texture, &view_words(d), 4, false)
                 {
+                    return None;
+                }
+                if !paging.settle(texture, Some(resource as usize)) {
                     return None;
                 }
                 // SAFETY: a live texture and a slot of our heap.
@@ -3644,6 +3772,9 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             {
                 return None;
             }
+            if !paging.settle(texture, Some(resource as usize)) {
+                return None;
+            }
             // SAFETY: a live texture and a slot of our heap.
             unsafe {
                 device.CreateUnorderedAccessView(
@@ -3678,7 +3809,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 return make_event(view, at).map(|(kept, _)| (kept, 0));
             }
             if let Some(view) = placed_texture_with(view, true) {
-                let made = make(&view, at);
+                let made = make_with_paging(&view, at, paging);
                 #[cfg(feature = "diagnostics")]
                 if made.is_none()
                     && let View::Shader(r, _) = view
@@ -3724,7 +3855,7 @@ fn make_event(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
-    make_event_found(at, crate::texevents::lookup(view))
+    make_event_found(at, crate::texevents::lookup(view), &mut PagingAttempt::default())
 }
 
 /// [`make_event`] of what the registry had for the view when it was read
@@ -3733,6 +3864,7 @@ fn make_event(
 fn make_event_found(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
+    paging: &mut PagingAttempt,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
     let host = host()?;
     let (hosted, words) = match found {
@@ -3759,6 +3891,9 @@ fn make_event_found(
     if !fits(texture, Some(&mut desc.Format), false, &[]) || !in_texture(texture, &view_words(&desc), 4, false) {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
+        return None;
+    }
+    if !paging.settle(texture, None) {
         return None;
     }
     #[cfg(feature = "diagnostics")]

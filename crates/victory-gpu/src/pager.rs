@@ -178,7 +178,7 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// staying near the 2500 MB the setup guide recommends there.
 /// [`lower_budget`] still only ever lowers.
 const AUTO_FLOOR: u64 = 2880 << 20;
-const EIGHT_GB_AUTO_CEIL: u64 = 4000 << 20;
+const EIGHT_GB_AUTO_CEIL: u64 = 3072 << 20;
 
 /// The pool budget to lower the title's to. An explicit budget takes precedence.
 /// Without one, cards under 7 GiB start at a third of the available budget.
@@ -1289,9 +1289,9 @@ mod tests {
         // An asked-for budget always stands, whatever the card.
         assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
         assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
-        // 7..10 GiB cards start at 3/5 of available budget, capped at 4000 MiB and 2/3 process budget.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), 4000 * MIB);
-        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), ((6 << 30) * 3 / 5) & !0xFFFF);
+        // 7..10 GiB cards start at 3/5 of available budget, capped at 3072 MiB and 2/3 process budget.
+        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), 3072 * MIB);
+        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 3072 * MIB);
         // Under 7 GiB uses 1/3 with 2880 MiB floor (capped at half process budget).
         assert_eq!(auto_stream_budget(0, 6 << 30, 6 << 30), 2880 * MIB);
         // A larger adapter whose process budget currently sits below the
