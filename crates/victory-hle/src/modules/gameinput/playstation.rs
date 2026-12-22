@@ -887,8 +887,11 @@ pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadStat
         return None;
     }
     let bytes = &report[buttons..buttons + 3];
-    // 0 to 255 with 128 centred; down is positive on the pad, up here.
-    let axis = |v: u8| ((f32::from(v) - 127.5) / 127.5).clamp(-1.0, 1.0);
+    // 0 to 255 with 128 centred exactly at 0; down is positive on the pad, up here.
+    let axis = |v: u8| {
+        let from_centre = f32::from(v) - 128.0;
+        (from_centre / if v < 128 { 128.0 } else { 127.0 }).clamp(-1.0, 1.0)
+    };
     Some(PadState {
         buttons: BUTTONS
             .iter()

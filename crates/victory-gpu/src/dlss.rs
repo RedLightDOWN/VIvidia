@@ -1701,7 +1701,20 @@ fn set_eval_common(
     map.set_f32(c"Sharpness", 0.0);
     map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
     map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-    map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 });
+    let safe_pre_exposure = if pre_exposure.is_finite() && pre_exposure > 0.0 {
+        pre_exposure
+    } else {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                raw = pre_exposure,
+                fallback = 1.0_f32,
+                "dlss: sanitized invalid Pre.Exposure to 1.0 (logged once)"
+            );
+        }
+        1.0
+    };
+    map.set_f32(c"DLSS.Pre.Exposure", safe_pre_exposure);
     map.set_f32(c"DLSS.Exposure.Scale", 1.0);
     map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
 }

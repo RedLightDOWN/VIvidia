@@ -3,8 +3,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::{Condvar, Mutex, OnceLock};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -21,6 +21,106 @@ pub(crate) const FENCE_IIDS: [Iid; 4] = [
     PAGEABLE_IIDS[2],
 ];
 
+/// Per-thread 64-byte-aligned slot recording the `Fence` address currently in
+/// an unlocked Win32 `SetEvent` section (`0` when idle). Each thread writes
+/// only its own slot, avoiding cross-core cache-line contention on the fast
+/// path while letting rare rewinds (`set(new < prev)`) drain in-flight signals
+/// targeting the same fence.
+#[repr(align(64))]
+struct ThreadSlot {
+    active_fence: AtomicUsize,
+}
+
+/// Global registry of live thread slots. Strict leaf lock (`waiters -> SIGNAL_SLOTS`).
+static SIGNAL_SLOTS: Mutex<Vec<Arc<ThreadSlot>>> = Mutex::new(Vec::new());
+
+struct ThreadSlotHandle(Arc<ThreadSlot>);
+
+impl ThreadSlotHandle {
+    fn new() -> Self {
+        let slot = Arc::new(ThreadSlot {
+            active_fence: AtomicUsize::new(0),
+        });
+        SIGNAL_SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::clone(&slot));
+        Self(slot)
+    }
+}
+
+impl Drop for ThreadSlotHandle {
+    fn drop(&mut self) {
+        self.0.active_fence.store(0, Ordering::Release);
+        let mut slots = SIGNAL_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        slots.retain(|s| !Arc::ptr_eq(s, &self.0));
+    }
+}
+
+thread_local! {
+    static SIGNAL_SLOT: ThreadSlotHandle = ThreadSlotHandle::new();
+}
+
+/// Runs `f` while this thread's private `ThreadSlot` pins `fence`.
+/// Returns `None` if thread-local storage is already tearing down, in which
+/// case callers fall back to signaling under `Fence::waiters`.
+#[inline]
+fn with_signal_guard<R>(fence: &Fence, f: impl FnOnce() -> R) -> Option<R> {
+    struct Reset<'a> {
+        slot: &'a ThreadSlot,
+        prev: usize,
+    }
+    impl Drop for Reset<'_> {
+        #[inline]
+        fn drop(&mut self) {
+            self.slot.active_fence.store(self.prev, Ordering::Release);
+        }
+    }
+
+    let fence_addr = std::ptr::from_ref(fence) as usize;
+    SIGNAL_SLOT
+        .try_with(|handle| {
+            let slot: &ThreadSlot = &handle.0;
+            let prev = slot.active_fence.swap(fence_addr, Ordering::SeqCst);
+            let _reset = Reset { slot, prev };
+            f()
+        })
+        .ok()
+}
+
+/// Panic-safe guard advancing `Fence::rewind_seq` from odd back to even before
+/// `Fence::waiters` is unlocked.
+struct RewindClearGuard<'a>(&'a AtomicU64);
+
+impl Drop for RewindClearGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Waits for every thread currently executing an unlocked `SetEvent` section
+/// for `fence` to finish before a rewind lowers `Fence::value`.
+#[cold]
+#[inline(never)]
+fn drain_active_signals(fence: &Fence) {
+    let fence_addr = std::ptr::from_ref(fence) as usize;
+    let slots: Vec<Arc<ThreadSlot>> = {
+        let guard = SIGNAL_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clone()
+    };
+    for slot in &slots {
+        let mut spins = 0u32;
+        while slot.active_fence.load(Ordering::SeqCst) == fence_addr {
+            if spins < 64 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
 #[repr(C)]
 struct Fence {
     object: Object,
@@ -28,6 +128,10 @@ struct Fence {
     /// address.
     value: AtomicU64,
     flags: u32,
+    /// Even during normal monotonic operation; odd while a rare D3D12 fence
+    /// rewind (`set(new < prev)`) is draining in-flight signals under
+    /// `waiters`. Monotonic `set()` calls never write to this field.
+    rewind_seq: AtomicU64,
     /// Events to set once the value reaches theirs (handles as integers).
     waiters: Mutex<Vec<(u64, usize)>>,
     /// Signalled whenever [`set`] publishes a new fence value so null-event
@@ -56,6 +160,7 @@ pub(crate) extern "system" fn create(
         object: Object::new(&FUNCTIONS),
         value: AtomicU64::new(initial),
         flags,
+        rewind_seq: AtomicU64::new(0),
         waiters: Mutex::new(Vec::new()),
         changed: Condvar::new(),
         #[cfg(test)]
@@ -181,8 +286,20 @@ impl Fence {
     /// `self.waiters` when `value` has not been reached yet, then waits on
     /// `self.changed` under `self.waiters` so signals from [`set`] cannot be lost.
     fn wait_null_event_with(&self, value: u64, settle: impl FnOnce()) -> HRESULT {
-        if self.value.load(Ordering::Acquire) >= value {
+        let seq0 = self.rewind_seq.load(Ordering::Acquire);
+        if (seq0 & 1) == 0
+            && self.value.load(Ordering::Acquire) >= value
+            && self.rewind_seq.load(Ordering::Acquire) == seq0
+            && self.value.load(Ordering::Acquire) >= value
+        {
             return S_OK;
+        }
+        if (seq0 & 1) != 0 || self.rewind_seq.load(Ordering::Acquire) != seq0 {
+            let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            if self.value.load(Ordering::Acquire) >= value {
+                return S_OK;
+            }
+            drop(waiters);
         }
         settle();
         let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
@@ -211,12 +328,36 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             }
         });
     }
-    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    // Lock-free fast path when no rewind is in progress and `fence.value` has
+    // already reached `value`.
+    let seq0 = fence.rewind_seq.load(Ordering::Acquire);
+    if (seq0 & 1) == 0 && fence.value.load(Ordering::Acquire) >= value {
+        let signaled = with_signal_guard(fence, || {
+            let seq1 = fence.rewind_seq.load(Ordering::SeqCst);
+            if (seq1 & 1) == 0 && fence.value.load(Ordering::Acquire) >= value {
+                set_event(event as usize);
+                true
+            } else {
+                false
+            }
+        });
+        if signaled == Some(true) {
+            return S_OK;
+        }
+    }
+    let mut waiters = Some(fence.waiters.lock().unwrap_or_else(|e| e.into_inner()));
     if fence.value.load(Ordering::Acquire) >= value {
-        set_event(event as usize);
+        let signaled_unlocked = with_signal_guard(fence, || {
+            drop(waiters.take());
+            set_event(event as usize);
+        })
+        .is_some();
+        if !signaled_unlocked {
+            set_event(event as usize);
+        }
         return S_OK;
     }
-    waiters.push((value, event as usize));
+    waiters.as_mut().unwrap().push((value, event as usize));
     #[cfg(feature = "diagnostics")]
     crate::copystat::fence_asked(event as usize);
     S_OK
@@ -224,21 +365,62 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
 /// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
-    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    fence.value.store(value, Ordering::Release);
-    wake_address((&raw const fence.value).cast());
-    crate::framewaits::reached(this as usize, value);
-    waiters.retain(|&(wanted, event)| {
-        let reached = wanted <= value;
-        if reached {
-            set_event(event);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::fence_set(event);
+    let mut inline = [0usize; 8];
+    let mut inline_len = 0usize;
+    let mut overflow: Vec<usize> = Vec::new();
+    {
+        let mut waiters = Some(fence.waiters.lock().unwrap_or_else(|e| e.into_inner()));
+        let prev = fence.value.load(Ordering::Relaxed);
+        let clear_rewind = if value < prev {
+            fence.rewind_seq.fetch_add(1, Ordering::SeqCst);
+            let guard = RewindClearGuard(&fence.rewind_seq);
+            drain_active_signals(fence);
+            Some(guard)
+        } else {
+            None
+        };
+        fence.value.store(value, Ordering::Release);
+        wake_address((&raw const fence.value).cast());
+        {
+            let list = waiters.as_mut().unwrap();
+            if !list.is_empty() {
+                list.retain(|&(wanted, event)| {
+                    let reached = wanted <= value;
+                    if reached {
+                        if inline_len < inline.len() {
+                            inline[inline_len] = event;
+                            inline_len += 1;
+                        } else {
+                            overflow.push(event);
+                        }
+                    }
+                    !reached
+                });
+            }
         }
-        !reached
-    });
-    drop(waiters);
+        drop(clear_rewind);
+        if inline_len > 0 {
+            let signaled_unlocked = with_signal_guard(fence, || {
+                drop(waiters.take());
+                for &event in inline[..inline_len].iter().chain(overflow.iter()) {
+                    set_event(event);
+                }
+            })
+            .is_some();
+            if !signaled_unlocked {
+                for &event in inline[..inline_len].iter().chain(overflow.iter()) {
+                    set_event(event);
+                }
+            }
+        }
+        drop(waiters);
+    }
     fence.changed.notify_all();
+    crate::framewaits::reached(this as usize, value);
+    #[cfg(feature = "diagnostics")]
+    for &event in inline[..inline_len].iter().chain(overflow.iter()) {
+        crate::copystat::fence_set(event);
+    }
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     set(this, value);

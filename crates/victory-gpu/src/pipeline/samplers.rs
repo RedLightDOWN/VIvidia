@@ -39,9 +39,10 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 /// border, least and greatest LOD (bits).
 type Words = [u32; 10];
 
-/// Every static sampler of the title's shaders and of `shaders/replace`.
+/// Every static sampler of the title's shaders and of `shaders/replace`
+/// (25 + 2 pixel-shader samplers from VODKA / larpcity/larp #3431).
 /// Append only: an entry's index is its place, which blobs are named by.
-const TITLE: [Words; 25] = [
+const TITLE: [Words; 27] = [
     [0x15, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x15, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x0, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
@@ -67,14 +68,45 @@ const TITLE: [Words; 25] = [
     [0x15, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x0, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x15, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    // #3431: remaining two pixel-shader static samplers (linear mirror, point clamp/clamp/wrap)
+    [0x15, 0x2, 0x2, 0x2, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x0, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
 ];
+
+/// Separate slots for 16x anisotropic variants of [`TITLE`] (entries 10, 14, 16, 17, 18).
+const TITLE_ANISO16: [Words; 4] = [
+    [0x55, 0x1, 0x1, 0x1, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000],
+    [0x55, 0x4, 0x4, 0x4, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000],
+    [0x55, 0x3, 0x3, 0x3, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000],
+    [0x55, 0x1, 0x1, 0x1, 0xbfc00000, 0x10, 0x1, 0x0, 0x0, 0x41400000],
+];
+
+fn listed(aniso16: bool) -> Vec<Words> {
+    let more: &[Words] = if aniso16 { &TITLE_ANISO16 } else { &[] };
+    TITLE.iter().chain(more).copied().collect()
+}
+
+pub(crate) fn asked(samplers: &[StaticSampler]) -> Vec<StaticSampler> {
+    let aniso16 = crate::sampler::aniso16();
+    samplers
+        .iter()
+        .map(|s| StaticSampler {
+            max_anisotropy: crate::sampler::ratio(
+                s.filter,
+                s.max_anisotropy,
+                aniso16 && s.max_anisotropy > 1,
+            ),
+            ..*s
+        })
+        .collect()
+}
 
 /// Part of the name of every blob with static samplers ([`places`]). Bumped
 /// when a release must pass over the blobs with static samplers written
 /// before it on native Windows NVIDIA, without touching the serialized root
 /// signatures or the driver's own shader cache. The old blobs stay on disk
 /// under names no longer asked for.
-const GENERATION: u32 = 1;
+const GENERATION: u32 = 2;
 
 /// The samplers made, by place, and their root signatures: kept, so that the
 /// driver keeps the places.
@@ -95,8 +127,10 @@ pub(crate) fn prime(device: &ID3D12Device) {
     if crate::host::on_wine() || !nvidia(device) {
         return;
     }
-    let mut roots = Vec::with_capacity(TITLE.len());
-    for w in &TITLE {
+    let aniso16 = crate::sampler::aniso16();
+    let samplers = listed(aniso16);
+    let mut roots = Vec::with_capacity(samplers.len());
+    for w in &samplers {
         match root_with(device, w) {
             Ok(root) => roots.push(root),
             Err(e) => {
@@ -108,8 +142,12 @@ pub(crate) fn prime(device: &ID3D12Device) {
             }
         }
     }
-    tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
-    let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots }));
+    tracing::info!(
+        samplers = roots.len(),
+        aniso16,
+        "static samplers: made first, in a fixed order (NVIDIA)"
+    );
+    let _ = MADE.set(Mutex::new(Made { samplers, _roots: roots }));
 }
 
 /// What the name of a blob takes besides its root signature: the places of
@@ -156,7 +194,9 @@ fn places_in(
             made.push(w);
             made.len() - 1
         });
-        places.push((place as u32, (TITLE.get(place) != Some(&w)).then(&run)));
+        let known = TITLE.get(place) == Some(&w)
+            || TITLE_ANISO16.iter().enumerate().any(|(i, t)| TITLE.len() + i == place && *t == w);
+        places.push((place as u32, (!known).then(&run)));
     }
     encode(&places)
 }

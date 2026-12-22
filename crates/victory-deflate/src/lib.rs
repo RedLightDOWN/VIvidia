@@ -1,6 +1,7 @@
 //! libdeflate's whole-buffer zlib decompression (libdeflate 1.27, Eric Biggers, MIT).
 
 use std::ffi::c_void;
+use std::mem::MaybeUninit;
 
 unsafe extern "C" {
     fn libdeflate_alloc_decompressor() -> *mut c_void;
@@ -29,8 +30,19 @@ impl Decompressor {
     }
 
     pub fn zlib(&mut self, input: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+        // SAFETY: MaybeUninit<u8> has the same layout as u8. The decoder
+        // only writes bytes, so initialized output stays initialized.
+        let out = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), out.len()) };
+        self.zlib_uninit(input, out)
+    }
+
+    /// Like [`Self::zlib`], but accepts uninitialized storage. Only an
+    /// `Ok(n)` guarantees that the first `n` bytes are initialized and
+    /// verified. A failed decode may have partially written the output.
+    pub fn zlib_uninit(&mut self, input: &[u8], out: &mut [MaybeUninit<u8>]) -> Result<usize, Error> {
         let (mut used, mut written) = (0usize, 0usize);
-        // SAFETY: a live decompressor; the input and output hold what is passed.
+        // SAFETY: a live decompressor, readable input and exclusive writable
+        // output. libdeflate needs no initial contents in the output buffer.
         let r = unsafe {
             libdeflate_zlib_decompress_ex(
                 self.0,

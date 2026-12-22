@@ -410,6 +410,20 @@ fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize
     bounds
 }
 
+fn split_max_inflight() -> u64 {
+    static MAX: OnceLock<u64> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_SEND_AS_PREPARED_MAX_INFLIGHT")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(2)
+    })
+}
+
+fn should_split(sent: u64, max_inflight: u64, completed: impl FnOnce() -> u64) -> bool {
+    max_inflight == 0 || sent < max_inflight || sent.saturating_sub(completed()) < max_inflight
+}
+
 /// The call this thread is sending, for the hooks in `Host::submit`.
 struct Call {
     mode: u8,
@@ -451,6 +465,14 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     line_due();
     add(CALLS, 1);
     if lists.len() < 2 {
+        add(SMALL, 1);
+        return false;
+    }
+    let sent = host.signalled[queue].load(Relaxed);
+    if !should_split(sent, split_max_inflight(), || {
+        // SAFETY: a plain query of the live host queue's fence.
+        unsafe { host.fences[queue].GetCompletedValue() }
+    }) {
         add(SMALL, 1);
         return false;
     }

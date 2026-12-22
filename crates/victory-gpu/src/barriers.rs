@@ -849,17 +849,22 @@ impl Read {
         self.kept.push(g);
     }
 
-    /// Removes duplicate global barriers while preserving first-seen order.
+    /// Deduplicates, same-sync merges, and subsumption-prunes `Global` barriers
+    /// in place within a single call (`VICTORY_BARRIER_MERGE=0` disables merge/subsumption).
     fn dedup_kept(&mut self) {
-        let mut write = 0usize;
-        for read in 0..self.kept.len() {
-            let g = self.kept[read];
-            if !self.kept[..write].contains(&g) {
-                self.kept[write] = g;
-                write += 1;
-            }
+        if self.kept.len() <= 1 {
+            return;
         }
-        self.kept.truncate(write);
+        static MERGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let merge_enabled = *MERGE.get_or_init(|| {
+            let on = !matches!(
+                std::env::var("VICTORY_BARRIER_MERGE").ok().as_deref().map(str::trim),
+                Some("0")
+            );
+            tracing::info!(on, "barriers: same-sync merge & subsumption (VICTORY_BARRIER_MERGE)");
+            on
+        });
+        dedup_globals_with(&mut self.kept, merge_enabled);
     }
 
     /// One entry of a group: kept, dropped, or made [`FULL`].
@@ -1108,6 +1113,123 @@ fn transition_runs(textures: &[Texture], enabled: bool) -> std::borrow::Cow<'_, 
         runs.push(next);
     }
     Cow::Owned(runs)
+}
+
+const SYNC_DRAW: u32 = 0x2;
+const SYNC_INDEX_INPUT: u32 = 0x4;
+const SYNC_VERTEX_SHADING: u32 = 0x8;
+const SYNC_PIXEL_SHADING: u32 = 0x10;
+const SYNC_RENDER_TARGET: u32 = 0x40;
+
+#[inline]
+fn has_split_global(g: Global) -> bool {
+    g.sync[0] & SYNC_SPLIT != 0 || g.sync[1] & SYNC_SPLIT != 0
+}
+
+#[inline]
+fn expand_sync(s: u32) -> u32 {
+    let mut bits = s;
+    if s & SYNC_DRAW != 0 {
+        bits |= SYNC_INDEX_INPUT | SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_DEPTH_STENCIL | SYNC_RENDER_TARGET;
+    }
+    if s & SYNC_ALL_SHADING != 0 {
+        bits |= SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING;
+    }
+    bits
+}
+
+#[inline]
+fn sync_covers(a: u32, b: u32) -> bool {
+    a & SYNC_ALL != 0 || expand_sync(a) & expand_sync(b) == expand_sync(b)
+}
+
+#[inline]
+fn access_covers(a: u32, b: u32) -> bool {
+    a == b
+        || (a == ACCESS_COMMON && b != ACCESS_NO_ACCESS)
+        || (a != ACCESS_NO_ACCESS && b != ACCESS_NO_ACCESS && b != ACCESS_COMMON && a & b == b)
+}
+
+#[inline]
+fn merge_access(a: u32, b: u32) -> Option<u32> {
+    if a == ACCESS_NO_ACCESS || b == ACCESS_NO_ACCESS {
+        return None;
+    }
+    Some(if a == ACCESS_COMMON || b == ACCESS_COMMON { ACCESS_COMMON } else { a | b })
+}
+
+fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
+    if merge_enabled && kept.len() > 1 {
+        if kept.contains(&FULL) {
+            kept.retain(|&g| has_split_global(g));
+            kept.insert(0, FULL);
+            return;
+        }
+        let mut merged: Vec<Global> = Vec::with_capacity(kept.len());
+        for &g in kept.iter() {
+            if has_split_global(g) {
+                merged.push(g);
+                continue;
+            }
+            let mut combined = false;
+            for prev in &mut merged {
+                if has_split_global(*prev) {
+                    continue;
+                }
+                if prev.sync == g.sync
+                    && let (Some(a0), Some(a1)) =
+                        (merge_access(prev.access[0], g.access[0]), merge_access(prev.access[1], g.access[1]))
+                {
+                    let candidate = Global { sync: prev.sync, access: [a0, a1] };
+                    if candidate.global_takes() {
+                        *prev = candidate;
+                        combined = true;
+                        break;
+                    }
+                }
+            }
+            if !combined {
+                merged.push(g);
+            }
+        }
+        let covers = |a: Global, b: Global| {
+            sync_covers(a.sync[0], b.sync[0])
+                && sync_covers(a.sync[1], b.sync[1])
+                && access_covers(a.access[0], b.access[0])
+                && access_covers(a.access[1], b.access[1])
+        };
+        kept.clear();
+        for (i, &g) in merged.iter().enumerate() {
+            let covered = !has_split_global(g)
+                && merged.iter().enumerate().any(|(j, &other)| {
+                    i != j
+                        && !has_split_global(other)
+                        && covers(other, g)
+                        && !(i < j && covers(g, other))
+                });
+            if !covered {
+                kept.push(g);
+            }
+        }
+        return;
+    }
+    if kept.len() <= 1 {
+        return;
+    }
+    if kept.contains(&FULL) {
+        kept.retain(|&g| has_split_global(g));
+        kept.insert(0, FULL);
+        return;
+    }
+    let mut write = 0usize;
+    for read in 0..kept.len() {
+        let g = kept[read];
+        if !kept[..write].contains(&g) {
+            kept[write] = g;
+            write += 1;
+        }
+    }
+    kept.truncate(write);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture

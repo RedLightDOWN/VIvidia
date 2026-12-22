@@ -545,6 +545,30 @@ fn listed(mask: u64) -> String {
     out.join(", ")
 }
 
+/// Opts the calling thread out of Windows EcoQoS (`ThreadPowerThrottling`)
+/// execution-speed throttling without changing core affinity (`VICTORY_CORES`).
+#[cfg(windows)]
+pub(crate) fn disable_thread_power_throttling() -> bool {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
+    };
+    let keep = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: the host borrows the pseudo-handle and typed state only for this call.
+    unsafe {
+        SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&raw const keep).cast(),
+            size_of_val(&keep) as u32,
+        ) != 0
+    }
+}
+
 /// What the layer does with a mask the title places a thread with, in
 /// [`Mode::Title`].
 enum Placed {

@@ -406,7 +406,9 @@ fn sl_sleep_now() -> bool {
     let policy = *POLICY.get_or_init(|| {
         let policy = parse_sl_sleep(&std::env::var("VICTORY_SL_REFLEX_SLEEP").unwrap_or_default());
         match policy {
-            SlSleep::Auto => {}
+            SlSleep::Auto => tracing::info!(
+                "reflex: Streamline sleep policy = auto (skips slReflexSleep while unlocked DLSS-FG is live)"
+            ),
             SlSleep::Always => tracing::info!(
                 "VICTORY_SL_REFLEX_SLEEP=1 forces slReflexSleep even while an unlocked DLSS Frame Generation stack is active"
             ),

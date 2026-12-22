@@ -242,50 +242,82 @@ fn key(name: &str) -> Option<u8> {
 
 fn parse(file: &str) -> Result<Bindings, String> {
     let mut b = Bindings { buttons: Vec::new(), axes: Default::default(), sensitivity: 0.045, sprint: Vec::new(), sprint_mode: SprintMode::default(), aim: AimSettings::default() };
+    let mut skipped = 0usize;
     for (i, line) in file.lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
         }
-        let err = || format!("line {}: {}", i + 1, line);
-        let (out, input) = line.split_once('=').ok_or_else(err)?;
+        let line_no = i + 1;
+        let skip = |reason: &str| {
+            tracing::warn!(line = line_no, reason, entry = line, "mouse and keyboard: skipping invalid bindings.ini line");
+        };
+        let Some((out, input)) = line.split_once('=') else {
+            skip("missing '='");
+            skipped += 1;
+            continue;
+        };
         let out = out.trim();
         if out.eq_ignore_ascii_case("Sensitivity") {
-            b.sensitivity =
-                input.trim().parse::<f32>().ok().filter(|s| s.is_finite() && *s > 0.0).ok_or_else(err)?;
+            match input.trim().parse::<f32>().ok().filter(|s| s.is_finite() && *s > 0.0) {
+                Some(v) => b.sensitivity = v,
+                None => { skip("invalid Sensitivity"); skipped += 1; }
+            }
             continue;
         }
         if out.eq_ignore_ascii_case("AimSensitivity") {
-            b.aim.sensitivity = Some(
-                input.trim().parse::<f32>().ok().filter(|s| s.is_finite() && *s > 0.0).ok_or_else(err)?,
-            );
+            match input.trim().parse::<f32>().ok().filter(|s| s.is_finite() && *s > 0.0) {
+                Some(v) => b.aim.sensitivity = Some(v),
+                None => { skip("invalid AimSensitivity"); skipped += 1; }
+            }
             continue;
         }
         if out.eq_ignore_ascii_case("NativeAim") {
-            b.aim.native = flag(input).ok_or_else(err)?;
+            match flag(input) {
+                Some(v) => b.aim.native = v,
+                None => { skip("invalid NativeAim flag"); skipped += 1; }
+            }
             continue;
         }
         if out.eq_ignore_ascii_case("MenuMouse") {
-            b.aim.menus = flag(input).ok_or_else(err)?;
+            match flag(input) {
+                Some(v) => b.aim.menus = v,
+                None => { skip("invalid MenuMouse flag"); skipped += 1; }
+            }
             continue;
         }
         if out.eq_ignore_ascii_case("SprintMode") {
-            b.sprint_mode = SprintMode::parse(input).ok_or_else(err)?;
+            match SprintMode::parse(input) {
+                Some(v) => b.sprint_mode = v,
+                None => { skip("invalid SprintMode"); skipped += 1; }
+            }
             continue;
         }
         if out.eq_ignore_ascii_case("InvertY") {
-            b.aim.invert_y = flag(input).ok_or_else(err)?;
+            match flag(input) {
+                Some(v) => b.aim.invert_y = v,
+                None => { skip("invalid InvertY flag"); skipped += 1; }
+            }
             continue;
         }
-        let keys = input.split(',').map(|k| key(k).ok_or_else(err)).collect::<Result<Vec<_>, _>>()?;
+        let Ok(keys) = input.split(',').map(|k| key(k).ok_or(())).collect::<Result<Vec<_>, _>>() else {
+            skip("unknown key name");
+            skipped += 1;
+            continue;
+        };
         if out.eq_ignore_ascii_case("Sprint") {
             b.sprint.extend(keys);
         } else if let Some((_, bit)) = BUTTONS.iter().find(|(name, _)| name.eq_ignore_ascii_case(out)) {
             b.buttons.extend(keys.into_iter().map(|k| (k, *bit)));
-        } else {
-            let index = AXES.iter().position(|s| s.eq_ignore_ascii_case(out)).ok_or_else(err)?;
+        } else if let Some(index) = AXES.iter().position(|s| s.eq_ignore_ascii_case(out)) {
             b.axes[index].extend(keys);
+        } else {
+            skip("unknown binding name");
+            skipped += 1;
         }
+    }
+    if skipped > 0 {
+        tracing::info!(skipped, "mouse and keyboard: loaded bindings.ini after skipping bad line(s)");
     }
     Ok(b)
 }

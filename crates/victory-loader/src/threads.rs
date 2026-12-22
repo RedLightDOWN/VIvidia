@@ -127,6 +127,7 @@ extern "C" fn detach_all() {
             id => break id,
         }
     };
+    victory_core::logging::shutdown();
     end_other_threads(&[watchdog]);
     for image in dlls.iter().chain(&exes) {
         // SAFETY: attached images are bound. A non-null third argument

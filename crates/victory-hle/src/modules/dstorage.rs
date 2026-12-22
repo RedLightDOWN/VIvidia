@@ -1516,22 +1516,37 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let reader = state.reader();
     let file = reader.as_ref().unwrap_or(&state.file);
+    const RETRY_DELAYS_MS: [u64; 8] = [2, 5, 10, 20, 50, 100, 300, 1000];
     let mut done = 0;
-    let mut retried_resources = false;
+    let mut retry_idx = 0usize;
     let read = loop {
         if done == out.len() {
             break Ok(());
         }
         match file.seek_read(&mut out[done..], request.offset + done as u64) {
             Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
+            Ok(n) => {
+                done += n;
+                retry_idx = 0;
+            }
             Err(error)
-                if !retried_resources
-                    && error.raw_os_error()
-                        == Some(windows_sys::Win32::Foundation::ERROR_NO_SYSTEM_RESOURCES as i32) =>
+                if retry_idx < RETRY_DELAYS_MS.len()
+                    && matches!(
+                        error.raw_os_error(),
+                        Some(1450 | 1451 | 1453)
+                    ) =>
             {
-                retried_resources = true;
-                std::thread::yield_now();
+                if retry_idx == 0 {
+                    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !LOGGED.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(
+                            code = ?error.raw_os_error(),
+                            "dstorage: Windows refused a read for a transient resource error; retrying after backoff (logged once)"
+                        );
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(RETRY_DELAYS_MS[retry_idx]));
+                retry_idx += 1;
             }
             Err(error) => break Err(from_win32(&error)),
         }
