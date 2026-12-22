@@ -20,15 +20,20 @@ const LEGACY_SWITCH: &str = "VIKING_PIPELINE_DROP_MS";
 /// Pipelines remembered at once; past it the oldest knowledge is dropped.
 const MOST: usize = 4096;
 
-/// Default grace window when the switch is unset.
-const GRACE_MS: u64 = 3000;
+/// Default grace window when the switch is unset (0 = disabled to prevent
+/// 3-second model pop-in when uncached graphics pipelines compile).
+const GRACE_MS: u64 = 0;
 
 /// Default per-frame worker wait budget when `VICTORY_PIPELINE_WAIT_MS` is unset
 /// and the grace window is active.
 const BUDGET_MS: &str = "1";
 
 fn parse(raw: Option<&str>) -> Option<Duration> {
-    let ms = raw.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(GRACE_MS);
+    let ms = match raw.map(str::trim) {
+        Some("on" | "ON") => 3000,
+        Some(v) if !v.is_empty() => v.parse::<u64>().ok().unwrap_or(GRACE_MS),
+        _ => GRACE_MS,
+    };
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
@@ -116,11 +121,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_defaults_to_three_seconds_and_zero_disables() {
-        let default = Some(Duration::from_millis(GRACE_MS));
-        assert_eq!(parse(None), default);
-        assert_eq!(parse(Some("")), default);
-        assert_eq!(parse(Some("on")), default);
+    fn parse_defaults_to_disabled_and_allows_explicit_grace() {
+        assert_eq!(parse(None), None);
+        assert_eq!(parse(Some("")), None);
+        assert_eq!(parse(Some("on")), Some(Duration::from_millis(3000)));
         assert_eq!(parse(Some(" 1500 ")), Some(Duration::from_millis(1500)));
         assert_eq!(parse(Some("0")), None);
         assert_eq!(parse(Some(" 0 ")), None);

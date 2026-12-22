@@ -261,7 +261,7 @@ DEFAULT_CONFIG = {
     "inflate_cache_mb": "auto",
     "wc_keep_mb": "64",
     "cores_mode": "free",
-    "pipeline_drop_ms": "3000",
+    "pipeline_drop_ms": "0",
     "tex_detail": "auto",
     "copy_par_threads": "4",
     "wait_spin_us": "0",
@@ -1048,8 +1048,8 @@ def build_command(cfg: dict) -> list[str]:
     if cores_val == "fast" and "VICTORY_CORES" not in extra:
         cmd.extend(["--set", "VICTORY_CORES=fast"])
 
-    pdrop_val = str(cfg.get("pipeline_drop_ms", "3000"))
-    if pdrop_val != "3000" and "VICTORY_PIPELINE_DROP_MS" not in extra:
+    pdrop_val = str(cfg.get("pipeline_drop_ms", "0"))
+    if pdrop_val != "0" and "VICTORY_PIPELINE_DROP_MS" not in extra:
         cmd.extend(["--set", f"VICTORY_PIPELINE_DROP_MS={pdrop_val}"])
 
     tex_detail_val = str(cfg.get("tex_detail", "auto"))
@@ -5108,7 +5108,7 @@ class LauncherApp(tk.Tk):
         self.inflate_cache_var.set(self._map_opt_label("inflate_cache_opts", INFLATE_CACHE_MAP, str(self.cfg.get("inflate_cache_mb", "auto"))))
         self.wc_keep_var.set(self._map_opt_label("wc_keep_opts", WC_KEEP_MAP, str(self.cfg.get("wc_keep_mb", "64"))))
         self.cores_mode_var.set(self._map_opt_label("cores_mode_opts", CORES_MODE_MAP, str(self.cfg.get("cores_mode", "free"))))
-        self.pipeline_drop_var.set(self._map_opt_label("pipeline_drop_opts", PIPELINE_DROP_MAP, str(self.cfg.get("pipeline_drop_ms", "3000"))))
+        self.pipeline_drop_var.set(self._map_opt_label("pipeline_drop_opts", PIPELINE_DROP_MAP, str(self.cfg.get("pipeline_drop_ms", "0"))))
         self.tex_detail_var.set(self._map_opt_label("tex_detail_opts", TEX_DETAIL_MAP, str(self.cfg.get("tex_detail", "auto"))))
         self.copy_par_threads_var.set(self._map_opt_label("copy_par_threads_opts", COPY_PAR_THREADS_MAP, str(self.cfg.get("copy_par_threads", "4"))))
         self.wait_spin_var.set(self._map_opt_label("wait_spin_us_opts", WAIT_SPIN_MAP, str(self.cfg.get("wait_spin_us", "0"))))

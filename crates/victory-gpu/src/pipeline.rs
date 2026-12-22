@@ -597,6 +597,28 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// Status of a pipeline's quad-mask variant for fade-in draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuadVariant {
+    Ready,
+    Pending,
+    Unavailable,
+}
+
+/// Returns whether the quad-mask variant of `this` is pending compilation or
+/// permanently unavailable, without blocking.
+pub(crate) fn quad_variant(this: This) -> QuadVariant {
+    if this.is_null() {
+        return QuadVariant::Unavailable;
+    }
+    let p = pipeline(this);
+    match p.quad.get() {
+        None => QuadVariant::Pending,
+        Some(q) if make::is_unavailable(q) => QuadVariant::Unavailable,
+        Some(_) => QuadVariant::Pending,
+    }
+}
+
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
 /// program's variant in place of the program (`Shader::quad_translated`), or a
 /// pixel stage that kills by the mask where it has none, and the sample mask

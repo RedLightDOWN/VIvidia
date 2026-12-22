@@ -202,6 +202,23 @@ enum Quad {
     Pixels(u32, bool),
 }
 
+/// A faint fade-in draw (0 or 1 pixel enabled per 2x2 quad) stays hidden
+/// while its quad-mask variant is still compiling, instead of flashing opaque.
+#[inline]
+fn hidden_while_pending(class: Quad, variant: impl FnOnce() -> crate::pipeline::QuadVariant) -> bool {
+    matches!(class, Quad::Pixels(pixels, _) if pixels.count_ones() <= 1)
+        && variant() == crate::pipeline::QuadVariant::Pending
+}
+
+#[inline]
+fn skip_masked_draw(
+    class: Quad,
+    variant: impl FnOnce() -> crate::pipeline::QuadVariant,
+    stores: impl FnOnce() -> bool,
+) -> bool {
+    (matches!(class, Quad::Pixels(0, _)) || hidden_while_pending(class, variant)) && !stores()
+}
+
 /// Diagnostics: the quad sample mask's counts ([`quad_report`]).
 #[cfg(feature = "diagnostics")]
 #[derive(Clone, Copy)]
@@ -2883,9 +2900,22 @@ impl State {
         Quad::Pixels(pixels, fields.iter().any(|&f| f != 0 && f != all))
     }
 
+    fn ask_quad_variant<'p>(&self) -> (Option<&'p HostPipeline>, crate::pipeline::QuadVariant) {
+        use crate::pipeline::QuadVariant;
+        let this = self.pipeline as This;
+        match crate::pipeline::quad_pipeline(this) {
+            Some(v) => (Some(v), QuadVariant::Ready),
+            None => match crate::pipeline::quad_variant(this) {
+                QuadVariant::Unavailable => (None, QuadVariant::Unavailable),
+                QuadVariant::Pending | QuadVariant::Ready => (None, QuadVariant::Pending),
+            },
+        }
+    }
+
     /// A draw with the bound pipeline whose quad sample mask enables no pixel
-    /// and whose first stage stores nothing: it is not recorded (no pixel of
-    /// it exists, and its vertices leave nothing behind).
+    /// (or only a single pixel while the variant that leaves out the others is
+    /// still compiling) and whose first stage stores nothing: it is not
+    /// recorded so faint fade-in draws never flash 100% opaque (VODKA fix).
     fn masked_out(&mut self) -> bool {
         if self.quad_mask.is_none() {
             return false;
@@ -2893,8 +2923,12 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
-        let out = matches!(self.quad_class(p), Quad::Pixels(0, _))
-            && !p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
+        let class = self.quad_class(p);
+        let out = skip_masked_draw(
+            class,
+            || self.ask_quad_variant().1,
+            || p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images),
+        );
         #[cfg(feature = "diagnostics")]
         if out {
             quad_count(QuadN::Skipped, 1);
@@ -2923,9 +2957,9 @@ impl State {
                 quad_count(QuadN::Partial, 1);
             }
         }
-        match crate::pipeline::quad_pipeline(self.pipeline as This) {
+        match self.ask_quad_variant() {
             // (the same geometry stage, or none, as the draw was checked for)
-            Some(v) if v.rects == p.rects && v.mesh == p.mesh => {
+            (Some(v), _) if v.rects == p.rects && v.mesh == p.mesh => {
                 #[cfg(feature = "diagnostics")]
                 quad_count(QuadN::Variant, 1);
                 self.quad_bits = pixels;
@@ -9087,6 +9121,26 @@ mod fixed_state_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn faint_quad_mask_fade_is_hidden_while_variant_is_pending() {
+        use crate::pipeline::QuadVariant::{Pending, Ready, Unavailable};
+        for variant in [Pending, Ready, Unavailable] {
+            for stores in [false, true] {
+                for partial in [false, true] {
+                    for pixels in 0..16u32 {
+                        let class = Quad::Pixels(pixels, partial);
+                        let few = matches!(pixels, 0 | 1 | 2 | 4 | 8);
+                        assert_eq!(hidden_while_pending(class, || variant), few && variant == Pending);
+                        assert_eq!(
+                            skip_masked_draw(class, || variant, || stores),
+                            !stores && (pixels == 0 || (few && variant == Pending))
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     /// Valid draws keep the exact products the unchecked code computed:
     /// `rects * 3 * stride` (vertices) and `rects * 6 * stride` (scratch).
