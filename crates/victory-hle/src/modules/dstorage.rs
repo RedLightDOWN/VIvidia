@@ -23,22 +23,24 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
 
 use victory_formats::bcpack::{self, Tables};
 use victory_gpu::mips::Destination;
 
 mod destinations;
 mod inflate_cache;
+mod scratch;
 mod stats;
 mod store;
 
+use scratch::Scratch;
 use stats::{Phase, Served, Stamp};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
@@ -178,10 +180,9 @@ extern "system" fn create_status_array(
         iid = iid_text(iid),
         "dstorage: status array"
     );
-    let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries },
+        StatusArray::new(capacity as usize, scheduling().barrier_prio),
     );
     put(out, array)
 }
@@ -286,6 +287,8 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     file: std::fs::File,
+    /// Cached file length for range-checking direct plain reads into mip holds.
+    length: Option<u64>,
     /// Handles the workers read through, reopened from `file` and given
     /// back after each read. A synchronous handle runs one read at a time,
     /// so workers sharing `file` would wait for each other's reads.
@@ -309,6 +312,7 @@ impl File {
     /// host can't tell). Reads go side by side only where it's known not to.
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
         File {
+            length: file.metadata().ok().map(|m| m.len()),
             file,
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(seeks != Some(false)),
@@ -440,6 +444,52 @@ static FILE_VTABLE: Methods<8> = Methods([
 
 struct StatusArray {
     entries: Box<[AtomicI32]>,
+    // Scheduling hints only. No allocation or clock reads when disabled.
+    first_poll: Box<[AtomicU64]>,
+}
+
+impl StatusArray {
+    fn new(capacity: usize, track_polls: bool) -> Self {
+        let count = if track_polls { capacity } else { 0 };
+        Self {
+            entries: (0..capacity).map(|_| AtomicI32::new(S_OK)).collect(),
+            first_poll: (0..count).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    fn begin(&self, index: usize) -> bool {
+        let Some(entry) = self.entries.get(index) else { return false };
+        if let Some(first) = self.first_poll.get(index) {
+            // Unique odd tokens distinguish unpolled generations. A poll
+            // delayed across completion and reuse must lose its CAS.
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            first.store(NEXT.fetch_add(2, Ordering::Relaxed), Ordering::Release);
+        }
+        entry.store(E_PENDING, Ordering::Release);
+        true
+    }
+
+    fn result(&self, index: usize, now: impl FnOnce() -> u64) -> HRESULT {
+        let Some(entry) = self.entries.get(index) else { return E_INVALIDARG };
+        let Some(first) = self.first_poll.get(index) else { return entry.load(Ordering::Acquire) };
+        let token = first.load(Ordering::Acquire);
+        let result = entry.load(Ordering::Acquire);
+        if result == E_PENDING && token & 1 != 0 {
+            let _ = first.compare_exchange(token, now() << 1, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn first_poll(&self, index: usize) -> Option<u64> {
+        let raw = self.first_poll.get(index)?.load(Ordering::Acquire);
+        (raw != 0 && raw & 1 == 0).then_some(raw >> 1)
+    }
+}
+
+fn poll_clock_us() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    // Zero is reserved for a slot that was never enqueued.
+    1 + START.get_or_init(Instant::now).elapsed().as_micros() as u64
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -448,10 +498,7 @@ type Array = *mut Instance<StatusArray>;
 /// failure, or success.
 extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     // SAFETY: an array we created and the title still holds.
-    let entries = &unsafe { &*this }.state.entries;
-    entries
-        .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
+    unsafe { &*this }.state.result(index as usize, poll_clock_us)
 }
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
@@ -502,6 +549,45 @@ const STAGING: u64 = 32 << 20;
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
 
+// Only favor the tail of an already-polled realtime barrier (VODKA #3791).
+// Give the weighted realtime winner at least every fourth realtime turn.
+const BARRIER_AGE_US: u64 = 50_000;
+const BARRIER_TAIL: usize = 32;
+const MAX_BARRIER_OVERRIDES: u8 = 3;
+
+struct Scheduling {
+    barrier_prio: bool,
+    land_protect: bool,
+}
+
+fn storage_default_on(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+impl Scheduling {
+    fn from_env(get: impl Fn(&str) -> Option<String>) -> Self {
+        Self {
+            barrier_prio: storage_default_on(get("VICTORY_DSTORAGE_BARRIER_PRIO").as_deref()),
+            land_protect: storage_default_on(get("VICTORY_DSTORAGE_LAND_PROTECT").as_deref()),
+        }
+    }
+}
+
+fn scheduling() -> &'static Scheduling {
+    static POLICY: OnceLock<Scheduling> = OnceLock::new();
+    POLICY.get_or_init(|| {
+        let policy = Scheduling::from_env(|key| std::env::var(key).ok());
+        tracing::info!(
+            barrier_prio = policy.barrier_prio,
+            land_protect = policy.land_protect,
+            plain_zlib_store = false,
+            scratch_cap_mib = scratch::RETAIN_CAP >> 20,
+            "dstorage: scheduling policy (VICTORY_DSTORAGE_BARRIER_PRIO, VICTORY_DSTORAGE_LAND_PROTECT)"
+        );
+        policy
+    })
+}
+
 #[derive(Clone, Copy)]
 struct BlockedWinner {
     lane: u64,
@@ -510,6 +596,8 @@ struct BlockedWinner {
 }
 
 struct Lanes {
+    barrier_prio: bool,
+    barrier_overrides: u8,
     lanes: HashMap<u64, Lane>,
     destinations: destinations::Destinations,
     next_id: u64,
@@ -620,8 +708,11 @@ fn scheduler() -> Option<&'static Scheduler> {
     static STARTED: std::sync::Once = std::sync::Once::new();
     let scheduler = SCHEDULER
         .get_or_init(|| {
+            let policy = scheduling();
             Some(Scheduler {
                 lanes: Mutex::new(Lanes {
+                    barrier_prio: policy.barrier_prio,
+                    barrier_overrides: 0,
                     lanes: HashMap::new(),
                     destinations: Default::default(),
                     next_id: 0,
@@ -649,10 +740,10 @@ fn scheduler() -> Option<&'static Scheduler> {
             .map(|n| n.clamp(1, 64))
             .unwrap_or(default_workers);
         let started = (0..workers)
-            .filter(|i| {
+            .filter(|&i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || work(scheduler, i))
                     .is_ok()
             })
             .count();
@@ -689,7 +780,7 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, worker_idx: usize) {
     #[cfg(windows)]
     // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
     unsafe {
@@ -698,6 +789,7 @@ fn work(scheduler: &'static Scheduler) {
             windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
         );
     }
+    let protect_land = scheduling().land_protect && worker_idx == 0;
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -709,7 +801,8 @@ fn work(scheduler: &'static Scheduler) {
         let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
-        if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
+        let is_mip = matches!(job.into, Some(Destination::Buffer(_)));
+        if is_mip && job.staging > 0 {
             let mut lanes = scheduler.lock();
             lanes.release_staging(&mut job);
             if std::mem::take(&mut lanes.starved) {
@@ -723,7 +816,31 @@ fn work(scheduler: &'static Scheduler) {
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
         if let Some(into) = job.into.take() {
+            #[cfg(windows)]
+            let boosted = if protect_land && is_mip && result.is_ok() {
+                // SAFETY: pseudo-handle refers to this worker thread.
+                unsafe {
+                    windows_sys::Win32::System::Threading::SetThreadPriority(
+                        windows_sys::Win32::System::Threading::GetCurrentThread(),
+                        windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
+                    ) != 0
+                }
+            } else {
+                false
+            };
             victory_gpu::mips::landed(into, result.is_ok());
+            #[cfg(windows)]
+            if boosted {
+                // SAFETY: pseudo-handle refers to this worker thread.
+                unsafe {
+                    windows_sys::Win32::System::Threading::SetThreadPriority(
+                        windows_sys::Win32::System::Threading::GetCurrentThread(),
+                        windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                    );
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = protect_land;
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         lanes = scheduler.lock();
@@ -736,6 +853,31 @@ fn work(scheduler: &'static Scheduler) {
 }
 
 impl Lanes {
+    // Only lane fronts can move. Reads behind the first status neither
+    // help it complete nor count toward its remaining tail. Check age
+    // once, and only when a polled, fitting candidate actually exists.
+    fn polled_realtime(&self, fits: impl Fn(u64) -> bool, now: impl FnOnce() -> u64) -> Option<u64> {
+        let (first, _, id) = self
+            .lanes
+            .iter()
+            .filter_map(|(&id, lane)| {
+                if lane.class != 3 {
+                    return None;
+                }
+                let (seq, request, ..) = lane.reads.front()?;
+                let (barrier, status) = lane.statuses.front()?;
+                if seq >= barrier
+                    || lane.reads.get(BARRIER_TAIL).is_some_and(|r| r.0 < *barrier)
+                    || !fits(staging_bytes(request))
+                {
+                    return None;
+                }
+                Some((status.first_poll()?, *seq, id))
+            })
+            .min()?;
+        (now().saturating_sub(first) >= BARRIER_AGE_US).then_some(id)
+    }
+
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any). If the winning lane's
@@ -744,6 +886,10 @@ impl Lanes {
     /// until in-flight staging drains enough for the blocked winner (or
     /// `staged == 0` for oversized requests).
     fn start(&mut self) -> Option<Job> {
+        self.start_with_clock(poll_clock_us)
+    }
+
+    fn start_with_clock(&mut self, now: impl FnOnce() -> u64) -> Option<Job> {
         if let Some(blocked) = self.blocked {
             let still_front = self
                 .lanes
@@ -770,7 +916,8 @@ impl Lanes {
             })
             .min_by_key(|&(k, _, _, _)| k)?;
 
-        let id = if fits(winner_staging) {
+        let mut bypassed = false;
+        let ordinary = if fits(winner_staging) {
             if self.blocked.is_some_and(|b| b.seq == winner_seq) {
                 self.blocked = None;
             }
@@ -808,8 +955,28 @@ impl Lanes {
             if let Some(blocked) = &mut self.blocked {
                 blocked.bypasses += 1;
             }
+            bypassed = true;
             bypass_id
         };
+        // Never replace a staging bypass or a different priority class.
+        // Charge the actual read, keeping new arrivals at the weighted winner's
+        // virtual time during an override.
+        let mut id = ordinary;
+        let mut arrival_floor = None;
+        if self.barrier_prio {
+            if !bypassed
+                && self.barrier_overrides < MAX_BARRIER_OVERRIDES
+                && self.lanes[&ordinary].class == 3
+                && let Some(candidate) = self.polled_realtime(fits, now)
+                && candidate != ordinary
+            {
+                id = candidate;
+                arrival_floor = Some(self.lanes[&ordinary].clock);
+                self.barrier_overrides += 1;
+            } else if ordinary == winner_id && self.lanes[&ordinary].class == 3 {
+                self.barrier_overrides = 0;
+            }
+        }
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
         let (seq, request, queued, into) = lane.reads.pop_front()?;
@@ -819,7 +986,7 @@ impl Lanes {
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
-        self.lane_now[class] = lane.clock;
+        self.lane_now[class] = arrival_floor.unwrap_or(lane.clock);
         lane.clock += size;
         Some(Job {
             lane: id,
@@ -1074,6 +1241,11 @@ impl Status {
         // SAFETY: we hold a reference; the index was checked when enqueued.
         &unsafe { &*self.array }.state.entries[self.index as usize]
     }
+
+    fn first_poll(&self) -> Option<u64> {
+        // SAFETY: we hold a reference; the index was checked when enqueued.
+        unsafe { &*self.array }.state.first_poll(self.index as usize)
+    }
 }
 
 extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
@@ -1089,14 +1261,13 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     // SAFETY: the title passes an array we created (null tolerated).
-    let Some(entries) = (unsafe { array.as_ref() }).map(|a| &a.state.entries) else {
+    let Some(state) = (unsafe { array.as_ref() }).map(|a| &a.state) else {
         return;
     };
-    let Some(entry) = entries.get(index as usize) else {
+    if !state.begin(index as usize) {
         tracing::warn!(index, "dstorage: status entry out of range");
         return;
-    };
-    entry.store(E_PENDING, Ordering::Release);
+    }
     add_ref_instance(array);
     queue(
         this,
@@ -1253,6 +1424,22 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         if !matches!(into, Some(Destination::Title | Destination::Buffer(_))) {
             return Err(fail(E_INVALIDARG, "copying"));
         }
+        // A mip hold pins private, unguarded memory until landed(). A
+        // failed read may write a prefix, but landed(false) discards the
+        // entire buffer. Keep range validation and the exact-read retries.
+        if options & MEMORY_SOURCE == 0 && matches!(into, Some(Destination::Buffer(_))) {
+            check_file_range(request).map_err(|hr| fail(hr, "checking the plain source range"))?;
+            return stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    if !out.is_empty() {
+                        read_into(request, out)?;
+                    }
+                    Ok(size)
+                })
+            })
+            .map(|()| Served::Plain)
+            .map_err(|hr| fail(hr, "copying"));
+        }
         // A file read into a title address is the kernel's write, and the
         // kernel does not fault into the GPU side's guard: a block guarded
         // again between `kernel_write_begins` and the read (the guard over all
@@ -1264,7 +1451,8 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = vec![0; size];
+            let mut data = Scratch::read(size)
+                .map_err(|_| fail(E_OUTOFMEMORY, "allocating the plain source buffer"))?;
             read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
             Some(data)
         } else { None };
@@ -1346,15 +1534,48 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .as_ref()
 }
 
+/// Validates that a direct plain-file read stays within the cached file length.
+fn check_file_range(request: &Request) -> Result<(), HRESULT> {
+    if request.source_size == 0 {
+        return Ok(());
+    }
+    // SAFETY: a file object we created; the title keeps it open.
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    if let Some(len) = state.length {
+        let end = request.offset.checked_add(u64::from(request.source_size)).ok_or(END_OF_FILE)?;
+        if end > len {
+            return Err(END_OF_FILE);
+        }
+    }
+    Ok(())
+}
+
+enum SourceBytes<'a> {
+    Memory(&'a [u8]),
+    Buffered(Scratch),
+}
+
+impl std::ops::Deref for SourceBytes<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Memory(bytes) => bytes,
+            Self::Buffered(buf) => buf,
+        }
+    }
+}
+
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes<'static>, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = Scratch::intermediate(request.intermediate_size as usize)
+            .map_err(|_| fail(request, E_OUTOFMEMORY, "allocating the intermediate buffer"))?;
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        return Ok(SourceBytes::Buffered(packed));
     }
     Ok(source)
 }
@@ -1486,18 +1707,18 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// file into a thread-local scratch buffer.
+fn read_source(request: &Request) -> Result<SourceBytes<'static>, HRESULT> {
     let _zone = victory_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(SourceBytes::Memory(bytes));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = Scratch::read(size).map_err(|_| E_OUTOFMEMORY)?;
     read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(SourceBytes::Buffered(bytes))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1679,6 +1900,7 @@ mod queue_tests {
         std::fs::write(&path, &bytes).unwrap();
         let state = File {
             file: std::fs::File::open(&path).unwrap(),
+            length: Some(bytes.len() as u64),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
@@ -1760,6 +1982,7 @@ mod queue_tests {
         std::fs::write(&path, &bytes).unwrap();
         let state = File {
             file: std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap(),
+            length: Some(bytes.len() as u64),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
@@ -1850,6 +2073,8 @@ mod queue_tests {
 
     fn test_lanes(staging: u64) -> Lanes {
         Lanes {
+            barrier_prio: false,
+            barrier_overrides: 0,
             lanes: HashMap::new(),
             destinations: Default::default(),
             next_id: 0,
@@ -2325,5 +2550,94 @@ mod queue_tests {
         );
         victory_gpu::mips::release(handle);
         release(q);
+    }
+
+    #[test]
+    fn barrier_priority_and_land_protection_default_on_with_independent_opt_outs() {
+        let defaults = Scheduling::from_env(|_| None);
+        assert!(defaults.barrier_prio && defaults.land_protect);
+        for off in ["0", "off", "FALSE", "no"] {
+            let b = Scheduling::from_env(|k| (k == "VICTORY_DSTORAGE_BARRIER_PRIO").then(|| off.to_owned()));
+            assert!(!b.barrier_prio && b.land_protect);
+            let l = Scheduling::from_env(|k| (k == "VICTORY_DSTORAGE_LAND_PROTECT").then(|| off.to_owned()));
+            assert!(l.barrier_prio && !l.land_protect);
+        }
+    }
+
+    #[test]
+    fn barrier_priority_favors_aged_polled_realtime_tail_with_bound() {
+        let array = status_array_for_test(1);
+        let mut lanes = test_lanes(32 << 20);
+        lanes.barrier_prio = true;
+        lanes.lanes.insert(1, Lane::new(2, 16));
+        lanes.lanes.insert(2, Lane::new(2, 16));
+        // Lane 1 has a realtime read; lane 2 has a polled barrier aged >50ms.
+        let l1 = lanes.lanes.get_mut(&1).unwrap();
+        l1.unsubmitted.push(Command::Read(test_req(16, 0), None));
+        l1.unsubmitted.push(Command::Read(test_req(16, 0), None));
+        l1.unsubmitted.push(Command::Read(test_req(16, 0), None));
+        l1.unsubmitted.push(Command::Read(test_req(16, 0), None));
+        lanes.submit(1);
+        let l2 = lanes.lanes.get_mut(&2).unwrap();
+        for _ in 0..4 {
+            l2.unsubmitted.push(Command::Read(test_req(16, 0), None));
+        }
+        unsafe { &*array }.state.begin(0);
+        // Simulate a poll at timestamp 10.
+        unsafe { &*array }.state.result(0, || 10);
+        add_ref_instance(array);
+        l2.unsubmitted.push(Command::Status(Status { array, index: 0, submitted: Stamp::now() }));
+        lanes.submit(2);
+        // First turn picks lane 1 (tied clock), wait — advance lane 1 past lane 2? No, check override directly.
+        let j1 = lanes.start_with_clock(|| 10 + BARRIER_AGE_US + 1).unwrap();
+        assert_eq!(j1.lane, 2);
+        lanes.finish(&j1, Ok(()));
+        let j2 = lanes.start_with_clock(|| 10 + BARRIER_AGE_US + 1).unwrap();
+        assert_eq!(j2.lane, 2);
+        lanes.finish(&j2, Ok(()));
+        let j3 = lanes.start_with_clock(|| 10 + BARRIER_AGE_US + 1).unwrap();
+        assert_eq!(j3.lane, 2);
+        lanes.finish(&j3, Ok(()));
+        // After MAX_BARRIER_OVERRIDES (3), ordinary winner (lane 1) runs.
+        let j4 = lanes.start_with_clock(|| 10 + BARRIER_AGE_US + 1).unwrap();
+        assert_eq!(j4.lane, 1);
+        lanes.finish(&j4, Ok(()));
+        release(array);
+    }
+
+    #[test]
+    fn plain_file_reads_use_the_mip_hold_directly_and_clear_the_tail() {
+        let _one = mip_buffers();
+        let path = std::env::temp_dir().join(format!("victory-dstorage-direct-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..32u8).map(|i| i + 1).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let state = File::new(std::fs::File::open(&path).unwrap(), Some(false), None);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        unsafe { std::ptr::write_bytes(ptr, 0xCC, 64) };
+        let into = victory_gpu::mips::destination(ptr as usize, 64);
+        let req = Request {
+            options: 0,
+            destination: ptr.cast(),
+            _page_offset: 0,
+            destination_size: 64,
+            source: file.cast_const(),
+            offset: 8,
+            source_size: 16,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        assert!(matches!(execute(&req, Some(&into)), Ok(Served::Plain)));
+        let written = unsafe { std::slice::from_raw_parts(ptr, 64) };
+        assert_eq!(&written[..16], &bytes[8..24]);
+        assert!(written[16..].iter().all(|&b| b == 0));
+        // Past EOF fails without writing outside bounds.
+        let past = Request { offset: 24, source_size: 16, ..req };
+        assert!(matches!(execute(&past, Some(&into)), Err(END_OF_FILE)));
+        victory_gpu::mips::landed(into, false);
+        victory_gpu::mips::release(handle);
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
     }
 }
