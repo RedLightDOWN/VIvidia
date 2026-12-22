@@ -17,7 +17,7 @@ const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "views", "interface", "ps1", "cmd",
-    "sh", "py", "cpp", "h", "c",
+    "sh", "py", "cpp", "h", "c", "mk",
     "cbvs", "srvs", "tsrvs", "tuavs",
 ];
 const ALLOWED_NAMES: &[&str] = &[
@@ -30,16 +30,24 @@ const ALLOWED_NAMES: &[&str] = &[
     "LICENSE-MIT",
     "LICENSE-APACHE",
     "COPYING",
+    "AUTHORS",
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
-const EXCEPTIONS: &[(&str, &str)] = &[(
-    "third-party/libdeflate-1.27/lib/crc32_tables.h",
-    "libdeflate 1.27 (MIT, third-party source we build): its CRC lookup tables, plain C constants, no game data",
-), (
-    "crates/victory-formats/src/bcpack-tables.bin",
-    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
-)];
+const EXCEPTIONS: &[(&str, &str)] = &[
+    (
+        "third-party/libdeflate-1.27/lib/crc32_tables.h",
+        "libdeflate 1.27 (MIT, third-party source we build): its CRC lookup tables, plain C constants, no game data",
+    ),
+    (
+        "third-party/opus-1.5.2/celt/entcode.c",
+        "libopus 1.5.2 (BSD-3-Clause, third-party source we build): its entropy coder lookup tables, plain C constants, no game data",
+    ),
+    (
+        "crates/victory-formats/src/bcpack-tables.bin",
+        "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
+    ),
+];
 
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[

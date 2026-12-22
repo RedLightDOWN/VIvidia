@@ -134,21 +134,52 @@ fn run_opus_job(job: OpusJob) {
 }
 
 enum OpusDecoder {
+    Lib(victory_opus::Decoder),
     Pure(Box<opus_pure::OpusDecoder>),
 }
 
 const _: () = assert!(std::mem::size_of::<OpusDecoder>() <= 24);
 
+/// Whether `libopus 1.5.2` is used for Opus decoding (default ON;
+/// set `VICTORY_OPUS=pure` to fall back to `opus-pure`).
+fn use_libopus() -> bool {
+    static USE: OnceLock<bool> = OnceLock::new();
+    *USE.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("VICTORY_OPUS")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("pure" | "opus-pure" | "0" | "off" | "false" | "no")
+        );
+        if on {
+            tracing::info!(
+                "audio decoder: Opus packets decoded with libopus 1.5.2 (set VICTORY_OPUS=pure for opus-pure)"
+            );
+        } else {
+            tracing::info!("audio decoder: Opus packets decoded with opus-pure (VICTORY_OPUS=pure)");
+        }
+        on
+    })
+}
+
 impl OpusDecoder {
     fn new(sample_rate: i32, channels: usize) -> Result<Self, ()> {
-        opus_pure::OpusDecoder::new(sample_rate, channels)
-            .map(|d| Self::Pure(Box::new(d)))
-            .map_err(|_| ())
+        if use_libopus() {
+            victory_opus::Decoder::new(sample_rate as u32, channels)
+                .map(Self::Lib)
+                .map_err(|_| ())
+        } else {
+            opus_pure::OpusDecoder::new(sample_rate, channels)
+                .map(|d| Self::Pure(Box::new(d)))
+                .map_err(|_| ())
+        }
     }
 
     #[inline]
     fn channels(&self) -> usize {
         match self {
+            Self::Lib(d) => d.channels(),
             Self::Pure(d) => d.channels(),
         }
     }
@@ -156,12 +187,14 @@ impl OpusDecoder {
     #[inline]
     fn decode(&mut self, packet: &[u8], max_frames: usize, pcm: &mut [f32]) -> Result<usize, ()> {
         match self {
+            Self::Lib(d) => d.decode(packet, max_frames, pcm).map_err(|_| ()),
             Self::Pure(d) => d.decode(packet, max_frames, pcm).map_err(|_| ()),
         }
     }
 
     fn reset_state(&mut self) -> Result<(), ()> {
         match self {
+            Self::Lib(d) => d.reset_state().map_err(|_| ()),
             Self::Pure(d) => d.reset_state().map_err(|_| ()),
         }
     }

@@ -24,6 +24,7 @@ victory-formats = { path = "crates/victory-formats" }
 victory-deflate = { path = "crates/victory-deflate" }
 victory-pipeline = { path = "crates/victory-pipeline" }
 victory-game = { path = "crates/victory-game" }
+victory-opus = { path = "crates/victory-opus" }
 victory-tracy = { path = "crates/victory-tracy" }
 
 # External crates
