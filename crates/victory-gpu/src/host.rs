@@ -10262,46 +10262,102 @@ impl Host {
         let mut seen_index: FastMap<usize, usize> = FastMap::default();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
+        let mut gpu_holds = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
         let sent = unsafe {
             let mut barriers = Vec::new();
-            let mut upload_batch: Vec<(usize, &ID3D12Resource, &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)])> =
-                Vec::new();
+            enum WaveOp<'a> {
+                Cpu {
+                    into: usize,
+                    buffer: &'a ID3D12Resource,
+                    copies: &'a [(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+                },
+                Gpu {
+                    into: usize,
+                    subresource: u32,
+                    prepared: &'a crate::detile_gpu::Prepared,
+                },
+            }
+            let mut upload_batch: Vec<WaveOp<'_>> = Vec::new();
             let mut idx = 0usize;
             while idx < ops.len() {
                 match &ops[idx] {
-                    Op::Upload { .. } => {
+                    Op::Upload { .. } | Op::GpuUpload { .. } => {
                         upload_batch.clear();
                         while idx < ops.len() {
-                            let Op::Upload { into, buffer, copies } = &ops[idx] else { break };
-                            buffers.push(buffer.clone());
-                            if let Some(i) = find(&mut seen, &mut seen_index, into) {
-                                move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                                upload_batch.push((i, buffer, copies.as_slice()));
+                            match &ops[idx] {
+                                Op::Upload { into, buffer, copies } => {
+                                    buffers.push(buffer.clone());
+                                    if let Some(i) = find(&mut seen, &mut seen_index, into) {
+                                        move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                                        upload_batch.push(WaveOp::Cpu {
+                                            into: i,
+                                            buffer,
+                                            copies: copies.as_slice(),
+                                        });
+                                    }
+                                    idx += 1;
+                                }
+                                Op::GpuUpload { into, subresource, prepared } => {
+                                    buffers.push(prepared.raw.clone());
+                                    gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
+                                    if let Some(i) = find(&mut seen, &mut seen_index, into) {
+                                        move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                                        upload_batch.push(WaveOp::Gpu {
+                                            into: i,
+                                            subresource: *subresource,
+                                            prepared,
+                                        });
+                                    }
+                                    idx += 1;
+                                }
+                                _ => break,
                             }
-                            idx += 1;
                         }
                         if !barriers.is_empty() {
                             list.ResourceBarrier(&barriers);
                             barriers.clear();
                         }
-                        for &(i, buffer, copies) in &upload_batch {
-                            for &(subresource, footprint) in copies {
-                                let to = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[i].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                                };
-                                let from = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(buffer),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-                                };
-                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                            }
-                        }
+                        crate::detile_gpu::record_wave(
+                            &list,
+                            &upload_batch,
+                            |op| match op {
+                                WaveOp::Gpu { prepared, .. } => Some(*prepared),
+                                WaveOp::Cpu { .. } => None,
+                            },
+                            |op| match *op {
+                                WaveOp::Cpu { into, buffer, copies } => {
+                                    for &(subresource, footprint) in copies {
+                                        let to = D3D12_TEXTURE_COPY_LOCATION {
+                                            pResource: std::mem::transmute_copy(&seen[into].texture),
+                                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                                        };
+                                        let from = D3D12_TEXTURE_COPY_LOCATION {
+                                            pResource: std::mem::transmute_copy(buffer),
+                                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                                        };
+                                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                    }
+                                }
+                                WaveOp::Gpu { into, subresource, prepared } => {
+                                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[into].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                                    };
+                                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&prepared.output),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
+                                    };
+                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                }
+                            },
+                        );
                     }
                     Op::Copy { from, into, subresources } => {
                         idx += 1;
@@ -10367,6 +10423,9 @@ impl Host {
         // Until this submission has finished (it is counted started).
         for buffer in buffers {
             retire(buffer);
+        }
+        for hold in gpu_holds {
+            retire(hold);
         }
         drop(seen);
         drop(ops);

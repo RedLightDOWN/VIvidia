@@ -631,6 +631,8 @@ pub(crate) enum Op {
     /// Detiled levels into a change's texture: per subresource, the
     /// footprint of its bytes in `buffer`.
     Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
+    /// Raw tiled bytes detiled by compute shader into a copy-ready footprint.
+    GpuUpload { into: Arc<Hosted>, subresource: u32, prepared: crate::detile_gpu::Prepared },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
@@ -1193,7 +1195,7 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
-            if d.upload.is_some() && mips_precreate_enabled() {
+            if (d.upload.is_some() || !d.gpu.is_empty()) && mips_precreate_enabled() {
                 let _ = hosted.texture(crate::texevents::Maker::Thread);
             }
             (id, d, shape, new, origin)
@@ -1224,6 +1226,7 @@ pub fn landed(into: Destination, ok: bool) {
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
+        queue(d.gpu);
         if let Some(upload) = d.upload {
             queue([upload]);
         }
@@ -1247,6 +1250,7 @@ const PLACEMENT: u64 = 512;
 /// What a buffer's detiling made.
 struct Detiled {
     upload: Option<Op>,
+    gpu: Vec<Op>,
     /// The upload memory's mapping, from the start of its buffer (the
     /// footprints' offsets are from there): null with no upload.
     base: *const u8,
@@ -1389,6 +1393,7 @@ fn detile(
     let _zone = victory_tracy::zone!("mips: detile a read");
     let mut d = Detiled {
         upload: None,
+        gpu: Vec::new(),
         base: std::ptr::null(),
         done: Vec::new(),
         misplaced: false,
@@ -1430,6 +1435,7 @@ fn detile(
     // Each piece's footprint in the upload memory, from its start.
     let mut parts = Vec::with_capacity(pieces.len());
     let mut total = 0u64;
+    let try_gpu = !cpu && !hashes && crate::detile_gpu::enabled();
     for &(level, slice) in &pieces {
         let Some(sub) = subresource(shape, hosted, level, slice) else {
             d.misplaced = true;
@@ -1439,10 +1445,28 @@ fn detile(
             d.misplaced = true;
             continue;
         };
+        if try_gpu {
+            let gpu_prepared = (|| {
+                let (start, end) = place(layout, level - shift, slice);
+                let start = usize::try_from(start.checked_sub(offset)?).ok()?;
+                let end = usize::try_from(end.checked_sub(offset)?).ok()?;
+                let source = bytes.get(start..end)?;
+                crate::detile_gpu::prepare(layout, level - shift, source, f, n)
+            })();
+            if let Some(prepared) = gpu_prepared {
+                d.done.push((level, slice));
+                add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
+                d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared });
+                continue;
+            }
+        }
         total = total.next_multiple_of(PLACEMENT);
         f.Offset = total;
         total += n;
         parts.push((level, slice, sub, f, rows, row_bytes));
+    }
+    if !d.gpu.is_empty() {
+        let _ = hosted.texture(crate::texevents::Maker::Thread);
     }
     if parts.is_empty() {
         return d;
@@ -1954,6 +1978,7 @@ pub(crate) fn trim_if_needed() {
 pub(crate) fn submission() {
     with_mips(|m| m.store.trim());
     crate::cardmem::trim_spill();
+    crate::detile_gpu::trim_idle();
 }
 
 /// Diagnostics builds with `VICTORY_KEPT_CHECK=1` (read once): a change
@@ -2116,7 +2141,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
-            if d.upload.is_some() && mips_precreate_enabled() {
+            if (d.upload.is_some() || !d.gpu.is_empty()) && mips_precreate_enabled() {
                 let _ = hosted.texture(crate::texevents::Maker::Thread);
             }
             let layout = shape.layout();
@@ -2136,6 +2161,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             {
                 loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
             }
+            ops.extend(d.gpu);
             ops.extend(d.upload);
             ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
             record.shown = Some((0, shape.clone(), hosted.clone()));
