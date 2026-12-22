@@ -2972,6 +2972,8 @@ static PREPARE_PHASES_US: [std::sync::atomic::AtomicU64; 20] = [const { std::syn
 
 /// Per-reason `relay_wait` GPU wait microseconds since the last frame-rate line (independent of `LATE_WAITED`).
 static GPU_WAIT_US: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+/// Per-frame GPU wait accumulator drained into `reflex::frame_load`.
+static FRAME_GPU_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Sub-timers inside `small_and_heap_send`'s copy phase (`cp`):
 /// 0=sparse, 1=copy_runs_prepare, 2=copy_list_open, 3=copy_emit_exec, 4=copy_exec_calls.
@@ -8551,6 +8553,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     GPU_WAIT_US[why.min(10)].fetch_add(us, Ordering::Relaxed);
+    FRAME_GPU_WAIT_US.fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
 }
 
@@ -19287,6 +19290,11 @@ impl Host {
                     present_ahead(flown, air, std::time::Duration::from_micros(dxgi_us));
                 }
                 record_present_timing(frame, present_t0, tier_us, flush_copy_us, dxgi_us);
+                crate::reflex::frame_load(crate::reflex::Load {
+                    gpu_wait_us: FRAME_GPU_WAIT_US.swap(0, Ordering::Relaxed),
+                    present_us: dxgi_us,
+                    paced_us: crate::frame::take_paced_us(),
+                });
             }
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
