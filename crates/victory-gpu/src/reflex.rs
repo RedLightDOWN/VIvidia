@@ -1015,7 +1015,14 @@ pub(crate) fn line() {
         return;
     }
     let unslept = UNSLEPT.swap(0, Relaxed);
-    if sleeps != 0 || unslept != 0 {
+    if sleeps != 0 && unslept == 0 {
+        tracing::info!(
+            "  Reflex: {} sleeps before a game tick since the last line, {:.1} ms on average, the longest {:.1} ms",
+            sleeps,
+            slept as f64 / 1e3 / sleeps as f64,
+            longest as f64 / 1e3,
+        );
+    } else if sleeps != 0 || unslept != 0 {
         tracing::info!(
             "  Reflex: {} sleeps before a game tick since the last line, {:.1} ms on average, the longest {:.1} ms (cpu-bound skipped: {})",
             sleeps,
