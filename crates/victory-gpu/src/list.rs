@@ -1425,7 +1425,14 @@ extern "system" fn copy_texture_region(
             };
             // The list owns this mapped D3D12 upload buffer. Wine can report
             // its address as MEM_FREE, so use the host-upload path.
-            list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
+            if crate::hairtables::read_at_recording(dst.kind == FOOTPRINT, dst.resource as usize) {
+                // Snapshot hair colour tables immediately so next frame's reuse
+                // cannot race ahead of deferred submission fills (#4932).
+                let src = crate::pieces::readable(data as u64, bytes, crate::pieces::Reader::Fill) as *const u8;
+                crate::host::copy_mapped(staging, src, bytes as usize, false);
+            } else {
+                list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
+            }
             (buffer, 0)
         };
         from.resource = buffer.as_raw().cast_const().cast();

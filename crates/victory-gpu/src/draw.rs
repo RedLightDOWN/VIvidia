@@ -3568,6 +3568,19 @@ impl State {
         ready
     }
 
+    /// Remember the two colour textures bound by the hair resolve.
+    fn note_hair_tables(&self) {
+        if let Some(&Root::Table(first)) = self.compute.first() {
+            crate::hairtables::note_with(|| {
+                crate::hairtables::VIEWS_AT.map(|at| {
+                    let handle = first.checked_add(at)?;
+                    self.heap_of(handle)?;
+                    crate::descriptor::view(handle)
+                })
+            });
+        }
+    }
+
     /// The bound heap holding `handle`.
     fn heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
         self.heaps
@@ -4793,6 +4806,9 @@ impl State {
             return;
         }
         self.observe_rr_dispatch(p);
+        if p.stages.first().is_some_and(|s| crate::hairtables::resolves(s.shader.hash.as_str())) {
+            self.note_hair_tables();
+        }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
@@ -8133,6 +8149,9 @@ impl State {
                 let ok = self.bind(list, p, true);
                 if ok {
                     self.observe_rr_dispatch(p);
+                    if p.stages.first().is_some_and(|s| crate::hairtables::resolves(s.shader.hash.as_str())) {
+                        self.note_hair_tables();
+                    }
                 }
                 ok
             }
