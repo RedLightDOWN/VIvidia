@@ -294,6 +294,16 @@ DEFAULT_CONFIG = {
     "reflex_sleep": True,
     "no_tearing": False,
     "simd_fma": False,
+    "barrier_merge": True,
+    "aniso_16": True,
+    "gpu_detile": True,
+    "batch_detile": True,
+    "dstorage_barrier_prio": True,
+    "dstorage_land_protect": True,
+    "opus_lib": True,
+    "frame_pacing": True,
+    "frame_waitable_timer": True,
+    "reflex_cpu_auto": True,
     "vram_notice_ack": False,
     "extra_args": "",
 }
@@ -468,6 +478,16 @@ I18N = {
         "sw_reflex_sleep": "Reflex 帧前 CPU 休眠 (REFLEX_SLEEP)",
         "sw_no_tearing": "禁用 Tearing 强制合成显示 (NO_TEARING)",
         "sw_simd_fma": "SIMD 启用 FMA 指令 (SIMD_FMA)",
+        "sw_barrier_merge": "管线屏障合并 (BARRIER_MERGE)",
+        "sw_aniso_16": "强制 16x 各向异性过滤 (ANISO_16)",
+        "sw_gpu_detile": "GPU 计算解瓦片 (GPU_DETILE)",
+        "sw_batch_detile": "GPU 解瓦片批量派发 (BATCH_DETILE)",
+        "sw_dstorage_barrier_prio": "流送屏障尾部提权 (DSTORAGE_BARRIER_PRIO)",
+        "sw_dstorage_land_protect": "Mip 落地防抢占保护 (DSTORAGE_LAND_PROTECT)",
+        "sw_opus_lib": "libopus 1.5.2 AVX2 解码 (OPUS=lib)",
+        "sw_frame_pacing": "自适应平滑帧步调 (FRAME_PACING)",
+        "sw_frame_waitable_timer": "高精度等待定时器 (FRAME_WAITABLE_TIMER)",
+        "sw_reflex_cpu_auto": "Reflex CPU 瓶颈自动暂停 (REFLEX_CPU_SLEEP)",
         "inflate_cache": "解压纹理缓存上限 (INFLATE_CACHE_MB)",
         "inflate_cache_opts": ["自动 (推荐 · 8GB显存=256MB)", "禁用 (0 MB)", "192 MB", "256 MB", "512 MB", "768 MB"],
         "wc_keep": "写合并回读保留池 (WC_KEEP)",
@@ -475,7 +495,7 @@ I18N = {
         "cores_mode": "CPU 核心调度策略 (VICTORY_CORES)",
         "cores_mode_opts": ["free (默认 · 均衡无锁)", "fast (实验 · 激进调度)"],
         "pipeline_drop": "空闲管线回收延迟 (PIPELINE_DROP_MS)",
-        "pipeline_drop_opts": ["3000 ms (默认)", "0 ms (立即释放)", "5000 ms (延长保留)"],
+        "pipeline_drop_opts": ["3000 ms (延长保留 · 可能延迟弹出)", "0 ms (默认 · 防模型弹出)", "5000 ms (更长保留)"],
         "sw_keep_gfx": "保留已编译图形管线 (KEEP_GRAPHICS_PIPELINES)",
         "sw_async_res": "异步纹理驻留分页 (ASYNC_RESIDENT)",
         "sw_bufahead": "缓冲预读管线化 (BUFFER_AHEAD)",
@@ -500,7 +520,7 @@ I18N = {
             "inflate_cache": "【作用】控制纹理流式解压缓存大小（VICTORY_INFLATE_CACHE_MB）。\n【调参指南】保持“自动”即可：≤8GB 显存自动限制为 256 MB 防止爆显存，大显存自动放宽。",
             "wc_keep": "【作用】CPU 写合并 (Write-Combined) 回读内存保留池上限（VICTORY_WC_KEEP）。\n【调参指南】默认 64 MB 平衡内存与卡顿；内存紧张可降为 32 MB，频繁上传大图可试 128 MB。",
             "cores_mode": "【作用】控制 Victory 任务线程的核心调度策略（VICTORY_CORES）。\n【调参指南】“free”为默认稳定模式；“fast”更激进但部分 CPU/场景可能引入波动，仅用于性能对比测试。",
-            "pipeline_drop": "【作用】未使用的图形管线在内存中保留的延迟毫秒数（VICTORY_PIPELINE_DROP_MS）。\n【调参指南】默认 3000 ms 防止反复重建卡顿；设为 0 可立即回收内存，5000 ms 可减少长场景重建。",
+            "pipeline_drop": "【作用】未使用的图形管线在内存中保留的延迟毫秒数（VICTORY_PIPELINE_DROP_MS）。\n【调参指南】5.0.0 默认 0 ms 以消除 3 秒模型突兀弹出；3000/5000 ms 可减少重游区域重建但可能导致模型延迟出现。",
             "sw_keep_gfx": "【作用】常驻保留已编译图形管线（VICTORY_KEEP_GRAPHICS_PIPELINES）。\n【调参指南】强烈建议保持开启，可显著减少视角快速转动或切场景时的管线重建卡顿。",
             "sw_async_res": "【作用】将纹理显存驻留分页移至后台异步执行（VICTORY_ASYNC_RESIDENT）。\n【调参指南】默认开启，配合 8GB 低显存保护避免主渲染线程等待；仅在排查纹理闪烁时关闭对比。",
             "sw_bufahead": "【作用】提前预读并管线化动态缓冲区上传（VICTORY_BUFFER_AHEAD）。\n【调参指南】默认开启以提升帧时间稳定性；除非排查缓冲区异常否则无需关闭。",
@@ -545,6 +565,16 @@ I18N = {
             "sw_reflex_sleep": "【作用】执行 NVIDIA Reflex 帧前 CPU 休眠降延迟（VICTORY_REFLEX_SLEEP）。\n【调参指南】默认开启；若发现超帧步调受限或帧率偏低，可尝试关闭（仍保留 PCL 标记）。",
             "sw_no_tearing": "【作用】禁用 DXGI ALLOW_TEARING 并强制合成无边框模式（VICTORY_NO_TEARING）。\n【调参指南】默认关闭以保持低延迟 VRR/独立翻转；仅在切换全屏出现黑屏/无信号或撕裂异常时开启。",
             "sw_simd_fma": "【作用】在音频/数学 SIMD 内核中启用 FMA 融合乘加（VICTORY_SIMD_FMA）。\n【调参指南】默认关闭以保持按位一致；支持 AVX2/FMA 的 CPU 可开启略微提升音频/向量吞吐。",
+            "sw_barrier_merge": "【作用】合并同同步点冗余 D3D12 资源屏障并取访问权限并集（VICTORY_BARRIER_MERGE）。\n【调参指南】默认开启，减少驱动屏障开销；仅在排查画面同步异常时关闭。",
+            "sw_aniso_16": "【作用】将静态采样器各向异性过滤提升至 16x（VICTORY_ANISO_16）。\n【调参指南】默认开启，显著改善斜角地面与道路清晰度，RTX 显卡性能损耗几乎为零。",
+            "sw_gpu_detile": "【作用】将 BC1–BC7 贴图解瓦片从 CPU 卸载至 GPU Compute Shader + 16 MiB 复用池（VICTORY_GPU_DETILE）。\n【调参指南】默认开启，可显著降低高速驾驶时的 CPU 尖峰；多核高端 CPU（如 i9-13900K）可尝试关闭以对比极限峰值帧率与 CPU 解瓦片。",
+            "sw_batch_detile": "【作用】将同一波次的 GPU 解瓦片派发合并为 3 条屏障（VICTORY_BATCH_DETILE）。\n【调参指南】默认开启（需同时开启 GPU_DETILE），大幅减少屏障切换次数。",
+            "sw_dstorage_barrier_prio": "【作用】对等待超过 50 ms 的实时 DirectStorage 屏障尾部请求提权（VICTORY_DSTORAGE_BARRIER_PRIO）。\n【调参指南】默认开启，缩短高速移动时的区块/贴图加载尾延迟。",
+            "sw_dstorage_land_protect": "【作用】在主工作线程同步落地 Mip 上传时短暂提升优先级（VICTORY_DSTORAGE_LAND_PROTECT）。\n【调参指南】默认开启，防止高 CPU 负载下流送落地被抢占造成贴图延迟变清。",
+            "sw_opus_lib": "【作用】使用 C 参考库 libopus 1.5.2 + 运行时 AVX2/FMA SILK 解码 Opus 音频（VICTORY_OPUS=lib）。\n【调参指南】默认开启，显著降低多路语音/电台并发 CPU 占用；关闭后回退纯 Rust opus-pure。",
+            "sw_frame_pacing": "【作用】启用自适应阻塞翻转帧步调控制器（VICTORY_FRAME_PACING）。\n【调参指南】默认开启；开启 2x/3x 帧生成（含 Streamline FG）时会自动让权不介入，仅在原生渲染时平滑帧间隔。",
+            "sw_frame_waitable_timer": "【作用】使用每线程 Windows 高精度 waitable timer + 600 μs 短自旋尾（VICTORY_FRAME_WAITABLE_TIMER）。\n【调参指南】默认开启，消除传统 Sleep 的毫秒级过冲抖动。",
+            "sw_reflex_cpu_auto": "【作用】在原生 NVAPI Reflex 模式下检测到 CPU 瓶颈时自动暂停帧前休眠（VICTORY_REFLEX_CPU_SLEEP=auto）。\n【调参指南】默认开启（Streamline FG 下自动保留标记与睡眠）；关闭后强制设为 always。",
         },
         "wp_title": "壁纸库与动态主题配色",
         "wp_badge": "主题色",
@@ -721,6 +751,16 @@ I18N = {
         "sw_reflex_sleep": "Reflex Pre-Tick Sleep (REFLEX_SLEEP)",
         "sw_no_tearing": "Disable Tearing / Force Composed (NO_TEARING)",
         "sw_simd_fma": "SIMD FMA Instructions (SIMD_FMA)",
+        "sw_barrier_merge": "Barrier Merging (BARRIER_MERGE)",
+        "sw_aniso_16": "Force 16x Anisotropic Filtering (ANISO_16)",
+        "sw_gpu_detile": "GPU Compute Detiling (GPU_DETILE)",
+        "sw_batch_detile": "Batched GPU Detile Dispatch (BATCH_DETILE)",
+        "sw_dstorage_barrier_prio": "DStorage Barrier Tail Boost (DSTORAGE_BARRIER_PRIO)",
+        "sw_dstorage_land_protect": "Mip Landing Priority Guard (DSTORAGE_LAND_PROTECT)",
+        "sw_opus_lib": "libopus 1.5.2 AVX2 Decoder (OPUS=lib)",
+        "sw_frame_pacing": "Adaptive Smooth Frame Pacing (FRAME_PACING)",
+        "sw_frame_waitable_timer": "High-Res Waitable Timers (FRAME_WAITABLE_TIMER)",
+        "sw_reflex_cpu_auto": "Reflex CPU-Bound Auto-Pause (REFLEX_CPU_SLEEP)",
         "inflate_cache": "Inflate Texture Cache Cap (INFLATE_CACHE_MB)",
         "inflate_cache_opts": ["Auto (Recommended · 256MB on ≤8GB)", "Disabled (0 MB)", "192 MB", "256 MB", "512 MB", "768 MB"],
         "wc_keep": "WC Readback Keep Pool (WC_KEEP)",
@@ -728,7 +768,7 @@ I18N = {
         "cores_mode": "CPU Core Scheduling (VICTORY_CORES)",
         "cores_mode_opts": ["free (Default · Balanced)", "fast (Experimental · Aggressive)"],
         "pipeline_drop": "Idle Pipeline Drop Delay (PIPELINE_DROP_MS)",
-        "pipeline_drop_opts": ["3000 ms (Default)", "0 ms (Immediate)", "5000 ms (Extended)"],
+        "pipeline_drop_opts": ["3000 ms (Longer · May Pop In)", "0 ms (Default · No Pop-In)", "5000 ms (Extended)"],
         "sw_keep_gfx": "Keep Compiled Graphics Pipelines (KEEP_GRAPHICS_PIPELINES)",
         "sw_async_res": "Async Texture Residency Paging (ASYNC_RESIDENT)",
         "sw_bufahead": "Buffer-Ahead Upload Pipelining (BUFFER_AHEAD)",
@@ -753,7 +793,7 @@ I18N = {
             "inflate_cache": "[Function] Caps decompressed texture staging cache (VICTORY_INFLATE_CACHE_MB).\n[Tuning] Keep Auto (caps to 256 MB on ≤8 GB GPUs to prevent VRAM spills).",
             "wc_keep": "[Function] Write-Combined readback memory pool limit (VICTORY_WC_KEEP).\n[Tuning] 64 MB is balanced; lower to 32 MB if RAM is tight or try 128 MB for heavy streaming.",
             "cores_mode": "[Function] Controls Victory worker core scheduling policy (VICTORY_CORES).\n[Tuning] 'free' is the stable default; 'fast' is aggressive and may vary by CPU.",
-            "pipeline_drop": "[Function] Delay before dropping idle graphics pipelines (VICTORY_PIPELINE_DROP_MS).\n[Tuning] 3000 ms avoids rebuild hitches; 0 frees memory immediately; 5000 retains longer.",
+            "pipeline_drop": "[Function] Delay before dropping idle graphics pipelines (VICTORY_PIPELINE_DROP_MS).\n[Tuning] 5.0.0 defaults to 0 ms to eliminate 3s model pop-in; 3000/5000 ms keeps pipelines longer at the risk of delayed spawns.",
             "sw_keep_gfx": "[Function] Retains compiled graphics pipelines in memory (VICTORY_KEEP_GRAPHICS_PIPELINES).\n[Tuning] Keep ON to avoid camera-pan and area-transition shader hitches.",
             "sw_async_res": "[Function] Offloads texture residency paging to background threads (VICTORY_ASYNC_RESIDENT).\n[Tuning] Keep ON for smoother frame pacing and 8 GB VRAM spill protection.",
             "sw_bufahead": "[Function] Pipelines buffer-ahead uploads (VICTORY_BUFFER_AHEAD).\n[Tuning] Keep ON for steadier frame times; disable only when diagnosing buffer issues.",
@@ -798,6 +838,16 @@ I18N = {
             "sw_reflex_sleep": "[Function] Invokes Reflex pre-tick CPU sleep (VICTORY_REFLEX_SLEEP).\n[Tuning] Keep ON for lowest latency; set OFF if FG pacing feels capped (keeps PCL markers).",
             "sw_no_tearing": "[Function] Disables DXGI ALLOW_TEARING and forces composed borderless presentation (VICTORY_NO_TEARING).\n[Tuning] Off by default for lowest latency & VRR; enable only if Alt+Enter causes No Signal or tearing issues.",
             "sw_simd_fma": "[Function] Enables FMA instructions in SIMD audio/math kernels (VICTORY_SIMD_FMA).\n[Tuning] Off by default for bit-exactness; enable on AVX2/FMA CPUs for slightly higher throughput.",
+            "sw_barrier_merge": "[Function] Merges redundant D3D12 resource barriers at the same sync point with access union (VICTORY_BARRIER_MERGE).\n[Tuning] Default ON to reduce driver barrier overhead; disable only if debugging sync glitches.",
+            "sw_aniso_16": "[Function] Forces 16x anisotropic filtering on eligible static samplers (VICTORY_ANISO_16).\n[Tuning] Default ON for crisp oblique ground/road textures at near-zero RTX cost.",
+            "sw_gpu_detile": "[Function] Offloads BC1–BC7 mip detiling to a GPU compute shader with a 16 MiB scratch pool (VICTORY_GPU_DETILE).\n[Tuning] Default ON to cut driving CPU spikes; high-core-count CPUs (e.g. i9-13900K) can toggle OFF to compare peak FPS vs CPU detiling.",
+            "sw_batch_detile": "[Function] Batches GPU detile dispatches per wave down to 3 barriers (VICTORY_BATCH_DETILE).\n[Tuning] Default ON (requires GPU_DETILE) to cut barrier transitions.",
+            "sw_dstorage_barrier_prio": "[Function] Prioritizes the tail of realtime DirectStorage barriers polled >50 ms (VICTORY_DSTORAGE_BARRIER_PRIO).\n[Tuning] Default ON to shorten streaming tail latency while moving fast.",
+            "sw_dstorage_land_protect": "[Function] Briefly raises priority on worker 0 during synchronous mip landing (VICTORY_DSTORAGE_LAND_PROTECT).\n[Tuning] Default ON to prevent mip uploads from being preempted under heavy CPU load.",
+            "sw_opus_lib": "[Function] Uses libopus 1.5.2 with runtime AVX2/FMA SILK dispatch (VICTORY_OPUS=lib).\n[Tuning] Default ON to cut multi-stream audio CPU cost; OFF falls back to pure-Rust opus-pure.",
+            "sw_frame_pacing": "[Function] Adaptive blocking-flip frame pacing controller (VICTORY_FRAME_PACING).\n[Tuning] Default ON; automatically yields while native or Streamline FG is active.",
+            "sw_frame_waitable_timer": "[Function] Per-thread Windows high-resolution waitable timer with 600 us spin tail (VICTORY_FRAME_WAITABLE_TIMER).\n[Tuning] Default ON to eliminate coarse Sleep overshoot jitter.",
+            "sw_reflex_cpu_auto": "[Function] Automatically pauses raw NVAPI Reflex sleep during CPU-bound stretches (VICTORY_REFLEX_CPU_SLEEP=auto).\n[Tuning] Default ON (keeps Streamline FG markers/sleep intact); OFF forces always.",
         },
         "wp_title": "Wallpaper Gallery & Dynamic Theme",
         "wp_badge": "Accent",
@@ -1097,10 +1147,23 @@ def build_command(cfg: dict) -> list[str]:
         ("reflex_sleep", "VICTORY_REFLEX_SLEEP", True),
         ("no_tearing", "VICTORY_NO_TEARING", False),
         ("simd_fma", "VICTORY_SIMD_FMA", False),
+        ("barrier_merge", "VICTORY_BARRIER_MERGE", True),
+        ("aniso_16", "VICTORY_ANISO_16", True),
+        ("gpu_detile", "VICTORY_GPU_DETILE", True),
+        ("batch_detile", "VICTORY_BATCH_DETILE", True),
+        ("dstorage_barrier_prio", "VICTORY_DSTORAGE_BARRIER_PRIO", True),
+        ("dstorage_land_protect", "VICTORY_DSTORAGE_LAND_PROTECT", True),
+        ("frame_pacing", "VICTORY_FRAME_PACING", True),
+        ("frame_waitable_timer", "VICTORY_FRAME_WAITABLE_TIMER", True),
     ):
         cur = bool(cfg.get(cfg_key, default_on))
         if cur != default_on and env_name not in extra:
             cmd.extend(["--set", f"{env_name}={'1' if cur else '0'}"])
+
+    if not cfg.get("opus_lib", True) and "VICTORY_OPUS" not in extra:
+        cmd.extend(["--set", "VICTORY_OPUS=pure"])
+    if not cfg.get("reflex_cpu_auto", True) and "VICTORY_REFLEX_CPU_SLEEP" not in extra:
+        cmd.extend(["--set", "VICTORY_REFLEX_CPU_SLEEP=always"])
 
     for env_name in (
         "VICTORY_TIER_STAGE2",
@@ -3319,6 +3382,10 @@ class LauncherApp(tk.Tk):
         self.mips_read_pool_var = tk.BooleanVar()
         self.f16_native_var = tk.BooleanVar()
         self.gfx_reg_opt_var = tk.BooleanVar()
+        self.barrier_merge_var = tk.BooleanVar()
+        self.aniso_16_var = tk.BooleanVar()
+        self.gpu_detile_var = tk.BooleanVar()
+        self.batch_detile_var = tk.BooleanVar()
         pipe_gpu_toggles = make_toggles("pipe_gpu", [
             (0, 0, "sw_keep_gfx", self.keep_gfx_var),
             (0, 1, "sw_keep_drawn", self.keep_drawn_var),
@@ -3336,6 +3403,10 @@ class LauncherApp(tk.Tk):
             (6, 1, "sw_mips_read_pool", self.mips_read_pool_var),
             (7, 0, "sw_f16_native", self.f16_native_var),
             (7, 1, "sw_gfx_reg_opt", self.gfx_reg_opt_var),
+            (8, 0, "sw_barrier_merge", self.barrier_merge_var),
+            (8, 1, "sw_aniso_16", self.aniso_16_var),
+            (9, 0, "sw_gpu_detile", self.gpu_detile_var),
+            (9, 1, "sw_batch_detile", self.batch_detile_var),
         ])
 
         pipe_sec2_id, pipe_sec2_line = make_section("sec_pipe_rt")
@@ -3382,6 +3453,8 @@ class LauncherApp(tk.Tk):
         self.send_prep_var = tk.BooleanVar()
         self.v2_dedup_var = tk.BooleanVar()
         self.heap_direct_var = tk.BooleanVar()
+        self.dstorage_barrier_prio_var = tk.BooleanVar()
+        self.dstorage_land_protect_var = tk.BooleanVar()
         mem_toggles = make_toggles("mem", [
             (0, 0, "sw_async_res", self.async_res_var),
             (0, 1, "sw_bufahead", self.bufahead_var),
@@ -3397,6 +3470,8 @@ class LauncherApp(tk.Tk):
             (5, 1, "sw_sendprep", self.send_prep_var),
             (6, 0, "sw_v2dedup", self.v2_dedup_var),
             (6, 1, "sw_heapdirect", self.heap_direct_var),
+            (7, 0, "sw_dstorage_barrier_prio", self.dstorage_barrier_prio_var),
+            (7, 1, "sw_dstorage_land_protect", self.dstorage_land_protect_var),
         ])
 
         # --- 4. 线程与延迟 (threading) ---
@@ -3417,11 +3492,19 @@ class LauncherApp(tk.Tk):
         self.reflex_sleep_var = tk.BooleanVar()
         self.no_tearing_var = tk.BooleanVar()
         self.simd_fma_var = tk.BooleanVar()
+        self.opus_lib_var = tk.BooleanVar()
+        self.frame_pacing_var = tk.BooleanVar()
+        self.frame_waitable_timer_var = tk.BooleanVar()
+        self.reflex_cpu_auto_var = tk.BooleanVar()
         thr_toggles = make_toggles("thr", [
             (0, 0, "sw_submit_thread", self.submit_thread_var),
             (0, 1, "sw_reflex_sleep", self.reflex_sleep_var),
             (1, 0, "sw_no_tearing", self.no_tearing_var),
             (1, 1, "sw_simd_fma", self.simd_fma_var),
+            (2, 0, "sw_opus_lib", self.opus_lib_var),
+            (2, 1, "sw_frame_pacing", self.frame_pacing_var),
+            (3, 0, "sw_frame_waitable_timer", self.frame_waitable_timer_var),
+            (3, 1, "sw_reflex_cpu_auto", self.reflex_cpu_auto_var),
         ])
 
         self._settings_sec_ids = [
@@ -5141,6 +5224,16 @@ class LauncherApp(tk.Tk):
         self.reflex_sleep_var.set(bool(self.cfg.get("reflex_sleep", True)))
         self.no_tearing_var.set(bool(self.cfg.get("no_tearing", False)))
         self.simd_fma_var.set(bool(self.cfg.get("simd_fma", False)))
+        self.barrier_merge_var.set(bool(self.cfg.get("barrier_merge", True)))
+        self.aniso_16_var.set(bool(self.cfg.get("aniso_16", True)))
+        self.gpu_detile_var.set(bool(self.cfg.get("gpu_detile", True)))
+        self.batch_detile_var.set(bool(self.cfg.get("batch_detile", True)))
+        self.dstorage_barrier_prio_var.set(bool(self.cfg.get("dstorage_barrier_prio", True)))
+        self.dstorage_land_protect_var.set(bool(self.cfg.get("dstorage_land_protect", True)))
+        self.opus_lib_var.set(bool(self.cfg.get("opus_lib", True)))
+        self.frame_pacing_var.set(bool(self.cfg.get("frame_pacing", True)))
+        self.frame_waitable_timer_var.set(bool(self.cfg.get("frame_waitable_timer", True)))
+        self.reflex_cpu_auto_var.set(bool(self.cfg.get("reflex_cpu_auto", True)))
         self.extra_var.set(self.cfg.get("extra_args", ""))
         self._refresh_preview()
 
@@ -5207,6 +5300,16 @@ class LauncherApp(tk.Tk):
         self.cfg["reflex_sleep"] = self.reflex_sleep_var.get()
         self.cfg["no_tearing"] = self.no_tearing_var.get()
         self.cfg["simd_fma"] = self.simd_fma_var.get()
+        self.cfg["barrier_merge"] = self.barrier_merge_var.get()
+        self.cfg["aniso_16"] = self.aniso_16_var.get()
+        self.cfg["gpu_detile"] = self.gpu_detile_var.get()
+        self.cfg["batch_detile"] = self.batch_detile_var.get()
+        self.cfg["dstorage_barrier_prio"] = self.dstorage_barrier_prio_var.get()
+        self.cfg["dstorage_land_protect"] = self.dstorage_land_protect_var.get()
+        self.cfg["opus_lib"] = self.opus_lib_var.get()
+        self.cfg["frame_pacing"] = self.frame_pacing_var.get()
+        self.cfg["frame_waitable_timer"] = self.frame_waitable_timer_var.get()
+        self.cfg["reflex_cpu_auto"] = self.reflex_cpu_auto_var.get()
         self.cfg["extra_args"] = self.extra_var.get().strip()
 
     def _update_setting_dependencies(self) -> None:
