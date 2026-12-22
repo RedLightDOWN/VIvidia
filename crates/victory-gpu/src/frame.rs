@@ -311,8 +311,9 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration, Instant, Option<Arc<Mutex<f
     let tick =
         (c.first + (elapsed / interval_ns + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
     let at = u128::from(tick - c.first) * interval_ns;
-    // Yield adaptive flip pacing while frame generation owns presentation.
-    let generating = crate::dlssfg::running().is_some();
+    // Yield adaptive flip pacing while frame generation (native or Streamline) owns presentation.
+    let generating = crate::dlssfg::running().is_some()
+        || (crate::slfg::live() && crate::dlssfg::asked_count() != 0);
     let pacer = if kind == FLIP && !generating && framepace::enabled() {
         Some(Arc::clone(c.pacer.get_or_insert_with(Default::default)))
     } else if kind == FLIP {

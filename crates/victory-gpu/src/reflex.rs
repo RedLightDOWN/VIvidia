@@ -684,6 +684,11 @@ fn nvapi_set_paused(api: &Api, pause: bool) {
     }
 }
 
+fn fg_active() -> bool {
+    crate::dlssfg::running().is_some()
+        || (crate::slfg::live() && crate::dlssfg::asked_count() != 0)
+}
+
 pub(crate) fn frame_load(load: Load) {
     if cpu_sleep_policy() != CpuSleep::Auto {
         return;
@@ -706,7 +711,7 @@ pub(crate) fn frame_load(load: Load) {
         watch.read(api, presented);
     }
     watch.reading = watch.reading.and_then(|r| r.at(presented));
-    let held = crate::dlssfg::running().is_some();
+    let held = fg_active();
     let busy = watch.reading.ok().map(|r| r.busy);
     let Some(change) = watch.bound.frame(load, busy, held) else {
         return;
@@ -880,7 +885,7 @@ pub fn tick_begin() {
                 }
                 slept(before.elapsed().as_micros() as u64);
             }
-        } else if should_sleep(cpu_sleep_policy(), CPU_BOUND.load(Relaxed), crate::dlssfg::running().is_some()) {
+        } else if should_sleep(cpu_sleep_policy(), CPU_BOUND.load(Relaxed), fg_active()) {
             nvapi_set_paused(api, false);
             let before = Instant::now();
             // SAFETY: the host device.
