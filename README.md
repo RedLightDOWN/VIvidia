@@ -183,5 +183,98 @@ cargo build --release --locked -p victory --bin victory
 - [docs/bug-journal.md](docs/bug-journal.md) — Engineering bug & root-cause journal
 - [docs/findings.md](docs/findings.md) — Hardware, test environment & performance benchmark findings
 - [shaders/replace/README.md](shaders/replace/README.md) — Replacement HLSL shader authoring guide
+## Credits & Upstream Acknowledgements
+
+**VIvidia** is a fork built directly upon the open-source research and
+engineering of the VIctory ecosystem. It is distributed under the
+**GPL-3.0** license (see [LICENSE](LICENSE)), and all upstream copyright
+notices are retained in the source tree.
+
+### Primary upstreams
+
+- **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**
+  — the initial codebase this repository was synced from: NVIDIA Wave32
+  lowering, `beside` guard/copy optimizations, Streamline integration,
+  DualSense/DS4 HLE, and memory-packing improvements.
+- **[larpcity/larp](https://github.com/larpcity/larp)**
+  — whole-tree sync (2025-12-09) plus numerous individually ported PRs:
+  shader replacements, D3D12MA integration, DXIL optimization, RayQuery,
+  DLSS frame generation, and NVMe DirectStorage work.
+- **[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)**
+  — the base tree beneath VIctory-NVIDIA: Series X 1440p, DLSS SR/FG,
+  indirect-light/reflection estimation, background destruction
+  (`victory-bury`), and R8 plane deduplication.
+- **[Marvisak/VIctory](https://github.com/Marvisak/VIctory)**
+  — the root upstream: loader, runtime services, D3D12 back end, and the
+  shader recompiler skeleton everything else builds on.
+
+### Ported forks and contributions
+
+- **VODKA** (skuza-oss) — shader/GPU/subrender ports and performance,
+  rendering, and stability work across multiple releases, including
+  cull-first, DXIL optimizer, driver cache, send-prep, and compute
+  shader improvements.
+- **Gimzzy v5** — default-on GPU/HLE/memory optimizations and title
+  stability guards.
+- **Whiplash** — Class 2 64 KiB GPU-resident piece ownership, FastCopy
+  COPY readback queue, and front-pass refresh ordering/batching.
+- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**
+  — texture read-back, small buffers on card, buffer hashing, and work
+  carried from myokex, Spexivus, joroyt, tightfall, and Joshua Odom.
+- **[DexNom/VIctory](https://github.com/DexNom/VIctory)**
+  — native 1440p, Series X FidelityFX path and descriptor layout,
+  upscaler preparation, RT fixes, and cube gradients.
+- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**
+  — light estimate/ambient placement, crease shading, renderer ports,
+  texture upload order, and BVH fences.
+- **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**
+  — render-target state fixes, shader corrections, and foundational HLE
+  contributions.
+- **Broadside-RT** — foundational shader translator, GPU memory, BVH,
+  and HLE contributions.
+- **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)**
+  — submission line, write guards, relay, and much of the early speed
+  work.
+- **[codec-d/cool_fox](https://github.com/codec-d/cool_fox)** (CGBJ)
+  — foxhound's direct base; the renderer that made the RT builder run on
+  NVIDIA.
+- **[myokex/victory-amd](https://github.com/myokex/victory-amd)**
+  (including Spexivus, joroyt, and tightfall) — memory-page view guards
+  and AMD-side work.
+- **Darner** (TrustNo1) — NVIDIA profile handling, prompts/font, HDR,
+  Streamline FG, mouse hook/mapping, vehicle, theme, and MnK modules.
+- **[lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem)**
+  (vMohammad24) — xmem, haptics/PS5 trigger, and Bink work.
+- **larp-more-better / cuddlyblanket/larp-frontier** (@uttogg, @iPixzl)
+  — subrender and rounded point sampling.
+- **[recompdev/tequila](https://github.com/recompdev/tequila)** (motixo)
+  — local wave body lowering.
+- **ReVIctory** (staticman256) — descriptor/host and stripes work.
+- **[FrancescoGelosoEterea/VIscosity](https://github.com/FrancescoGelosoEterea/VIscosity)**
+  (marquezini) — DualSense/DS4 reading and rumble reports, based on the
+  Linux hid-playstation/hid-sony layouts.
+- Individual contributors whose work arrived via the forks above,
+  including Joshua Odom, Geckomacabre, cxy0072019-sketch, Flyander,
+  AscilCH, and romainhedouin, plus the many smaller forks credited
+  inline at their port sites in the source comments.
+
+### References
+
+- **[ivall/xcl](https://github.com/ivall/xcl)** — read as a reference for
+  the same title's behavior under another layer; no XCL code is included.
+- **PCL2** — launcher UI style reference; no PCL2 code is included.
+- **dxil-spirv** and **SPIRV-Cross** — used as tools to decompile
+  replacement shaders back to HLSL for hand editing.
+
+### Third-party components
+
+Vendored components retain their own licenses in-tree: libdeflate
+(MIT), libopus (BSD-3-Clause), AMD D3D12 Memory Allocator (MIT),
+NVIDIA Image Scaling SDK (MIT), AMD/Mesa addrlib and Mesa ACO tables
+(MIT), and FFmpeg WMA Pro algorithm transcriptions (LGPL-2.1-or-later,
+used under GPL-3.0). Rust dependencies are from crates.io under their
+respective licenses. NVIDIA Streamline/DLSS/Reflex, AMD FidelityFX,
+Microsoft D3D12 Agility SDK, and SDL3 are downloaded at runtime by the
+user and are not redistributed in this repository.
 
 Verification: `buildcheck-bdf301b918` `portwatch-verify-tye8fvoewwgj`
